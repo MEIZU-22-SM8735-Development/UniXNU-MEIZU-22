@@ -43,7 +43,10 @@ CONFIG_XNU_TRUST_CACHE_RUNTIME=n
 #   display    - the M1 console comes from the UEFI GOP hand-off, not from a display component
 #   virtio     - QEMU only
 # S4 probe transport: default-off at boot unless `native-ufs-probe=...` is passed in kernel_args.
-CONFIG_XNU_NATIVE_UFS=y
+# The probe-only transport built a standalone libShengUfs.a; with SOURCE_STORAGE the same
+# M2582Ufs.cpp is compiled into libM2582SourceStorage.a instead, and the core's kernel script
+# would otherwise insist on the old archive existing.
+CONFIG_XNU_NATIVE_UFS=n
 # CONFIG_XNU_NATIVE_ADRENO is not set
 # CONFIG_XNU_NATIVE_MOBILE_DISPLAY is not set
 # CONFIG_XNU_NATIVE_VIRTIO_CONSOLE is not set
