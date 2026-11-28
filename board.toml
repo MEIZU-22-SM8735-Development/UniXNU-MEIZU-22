@@ -172,7 +172,14 @@ tools = true
 # The ABL splash framebuffer 0xfc800000..0xff2fffff lives in the low bank and
 # is handed off separately through the GOP video descriptor.
 dram_size = "0x32a200000"
-panic_screen = true
+# [measured 2026-11-29] Off, because it no longer fits: patch-xnu-entry-probe.py places the panic
+# renderer in the padding after its probe caves, and with this kernel's larger image (the source
+# storage archive is force-loaded now) it needs 0xa47 bytes where 0xa30 are free -- 0x17 short, so the
+# payload step refuses. The screen is the only way to see a panic without a serial console, so this
+# must come back: either when the kernel layout settles, or from a core-side cave fix. The traded-away
+# piece is only the renderer -- with no entry_probe_reset_delay the probe block is skipped entirely,
+# and the kernel's own text output (the boot log on the framebuffer console) still prints.
+panic_screen = false
 # [staged] M1 is "source 4K XNU to the text console": no root volume is mounted, so nothing here
 # asks for one. The arguments that belong to the UFS root stage arrive with it (S4), because
 # native-ufs-root=1 obliges the kernel to carry the sheng PMGR integration and a pmgr=2 stand-in --
