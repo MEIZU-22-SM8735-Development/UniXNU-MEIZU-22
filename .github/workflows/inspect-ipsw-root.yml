@@ -29,6 +29,7 @@ jobs:
           repository: UniXNU/UniXNU
           ref: fdf81eaa832ce5c850d3c53c698407aa722a4653
           path: UniXNU
+          submodules: recursive
 
       - name: Check out the SoC support repository
         uses: actions/checkout@v4
