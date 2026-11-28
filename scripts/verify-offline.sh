@@ -38,6 +38,13 @@ if dtc -I dts -O dtb -o "$WORK/adt.dtb" -i "$SOC/dts" "$DEVICE/dts/m2582.dts" 2>
     else
         no 'gpu@3000000 is not disabled'
     fi
+    # A bus node the converter must translate through needs ranges, or the payload step refuses it
+    # with "spi@a90000: ranges is required for address translation".
+    if awk '/spi@a90000/,/touchscreen@0/' "$WORK/adt.dts" | grep -q 'ranges'; then
+        ok 'spi@a90000 carries ranges (the ADT converter translates touchscreen@0 through it)'
+    else
+        no 'spi@a90000 has no ranges'
+    fi
     for want in 0x4b0 0x88e3000 0x40 0x44030000; do
         if grep -qi "$want" "$WORK/adt.dts"; then ok "ADT carries $want"; else no "ADT is missing $want"; fi
     done

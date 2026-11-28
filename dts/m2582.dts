@@ -89,6 +89,9 @@
 		interrupts = <0 357 4>;
 		#address-cells = <1>;
 		#size-cells = <0>;
+		// The ADT converter translates a child's reg through every bus above it and refuses a bus
+		// without ranges; SPI chip selects are not memory addresses, so the mapping is empty.
+		ranges;
 
 		touchscreen@0 {
 			compatible = "synaptics,tcm-spi";
