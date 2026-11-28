@@ -37,7 +37,7 @@ def helper(name, path):
     return module
 
 
-def weak_defaults(source):
+def weak_defaults(source, cpp=False):
     """Zero weak definitions for the weak imports of a diagnostic source.
 
     The kernel link cannot leave weak imports undefined, so components that are
@@ -89,7 +89,10 @@ def weak_defaults(source):
                  if m.group(1) in named]
     # The defaults keep the declarations' unnamed parameters.
     pragma = ['#pragma clang diagnostic ignored "-Wc23-extensions"']
-    return '\n'.join(includes + pragma + lines) + '\n'
+    # A C++ source keeps its weak imports inside extern "C", so the stubs need C linkage as well:
+    # a mangled name would not match the reference and the link would still ask for the symbol.
+    body = (['extern "C" {'] + lines + ['}']) if cpp else lines
+    return '\n'.join(includes + pragma + body) + '\n'
 
 
 def main():
@@ -213,7 +216,10 @@ def main():
     # C++, because these are C++ declarations and the stub has to carry the mangled name.
     ram_block_source = ROOT / 'drivers/RamBlock/NativeRamBlock.cpp'
     ram_block_defaults = out / 'NativeRamBlockDefaults.cpp'
-    ram_block_defaults.write_text(weak_defaults(ram_block_source))
+    # The RAM block's weak imports sit inside its extern "C" block, so the stubs must carry C
+    # linkage too: without the wrapper the mangle does not match the reference and the link still
+    # asks for _ml_static_mfree_prepare.
+    ram_block_defaults.write_text(weak_defaults(ram_block_source, cpp=True))
     anchor = out / 'RootAnchor.c'
     anchor.write_text('#include <stdint.h>\nconst uint8_t verified_root_key[395] = {' +
                       ','.join(str(b) for b in key) + '};\n')
