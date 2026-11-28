@@ -1,0 +1,67 @@
+# iOS 27.0.1 (24A446) as shipped for iPhone18,1 (iPhone 17 Pro), chip 33104 (0x8150), board 12.
+# This profile does not exist upstream: UniXNU ships iPadOS 26/27 and macOS only, and the
+# identity a payload declares has to match the device class it is installed on.
+#
+# Measured from the shipping IPSW, not copied:
+#   kernelcache __TEXT vmaddr 0xfffffe0007004000 (same base as the iPadOS 27 kernelcache)
+#   kernelcache sha256 349c4692a6a85df0d396681f28d2d48dc04b95c6d60df0f94d84501e3d0c57e3
+#   all 31 prelink roots are present in that kernelcache
+#
+# Two values are still missing and both only matter past the text console:
+#   kernel.prelink.early_security_init  the AppleMobileFileIntegrity early initializer, to be
+#                                      located in this kernelcache (iPadOS: 0xfffffe00092551ac)
+#   root.*                             iOS 27 OS/SystemOS volume UUIDs and image digests (S4)
+["os"]
+"name" = "ios-27.0.1-24A446"
+"arch" = "arm64e"
+"darwin" = "25.5.0"
+"xnu_version" = "12377.121.6"
+"xnu_revision" = "ac9718fb1af618d5ce8678d0dc6e8a58f252216f"
+"driverkit_tag" = "xnu-12377.121.6"
+"trustcache_tag" = "xnu-8796.101.5"
+"ios_version" = "27.0"
+"abi" = []
+
+["ipsw"]
+"url" = "https://updates.cdn-apple.com/2026FallFCS/8451c50e-8b6f-4f5c-94c2-81469528464e/iPhone18,1_27.0.1_24A446_Restore.ipsw"
+"product" = "iPhone18,1"
+"version" = "27.0.1"
+"build" = "24A446"
+"device_class" = "v53ap"
+"chip_id" = 33104
+"board_id" = 12
+"fetch" = ["KernelCache", "DeviceTree", "StaticTrustCache", "Cryptex1,SystemTrustCache"]
+
+["kernel"]
+
+["kernel"."prelink"]
+"tool" = "kits/XnuPrelink/emit_prelink.py"
+"kernel" = "build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837.unstripped.noctf"
+"slide" = "-0x1000000"
+"kernelcache_sha256" = "349c4692a6a85df0d396681f28d2d48dc04b95c6d60df0f94d84501e3d0c57e3"
+"extra_args" = ["--fileset-reference", "build/xnu/fileset-reference/mach.release.bcm2837.unstripped.noctf", "--allow-missing"]
+"roots" = ["com.apple.AppleFSCompression.AppleFSCompressionTypeZlib", "com.apple.driver.AppleARMPlatform", "com.apple.driver.AppleARMWatchdogTimer", "com.apple.driver.AppleAudioClockLibs", "com.apple.driver.AppleEffaceableStorage", "com.apple.driver.AppleIISController", "com.apple.driver.AppleM2ScalerCSCDriver", "com.apple.driver.AppleMobileFileIntegrity", "com.apple.driver.ApplePMGR", "com.apple.driver.IODARTFamily", "com.apple.filesystems.apfs", "com.apple.iokit.CoreAnalyticsFamily", "com.apple.iokit.IOAVFamily", "com.apple.iokit.IOAudio2Family", "com.apple.iokit.IOCECFamily", "com.apple.iokit.IOCryptoAcceleratorFamily", "com.apple.iokit.IOGPUFamily", "com.apple.iokit.IOHDCPFamily", "com.apple.iokit.IOMobileGraphicsFamily", "com.apple.iokit.IOReportFamily", "com.apple.iokit.IOSlowAdaptiveClockingFamily", "com.apple.iokit.IOStorageFamily", "com.apple.iokit.IOSurface", "com.apple.kec.Libm", "com.apple.kec.corecrypto", "com.apple.kext.AppleMatch", "com.apple.kext.CoreTrust", "com.apple.security.AppleImage4", "com.apple.security.sandbox", "com.apple.iokit.IOHIDFamily", "com.apple.iokit.IOHIDEventDriver"]
+
+["adt"]
+
+["adt"."root"]
+
+["adt"."root"."string"]
+"model" = "iPhone18,1"
+"target-type" = "V53"
+"compatible" = "V53AP"
+
+["adt"."chosen"]
+
+["adt"."chosen"."string"]
+"osenvironment" = "main"
+"crypto-hash-method" = "sha2-384"
+
+["adt"."chosen"."u32"]
+"board-id" = 12
+"security-domain" = 1
+"certificate-production-status" = 0
+"effective-production-status-ap" = 0
+"certificate-security-mode" = 1
+"effective-security-mode-sep" = 1
+"amfi-only-platform-code" = 1

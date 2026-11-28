@@ -75,6 +75,12 @@ jobs:
       - name: Apply the firmware overlay
         run: uefi-overlay/scripts/apply-overlay.sh uefi-sheng
 
+      - name: Install this board's OS profile
+        # UniXNU resolves a profile as <core>/profiles/os/<name>, and upstream ships iPadOS for 27,
+        # not iOS. The payload's declared identity has to match the device class, so this board
+        # brings its own iOS 27 profile and installs it into the core checkout before building.
+        run: device/scripts/install-os-profiles.sh UniXNU
+
       - uses: actions/setup-python@v5
         with:
           python-version: "3.14"

@@ -24,7 +24,7 @@ schema_version = 2
 name = "m2582"
 soc = "SM8735"
 soc_source = "sm8735"
-os_profile = "ipados-27.0.1-24A446"   # [decision D1] arm64e, latest release, actively maintained
+os_profile = "ios-27.0.1-24A446"   # [decision D1] arm64e, latest release, actively maintained
 description = "Meizu 22 (M2582, SM8735 Tuna, Adreno 825)"
 kit = "m2582"
 example = false
@@ -76,7 +76,7 @@ archives = [
   # The iPadOS 27 kernelcache is an MH_FILESET with stripped symbols, so the prelink matches calls
   # against a symbol-bearing RELEASE build of the same XNU source. sheng's arm64e configuration
   # carries the same entry.
-  "build-fileset-release-reference.py --tree . --config DEVELOPMENT",
+  "build-fileset-release-reference.py --tree . --lto",
 ]
 
 # [kernel.prelink] — intentionally NOT set on this board.

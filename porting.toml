@@ -261,3 +261,14 @@ completion = ["Each claimed milestone has a reproducible command, a matching sou
 limits = ["Firmware-stage logging does not exist yet; the probing technique is kernel-side only so far."]
 next_action = ["Integrate the Advanced Logger and QR exporter in the firmware stage so S1 has logs."]
 evidence = ["docs/progress/2026-11-28-PAC探针.md"]
+
+[platform_seed]
+# The payload carries /chosen/unique-chip-id, read by the original Apple security components, so it
+# identifies one device. It never enters the repository: it is the repository secret
+# UNIXNU_UNIQUE_CHIP_ID of UniXNU-MEIZU-22.
+secret = "UNIXNU_UNIQUE_CHIP_ID"
+# Derivation, so the value is reproducible from this device alone:
+#   sha256("m2582:" + serial_number)[:8]   with serial_number 582VUHHM22248
+derivation = "sha256(\"m2582:\" + serial)[:8]"
+# Changing it changes the device identity and invalidates any keystore data derived from it.
+stable_per_device = true
