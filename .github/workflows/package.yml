@@ -129,8 +129,8 @@ jobs:
       - name: Restore build inputs
         uses: actions/cache/restore@v4
         with:
-          key: m2582-27-${{ github.run_id }}
-          restore-keys: m2582-27-
+          key: m2582-27-v2-${{ github.run_id }}
+          restore-keys: m2582-27-v2-
           path: |
             UniXNU/out/feeds
             UniXNU/out/m2582/*/tree/.cache/xnu-work
@@ -182,7 +182,7 @@ jobs:
         if: always()
         uses: actions/cache/save@v4
         with:
-          key: m2582-27-${{ github.run_id }}
+          key: m2582-27-v2-${{ github.run_id }}
           path: |
             UniXNU/out/feeds
             UniXNU/out/m2582/*/tree/.cache/xnu-work

@@ -121,7 +121,15 @@ def main():
     target = helper('source_target', ROOT / 'scripts/kernel_target.py')
     out = tree / 'build/m2582-source-storage'
     out.mkdir(parents=True, exist_ok=True)
-    header_report = headers.prepare(storage, '7edb88fbae296fb7c8ce2f64e115e116e566d51c', out / 'headers')
+    # The storage headers have to come from the IOStorageFamily revision the kernel build itself
+    # uses, which is whatever the resolved feed holds (the OS profile, not this script, pins that).
+    # Hardcoding the revision upstream happens to use breaks as soon as the profile pins another:
+    # CI keeps out/feeds in a cache, and its checkout was a different commit than the local one.
+    storage_revision = subprocess.check_output(['git', '-C', str(storage), 'rev-parse', 'HEAD'],
+                                               text=True).strip()
+    if len(storage_revision) != 40:
+        parser.error(f'{storage}: not a full git commit')
+    header_report = headers.prepare(storage, storage_revision, out / 'headers')
     # A bring-up image can carry one policy: the boot image must stay under the
     # 192 MiB fastboot limit, and the second table does not fit yet.
     tables_in_userdata = os.environ.get('XNU_SOURCE_STORAGE_TABLES', '') == 'userdata'
@@ -264,6 +272,7 @@ OSDefineOperatorMethods(IOBlockStorageDevice)
     archive.unlink(missing_ok=True)
     subprocess.run(['xcrun', 'ar', 'rcs', archive, *objects], check=True)
     report = dict(archive=str(archive), archive_sha256=build.sha(archive), sources=inputs,
+                  storage_revision=storage_revision,
                   headers=header_report, target=target.TRIPLE,
                   policy_bundle_sha256=build.sha(out / 'root-policies.bin'),
                   trusted_key_sha256=hashlib.sha256(key).hexdigest(), runtime_qualified=False)
