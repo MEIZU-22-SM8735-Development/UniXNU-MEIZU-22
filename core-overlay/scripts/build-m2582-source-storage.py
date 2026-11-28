@@ -209,7 +209,12 @@ OSDefineOperatorMethods(IOBlockStorageDevice)
     # BSD sources (sys/proc.h, the system calls) take kern_exec's flags.
     bsd = json.loads((obj / 'bsd/DEVELOPMENT/kern_exec.o.json').read_text().strip().rstrip(','))
     bsd_sources = {'BootWatchdogPolicy.c', 'BootDiagExport.c', 'WifiFirmware.c', 'BluetoothFirmware.c'}
+    # Staging the UFS transport into out/ breaks its sibling includes, so the driver's own
+    # directory is on the search path. VerifiedBlockPolicy.h is vendored in this repository's
+    # package/: the core keeps it inside the VirtioMmioBlock submodule as an untracked file, so a
+    # clean checkout (which is what CI builds) does not have it.
     includes = ['-I', str(out / 'headers/include'), '-I', str(ROOT / 'kits/VerifiedRoot/include'),
+                '-I', str(device / 'drivers/M2582Ufs'), '-I', str(device / 'package'),
                 '-I', str(ROOT / 'drivers/VirtioMmioBlock'), '-I', str(tree / '.cache/xnu-work/osfmk')]
     flags = ['-DNATIVE_UFS_SOURCE_API=1', '-DNATIVE_VERIFIED_BLOCK=1',
              '-DNATIVE_VERIFIED_BLOCK_MULTI_POLICY=1', '-DNATIVE_VERIFIED_POLICY_HANDOFF=1']
