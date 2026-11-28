@@ -46,9 +46,24 @@ def weak_defaults(source):
     Hidden visibility keeps the static kernel link from binding them at run time.
     """
     import re
+    # Declarations wrap: BootLog.c splits `extern uint64_t a, b,` / `  c __attribute__((weak_import));`
+    # over several lines, and a per-line scan silently skips those, which leaves the symbol undefined
+    # and fails the arm64e link on the address-of. Join each declaration first.
+    text = source.read_text()
+    statements, pending = [], ''
+    for line in text.splitlines():
+        stripped = line.strip()
+        if pending:
+            pending += ' ' + stripped
+        elif stripped.startswith('extern '):
+            pending = stripped
+        else:
+            continue
+        if pending.endswith(';'):
+            statements.append(' '.join(pending.split()))
+            pending = ''
     lines = []
-    for line in source.read_text().splitlines():
-        line = line.strip()
+    for line in statements:
         if not (line.startswith('extern ') and line.endswith('__attribute__((weak_import));')):
             continue
         decl = line[len('extern '):-len('__attribute__((weak_import));')].replace('__attribute__((weak_import))', '').strip()

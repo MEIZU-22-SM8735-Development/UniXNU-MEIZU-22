@@ -68,3 +68,42 @@
 // The debug UART (GENI SE7 @0xa9c000) is disabled until the UEFI firmware stage owns it; there is
 // no hardware serial console on this board during bring-up, see ../AGENTS.md §3.
 &uart { status = "disabled"; };
+
+// [measured] Touch: a Synaptics TCM controller on SPI4 (QUPV3 wrapper 1, SE4). The mainline port
+// (../Meizu_22_Linux linux/arch/arm64/boot/dts/qcom/meizu-m2582-touch.dtsi) documents the same
+// silicon: "synaptics,tcm-spi" at 0xa90000, 15 MHz, interrupt gpio176 (level low), reset gpio189,
+// pads gpio16..19, and DMA is mandatory because the SE reports FIFO_IF_DISABLE. The factory kernel
+// module is synaptics_tcm2_ts.ko (vendor_dlkm.img), and its device-tree keys are recorded in
+// docs/research/04-touch-synaptics-tcm.md.
+//
+// The ADT carries it so a touch driver can match on it; no driver consumes it yet, which is why
+// nothing references clocks, pinctrl, regulators or the GPI DMA channel: a disabled provider may
+// not be referenced, and the SoC DTSI keeps those parked until a driver needs them.
+&{/soc} {
+	spi4: spi@a90000 {
+		compatible = "qcom,geni-spi";
+		unixnu,adt-name = "spi4";
+		reg = <0 0x00a90000 0 0x4000>;
+		// GIC SPI 357, level high. Raw cells, like the SoC DTSI, because the ADT source does not
+		// include the dt-bindings headers (GIC_SPI 357 -> <0 357 4>).
+		interrupts = <0 357 4>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		touchscreen@0 {
+			compatible = "synaptics,tcm-spi";
+			unixnu,adt-name = "touch";
+			reg = <0>;
+			spi-max-frequency = <15000000>;
+			interrupt-parent = <&gic>;
+			// Inside the controller the attention line is gpio176 and reset is gpio189; the ADT has
+			// no TLMM provider yet, so they travel as data cells: <pin> <flags>, flags 1 = active low
+			// and 8 = level low, matching the mainline description.
+			unixnu,touch-irq-gpio = <176 8>;
+			unixnu,touch-reset-gpio = <189 1>;
+			unixnu,touch-panel-width = <1200>;
+			unixnu,touch-panel-height = <2670>;
+			unixnu,touch-report-hz = <120>;
+		};
+	};
+};
