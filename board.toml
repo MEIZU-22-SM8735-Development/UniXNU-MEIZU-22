@@ -100,6 +100,12 @@ include_dirs = ["soc:dts"]
 # Silicon/Qualcomm/<Soc>Pkg (SM8550=KailuaPkg, SM8750=PakalaPkg, no Tuna yet).
 config = "m2582"
 dsc = "Platforms/Meizu/m2582Pkg/m2582.dsc"
+# The boot image needs a device tree before it is packed: bootimg patches the splash node into it.
+# A preflight entry resolves against the build tree, so the script arrives through
+# scripts/install-core-overlay.sh (unixnu only looks for scripts in its own tree).
+preflight = [
+  "scripts/build-m2582-dtb.py",
+]
 fd = "Build/m2582Pkg/{target}_CLANGPDB/FV/SILICIUM_UEFI.fd"
 # [placeholder] FD base/size are compiled into BootShim and checked again by bootimg; they must
 # be measured from this device's memory map (the largest low-bank window that clears
