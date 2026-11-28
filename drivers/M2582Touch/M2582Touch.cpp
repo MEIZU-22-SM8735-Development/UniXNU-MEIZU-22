@@ -37,14 +37,14 @@ static const unsigned kSpiClockHz = 15000000;   // [measured] meizu-m2582-touch.
 
 // Publish one decoded report. The sequence bump is what the HID glue uses as a seqlock; write the
 // payload first and keep the counter odd only across the update.
-static void publish(const TcmTouchReport &report)
+static void publish(const TcmReport &report)
 {
     uint32_t count = report.count < 12 ? report.count : 12;
     native_touch_seq++;
     for (uint32_t i = 0; i < count; i++) {
-        native_touch_xs[i] = report.touches[i].x;
-        native_touch_ys[i] = report.touches[i].y;
-        native_touch_ids[i] = report.touches[i].id;
+        native_touch_xs[i] = report.objects[i].x;
+        native_touch_ys[i] = report.objects[i].y;
+        native_touch_ids[i] = report.objects[i].id;
     }
     native_touch_count = count;
     native_touch_hid_reports++;
@@ -58,24 +58,22 @@ static void publish(const TcmTouchReport &report)
 // provider; the ADT carries them as data cells for that reason. Until then the caller must poll.
 extern "C" int m2582_touch_poll(struct geni_spi *spi, uint8_t *buffer, size_t capacity)
 {
-    TcmFrame frame;
-    TcmTouchReport report;
+    TcmEntity config[TCM_MAX_ENTITIES];
+    size_t config_length;
+    TcmReport report;
 
     if (geni_spi_transfer(spi, nullptr, buffer, capacity, 1) != 0) {
         return -1;
     }
-    TcmResult result = tcm_frame_parse(buffer, capacity, &frame);
-    if (result == TCM_BAD_STATUS) {
+    // The report is answered in the shape of the config this driver sent; the SPI-level message
+    // header around it is still pending (see TcmFrame.h), so the payload is taken to start at the
+    // buffer for now and that is the one place to change when the framing is confirmed.
+    config_length = tcm_default_report_config(config, TCM_MAX_ENTITIES);
+    if (config_length == 0) {
         return -2;
     }
-    if (result != TCM_OK) {
+    if (tcm_report_decode(config, config_length, buffer, capacity, &report) != TCM_OK) {
         return -3;
-    }
-    if (frame.code != 0x01) {   // [pending] touch report code
-        return 0;
-    }
-    if (tcm_touch_decode(&frame, &report) != TCM_OK) {
-        return -4;
     }
     publish(report);
     return 0;
@@ -84,7 +82,8 @@ extern "C" int m2582_touch_poll(struct geni_spi *spi, uint8_t *buffer, size_t ca
 // TODO(S5): start() must
 //   1. reset the controller (gpio189 low -> high, reset-active-ms from the vendor keys),
 //   2. geni_spi_init / setup(SPI_MODE_0, cs 0) / set_clock(kSpiClockHz, ...),
-//   3. send tcm_command_enable_report() and poll, or wire the attention interrupt,
+//   3. send SET_TOUCH_REPORT_CONFIG with tcm_default_report_config()'s entities, then
+//      tcm_command_enable_report(), and poll or wire the attention interrupt,
 //   4. register the HID glue.
 extern "C" int m2582_touch_start(struct geni_spi *spi)
 {
