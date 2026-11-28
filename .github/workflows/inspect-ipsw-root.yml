@@ -56,13 +56,13 @@ jobs:
           from pathlib import Path
           import sys
           sys.path.insert(0, "UniXNU/scripts")
-          from unixnu.pipeline import Context
+          from unixnu import cli
+          from unixnu.config import Context
           from unixnu.ipsw import Ipsw
           from unixnu.userdata import image_size
 
-          device = Path("device").resolve()
-          core = Path("UniXNU").resolve()
-          ctx = Context(core, device, os.environ["OS_PROFILE"])
+          args = cli.parser().parse_args(["build", "userdata", "-D", "device", "--os", os.environ["OS_PROFILE"]])
+          ctx = Context(args)
           src = Ipsw(ctx)
           results = {}
           for window in ctx.board.get("userdata", {}).get("windows", []):
