@@ -145,3 +145,40 @@
 		};
 	};
 };
+
+// [measured] GPU / GMU / GPU-SMMU addresses, ready for an A8xx component that does not exist yet.
+// They stay disabled on purpose, and for two separate reasons:
+//   1. the mainline port has not brought this GPU up either -- the GMU's M3 reports
+//      FW_INIT_RESULT 0x901 against the expected 0x100, and the prime suspect is that the ABL
+//      already initialised the GPU for the splash, so it is not in the cold-boot state mainline's
+//      path assumes (docs/research/06-gpu-adreno825.md);
+//   2. a failing GPU probe makes every later reboot hang, because adreno_shutdown talks to a GMU
+//      that never came up inside device_shutdown().
+// Enabling these without both answers means a board that needs a physical power cycle per try.
+&{/soc} {
+	gpu@3000000 {
+		compatible = "qcom,adreno";
+		unixnu,adt-name = "gpu";
+		reg = <0 0x03d00000 0 0x52000>,
+		      <0 0x03d9e000 0 0x2000>,
+		      <0 0x03d61000 0 0x3000>;
+		reg-names = "kgsl_3d0_reg_memory", "cx_mem", "cx_dbgc";
+		interrupt-parent = <&gic>;
+		interrupts = <0 300 4>;            // GIC SPI 300, level high
+		unixnu,gpu-chip-id = <0x44030000>; // adreno-gpu-gen8-6-0
+		unixnu,gpu-speed-bin = <0x221c8000 0x138 0x9>;
+		status = "disabled";
+	};
+
+	gmu@3d37000 {
+		compatible = "qcom,adreno-gmu";
+		unixnu,adt-name = "gmu";
+		reg = <0 0x03d37000 0 0x68000>,
+		      <0 0x03d40000 0 0x10000>;
+		reg-names = "gmu", "gmu_ao_blk_dec0";
+		interrupt-parent = <&gic>;
+		interrupts = <0 304 4>, <0 305 4>;  // hfi, gmu (GIC SPI 304/305, level high)
+		unixnu,gmu-firmware = "gen80600_gmu.bin";
+		status = "disabled";
+	};
+};
