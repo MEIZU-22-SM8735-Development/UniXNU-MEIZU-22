@@ -88,24 +88,33 @@ jobs:
 
       - name: Tools
         run: |
-          # Only what this board's build actually calls. The GPU/shader and rust entries a device
-          # with an AdrenoMetal stack needs are deliberately absent: the M1 target is the text
-          # console, and the firmware side needs only a clang+lld-link CLANGPDB pair.
-          brew install dtc llvm@22 lld@22 cmake mtools ninja bison pkgconf unifdef \
+          # Exactly what unixnu calls (unixnu/util.py tool()): dtc with fdtget/fdtput, ipsw, lzfse,
+          # aea, mtools for the payload FAT, and the llvm/lld pair for CLANGPDB plus the llvm-*
+          # helpers. Xcode itself supplies clang, curl, hdiutil, aea and compression_tool.
+          brew install dtc llvm@22 lld@22 lzfse cmake mtools ninja bison pkgconf unifdef \
                        openssl@3 zstd blacktop/tap/ipsw
-          # EDK2's CLANGPDB toolchain needs lld-link, which Xcode does not ship.
+
+          # EDK2's CLANGPDB toolchain pair: Xcode ships clang but no lld-link.
           mkdir -p uefi-toolchain
-          for t in clang llvm-lib llvm-rc; do ln -sf "/opt/homebrew/opt/llvm@22/bin/$t" uefi-toolchain/$t; done
+          for t in clang llvm-lib llvm-rc; do ln -sf "/opt/homebrew/opt/llvm@22/bin/$t" "uefi-toolchain/$t"; done
           ln -sf /opt/homebrew/opt/lld@22/bin/lld-link uefi-toolchain/lld-link
           echo "CLANG_BIN=$PWD/uefi-toolchain/" >> "$GITHUB_ENV"
+
+          # llvm@22 is keg-only, so llvm-nm and friends are not on PATH unless exposed. Link only
+          # what the build asks for instead of putting a second clang in front of Xcode's.
+          mkdir -p "$HOME/tools"
+          for t in llvm-nm llvm-objcopy llvm-readelf llvm-size llvm-lib llvm-rc; do
+            ln -sf "/opt/homebrew/opt/llvm@22/bin/$t" "$HOME/tools/$t"
+          done
+          ln -sf /opt/homebrew/opt/lld@22/bin/lld-link "$HOME/tools/lld-link"
+          echo "$HOME/tools" >> "$GITHUB_PATH"
+
           # Fail fast, naming the tool, before forty minutes of build.
+          export PATH="$HOME/tools:$PATH"
           ok=1
           for t in clang xcodebuild make git ninja cmake dtc fdtget fdtput aea compression_tool \
-                   mformat mcopy ipsw; do
+                   mformat mcopy ipsw lzfse llvm-nm llvm-objcopy llvm-readelf llvm-size lld-link; do
             command -v "$t" >/dev/null || { echo "missing tool: $t"; ok=0; }
-          done
-          for t in lld-link llvm-lib llvm-rc; do
-            [ -x "uefi-toolchain/$t" ] || { echo "missing tool: $t"; ok=0; }
           done
           [ "$ok" = 1 ]
 
