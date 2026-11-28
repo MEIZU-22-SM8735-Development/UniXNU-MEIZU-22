@@ -156,18 +156,15 @@ title = "m2582 first boot: source 4K XNU to console"
 # window must therefore reach it (see owned_memory_size below). luming was blocked by exactly this.
 dram_size = "0x32a200000"
 panic_screen = true
+# [staged] M1 is "source 4K XNU to the text console": no root volume is mounted, so nothing here
+# asks for one. The arguments that belong to the UFS root stage arrive with it (S4), because
+# native-ufs-root=1 obliges the kernel to carry the sheng PMGR integration and a pmgr=2 stand-in --
+# claiming it now would trip unixnu's own check, exactly as it did on the first iOS run.
 kernel_args = [
   "-v",
   "debug=0x14e",
   "serial=3",
   "keepsyms=1",
-  "native-ufs-root=1",
-  "sheng-pmgr=2",
-  "sheng-smp=1",
-  "m2582-data-persist=2",
-  "-apfs_shared_datavolume",
-  "ml-timeout-lock-panic-scale=40",
-  "allow-root-hash-mismatch=1",
 ]
 
 [payload.adt]

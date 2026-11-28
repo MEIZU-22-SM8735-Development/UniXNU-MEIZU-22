@@ -157,7 +157,9 @@ jobs:
             UniXNU/out/m2582/*/*/kernel/*.json
 
       - name: Save build inputs
-        if: always() && success()
+        # Save even when the packaging step fails: the kernel compile records are the expensive part
+        # and the next iteration should not pay for them again.
+        if: always()
         uses: actions/cache/save@v4
         with:
           key: m2582-27-${{ github.run_id }}
