@@ -76,6 +76,8 @@ archives = [
   # S4: the source UFS runtime, the authenticated policy handoff and the verified-root check,
   # compiled into libM2582SourceStorage.a. The policy directory is resolved inside the build tree,
   # which is where install-core-overlay.sh places this repository's scripts/.
+  # Every component named in [components] include needs a recipe position here as well.
+  "component:RamBlock",
   "build-m2582-source-storage.py --tree . --policy-dir scripts/policies/ios-27.0.1-24A446",
   # The iPadOS 27 kernelcache is an MH_FILESET with stripped symbols, so the prelink matches calls
   # against a symbol-bearing RELEASE build of the same XNU source. sheng's arm64e configuration
