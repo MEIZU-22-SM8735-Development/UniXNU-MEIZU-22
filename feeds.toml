@@ -1,0 +1,15 @@
+# Sources of this board repository (DRAFT v1, 2026-11-28).
+#
+# UniXNU's own feeds.toml supplies xnu, libplatform, libdispatch, AvailabilityVersions, edk2,
+# libpthread and corecrypto. The board pins the shared SoC source here.
+#
+# [placeholder] UniXNU-SM8735-common is not published by anyone yet. Until it is, this feed points
+# at the local sibling checkout (../UniXNU-SM8735-common). Replace `local` with `git`+`commit`
+# (a reviewed 40-hex commit) before publishing this repository.
+
+[[source]]
+name = "sm8735"
+kind = "soc"
+local = "../UniXNU-SM8735-common"
+# git = "https://github.com/<owner>/UniXNU-SM8735-common.git"
+# commit = "<40 hex>"

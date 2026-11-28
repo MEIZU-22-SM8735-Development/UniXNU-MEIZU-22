@@ -1,0 +1,14 @@
+# Build output and fetched sources never leave the machine that made them.
+out/
+.cache/
+build/
+Build/
+
+# Local overrides that name this machine's paths.
+local.toml
+unixnu.local.toml
+
+# Scratch
+*.log
+*.tmp
+*.o

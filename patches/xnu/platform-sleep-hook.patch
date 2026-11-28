@@ -1,0 +1,19 @@
+diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
+index 53f9ce5..8402b91 100644
+--- a/osfmk/arm64/cpu.c
++++ b/osfmk/arm64/cpu.c
+@@ -100,6 +100,14 @@ extern void __attribute__((noreturn)) arm64_prepare_for_sleep(boolean_t deep_sle
+ extern void __attribute__((noreturn)) arm64_prepare_for_sleep(boolean_t deep_sleep);
+ #endif
+ extern void arm64_force_wfi_clock_gate(void);
++
++/*
++ * Board hook for a platform that owns CPU sleep. ArmCpu.c installs it when the CPU driver takes
++ * over sleep; while it stays NULL nothing calls it and Apple's arm64_prepare_for_sleep path is
++ * used unchanged. The definition lives in the kernel because a kext-side weak import cannot
++ * satisfy a kernel link.
++ */
++void (*arm64_platform_sleep_hook)(boolean_t boot_cpu) = NULL;
+ #if defined(APPLETYPHOON)
+ // <rdar://problem/15827409>
+ extern void typhoon_prepare_for_wfi(void);

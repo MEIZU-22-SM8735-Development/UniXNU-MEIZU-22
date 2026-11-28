@@ -1,0 +1,50 @@
+# Kernel configuration of the Meizu 22 (M2582) image.
+# CONFIG_XNU_<NAME> becomes XNU_<NAME> for the kernel build script; {tree} is the build tree.
+#
+# Stage M1 target is "source 4K XNU to the text console", so only what that needs is enabled.
+# Every entry here has to be justified by this board's own facts, not copied from another board.
+
+CONFIG_XNU_BUILD_ARCHIVES=y
+# An arm64e MH_EXECUTE for the iPadOS 27 fileset prelink is linked with chained fixups: that is what
+# makes the linker emit LC_SEGMENT_SPLIT_INFO (-Wl,-add_split_seg_info), which the prelink reads to
+# relocate the kernel's references into the fileset.
+CONFIG_XNU_KERNEL_CHAINED_FIXUPS=y
+
+# Apple sources built from the pinned revisions of the OS profile. ArmCpu's bring-up guard in
+# scripts/build-xnu-4k-baseline.sh requires the corecrypto source provider (with ArmDTPlatform as
+# the platform driver), and the pthread source-link recipe requires corecrypto as well.
+# The OS profile's ipados.config sets "prelinked", which makes the build drop
+# XNU_SOURCE_CORECRYPTO14 for prng_random.o only -- that leaves OSKext referencing
+# _source_corecrypto14_* with no definition. "source" keeps both sides consistent; it is what the
+# sheng arm64e defconfig overrides it to as well.
+CONFIG_XNU_CRYPTO_BOOTSTRAP="source"
+CONFIG_XNU_SOURCE_CORECRYPTO14=y
+CONFIG_XNU_SOURCE_PTHREAD=y
+
+# Platform and CPU: qcom,kryo topology, GICv3 and the ARM generic timer from the SoC DTSI.
+CONFIG_XNU_ARM_DT_PLATFORM=y
+CONFIG_XNU_ARMCPU=y
+CONFIG_XNU_NATIVE_ARCH_TIMER=y
+
+# 4 KiB kernel profile support (the arm64e profile builds XNU with 4 KiB pages).
+CONFIG_XNU_NATIVE_CS_HASH_CACHE=y
+CONFIG_XNU_NATIVE_PAN=y
+
+# Panic output: the only bring-up channel this board has is the framebuffer, so the panic text
+# must be rendered by the platform expert (no hardware UART, no USB serial in the payload stage).
+CONFIG_XNU_DT_PANIC_REGION=y
+
+# AMFI/PMGR: the arm64e profile restores AMFI in its prelink roots, which requires the trust
+# cache runtime. [placeholder] the PMGR instrument component does not exist for SM8735 yet.
+CONFIG_XNU_TRUST_CACHE_RUNTIME=n
+
+# Not applicable yet, and deliberately off:
+#   UFS        - the SM8735 transport is not a component yet (S4)
+#   Adreno     - the catalog implementation is A740/SM8550; this SoC is A8xx (S6)
+#   display    - the M1 console comes from the UEFI GOP hand-off, not from a display component
+#   virtio     - QEMU only
+# CONFIG_XNU_NATIVE_UFS is not set
+# CONFIG_XNU_NATIVE_ADRENO is not set
+# CONFIG_XNU_NATIVE_MOBILE_DISPLAY is not set
+# CONFIG_XNU_NATIVE_VIRTIO_CONSOLE is not set
+# CONFIG_XNU_BOOT_PROGRESS is not set

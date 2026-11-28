@@ -1,0 +1,70 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Meizu 22 (M2582) board hardware description, format 2 device repository.
+//
+// The SoC DTSI comes from the `sm8735` feed (../UniXNU-sm8735-common/dts/sm8735.dtsi). This file
+// supplies only what the board owns (docs/porting/soc-support.md step 2): RAM layout, reservations,
+// and which peripherals are enabled.
+//
+// Every value below is measured on this device; the source is named next to it and summarised in
+// ../AGENTS.md §2 and ../docs/PLAN-魅族22-UniXNU移植.md 附录 A.
+/dts-v1/;
+/include/ "sm8735.dtsi"
+
+/ {
+	model = "Meizu 22";
+	compatible = "meizu,m2582", "qcom,sm8735";
+
+	#address-cells = <2>;
+	#size-cells = <2>;
+
+	aliases {
+		serial0 = &uart;
+	};
+
+	// [measured] The one contiguous DRAM range the format-2 ADT can express (exactly one memory
+	// node; `[payload] dram_size` must equal its size).
+	//
+	// Live /proc/iomem: System RAM runs from 0x8c0000000, with the first reserved carve-out at
+	// 0xbea340000. The largest 2 MiB-aligned size that stays inside that window is
+	// 0x32a200000 (12.658 GiB), ending at 0xbea1fffff. 0x8c0000000 + 0x32a200000:
+	//   address high 0x8, low 0xc0000000;  size high 0x3, low 0x2a200000.
+	// The rest of the 16 GiB SKU is split by XPU carve-outs and cannot be expressed as one range.
+	memory@8c0000000 {
+		device_type = "memory";
+		reg = <0x8 0xc0000000 0x3 0x2a200000>;
+	};
+
+	reserved-memory {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		// [measured] live /proc/iomem: fc800000-ff2fffff reserved inside fc800000-ff7fffff,
+		// i.e. the ABL splash framebuffer, 0x2b00000 (44,032 KiB). The ABL powers the panel off
+		// when the boot-image DTB lacks this node, so board.toml `[[bootimg.dtb_node]]` re-adds
+		// the same range to the firmware FDT.
+		// Display facts for the future display component: 1200x2670 @120 Hz, DSC 1.2
+		// 10bpc->8bpp 2x600x30, stride lands at 4800 B (1200 * 4); UBWC is broken on this panel
+		// and is disabled in the mainline driver.
+		splash_region: framebuffer@fc800000 {
+			label = "cont_splash_region";
+			reg = <0 0xfc800000 0 0x2b00000>;
+			no-map;
+		};
+	};
+};
+
+// Storage is reachable: the SM8735 UFS host and PHY are described by the SoC DTSI and enabled
+// there. The root lives on the `userdata` GPT entry that was created on this board
+// (LBA 181,860,096..248,969,210, 256.0 GiB, see ../AGENTS.md §3).
+
+// First bring-up runs without a GPU or a display service: the XNU text console is drawn by the
+// platform expert through the UEFI GOP framebuffer that DarwinBoot hands over, exactly as the
+// luming SM8735 port does. Enabling these needs the A8xx component that does not exist yet (S6).
+&gpu { status = "disabled"; };
+&gmu { status = "disabled"; };
+&gpu_smmu { status = "disabled"; };
+
+// The debug UART (GENI SE7 @0xa9c000) is disabled until the UEFI firmware stage owns it; there is
+// no hardware serial console on this board during bring-up, see ../AGENTS.md §3.
+&uart { status = "disabled"; };

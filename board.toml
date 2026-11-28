@@ -1,0 +1,251 @@
+# Board description of the Meizu 22 (M2582, Qualcomm SM8735 "Tuna"), format 2.
+#
+# TARGET OS: iOS/iPadOS 27, arm64e (`ipados-27.0.1-24A446`, XNU 12377.121.6). The arm64e five
+# gates (FEAT_PAuth on every CPU, EL1 writable AP*Key registers, PAC not trapping, SoC support
+# published, native 4 KiB stage 1) are NOT yet measured on this device; see AGENTS.md §7.
+# iPadOS 27 kernelcache is MH_FILESET with stripped symbols, so the arm64 prelink map does not
+# apply the same way as on arm64 boards.
+#
+# DRAFT v2 (2026-11-28). Shape copied from the luming format-2 board (the only other SM8735
+# format-2 port) and re-derived from this device's own measurements. Every value is tagged:
+#   [measured]  read from the running mainline Linux on THIS device (2026-11-28) and/or the
+#               mainline DTS in ../Meizu_22_Linux/linux/arch/arm64/boot/dts/qcom/
+#   [adapted]   copied from luming / sheng / dada with the reason named
+#   [placeholder] required value missing; the comment names the input still needed
+#
+# Primary reference: infinityEX-RSXQ/UniXNU-luming-f2-ci (SM8735, Android boot image v4, iPadOS 17.7.11).
+# Secondary: UniXNU/UniXNU-sheng (SM8550, the only fully device-verified board) for the
+#            SHNGROOT + VerifiedRoot userdata recipe and the generic fields.
+#
+# Arrays REPLACE inherited arrays (UniXNU format-2 rule). Every array below must stay complete.
+schema_version = 2
+
+[board]
+name = "m2582"
+soc = "SM8735"
+soc_source = "sm8735"
+os_profile = "ipados-27.0.1-24A446"   # [decision D1] arm64e, latest release, actively maintained
+description = "Meizu 22 (M2582, SM8735 Tuna, Adreno 825)"
+kit = "m2582"
+example = false
+
+[components]
+# M1 (text console) needs no storage: the console is drawn by the platform expert through the
+# UEFI GOP hand-off, and the payload comes from the RAM disk the firmware publishes.
+# DEFERRED to S4: the SM8735 UFS transport (`LumingUfs` in the luming port) is not a catalog
+# component — it has to be vendored as a board module, and its storage-class/kext-binding
+# builders must come with it. Same for RamBlock/VerifiedRoot, which only matter once a root
+# filesystem exists.
+include = ["ArmDTPlatform", "ArmCpu", "SoftwareAES", "XnuPrelink", "DarwinBoot"]
+
+[userdata]
+# [measured] THIS DEVICE HAS NO userdata PARTITION: the mainline Linux install replaced it with
+# "linux" (/dev/sda24, 178,481,575 LBAs, Arch ext4 root). However the disk has 67,109,115 LBAs
+# (256.0 GiB) of UNALLOCATED space after `linux` (linux ends at LBA 181,860,095; GPT last usable
+# LBA is 248,969,210). GPT on /dev/sda uses 4096-byte LBAs.
+# [decision D2] create `userdata` in that free tail; no need to shrink Linux.
+# The values below are the planned geometry and NOT yet applied (creating a GPT entry needs the
+# user's go-ahead). Re-read them with `sfdisk -J /dev/sda` after the partition is created.
+first_lba = 181860096
+last_lba = 248969210
+lba_bytes = 4096
+# [measured] 67,109,115 LBAs * 4096 B = 274,878,935,040 B = 256.0 GiB.
+windows = [
+  { name = "OS", component = "OS" },
+  { name = "SystemOS", component = "Cryptex1,SystemOS", optional = true },
+]
+
+[kernel]
+defconfig = "m2582_defconfig"
+config_fragments = ["arch:configs/common.config", "soc:configs/sm8735.config",
+                    "os:configs/ipados.config"]
+patch_series = ["arch:patches/xnu/series", "soc:patches/xnu/series",
+                "os:patches/xnu/series", "device:patches/xnu/series"]
+# The arch profile ships `archives = []`, so every archive the kernel links must be listed here.
+# Order matters: a `component:<ID>` entry places that component's recipe, and its dependencies run
+# first. `build-corecrypto-14.py --namespace` is the second pass that puts corecrypto's symbols in
+# the kernel's own namespace -- without it the link fails on _source_corecrypto14_start_once.
+archives = [
+  "build-corecrypto-14.py",
+  "build-corecrypto-14.py --namespace",
+  "component:ArmDTPlatform",
+  "component:ArmCpu",
+  "component:SoftwareAES",
+  "build-software-aes-bindings.py",
+  "build-libpthread-kernel.py",
+  # The iPadOS 27 kernelcache is an MH_FILESET with stripped symbols, so the prelink matches calls
+  # against a symbol-bearing RELEASE build of the same XNU source. sheng's arm64e configuration
+  # carries the same entry.
+  "build-fileset-release-reference.py --tree . --config DEVELOPMENT",
+]
+
+# [kernel.prelink] — intentionally NOT set on this board.
+# The arm64e profile `ipados-27.0.1-24A446` already pins the XNU version, kernelcache sha256,
+# `slide = -0x1000000`, the 31 prelink roots (which include IOGPUFamily /
+# IOMobileGraphicsFamily / IOHIDFamily / IOHIDEventDriver) and its own `early_security_init`
+# (`...=0xfffffe00092551ac`, a different kernelcache base from the arm64 21H461 value).
+# Because format-2 arrays REPLACE inherited arrays, restating `roots` here would silently drop
+# the GPU/HID families the arm64e profile needs.
+#
+# Only add a key here when a measurement on THIS device demands it, and copy the profile's full
+# root list when doing so.
+
+[device_tree]
+source = "device:dts/m2582.dts"
+include_dirs = ["soc:dts"]
+
+[firmware]
+# [adapted] the UEFI port is a new SoC/board package inside a Mu-Silicium fork. The ecosystem
+# pattern is to add Platforms/<vendor>/<board>Pkg to the uefi-sheng fork (36 device Pkgs) plus
+# Silicon/Qualcomm/<Soc>Pkg (SM8550=KailuaPkg, SM8750=PakalaPkg, no Tuna yet).
+config = "m2582"
+dsc = "Platforms/Meizu/m2582Pkg/m2582.dsc"
+fd = "Build/m2582Pkg/{target}_CLANGPDB/FV/SILICIUM_UEFI.fd"
+# [placeholder] FD base/size are compiled into BootShim and checked again by bootimg; they must
+# be measured from this device's memory map (the largest low-bank window that clears
+# 0xfc800000..0xff300000). sheng uses 0xA7100000/0x300000; luming guessed the same. DO NOT trust.
+submodules = [
+  "Common/Mu",
+  "Common/Mu_OEM_Sample",
+  "Silicium-ACPI",
+  "Silicon/Silicium/OpensslPkg/Library/OpensslLib/openssl",
+]
+patches = [
+  "Resources/MuPatches/AsmMacroLib.patch",
+  "Resources/MuPatches/Auth-Service.patch",
+  "Resources/MuPatches/Boot-Manager.patch",
+  # Masks interrupts that have no registered handler (IPCC INTID 0x105 among them). The sheng
+  # platform notes make this mandatory: without it the firmware takes a spurious interrupt and
+  # dies before DXE. SM8735 uses the same IPCC block.
+  "Resources/MuPatches/Gic-Spurious.patch",
+  "Resources/MuPatches/Timer.patch",
+  "Resources/MuPatches/Usb-Bus.patch",
+]
+packages = [
+  "{uefi}",
+  "{uefi}/Platforms/Meizu",
+  "{tree}/package",
+  "{tree}/drivers/DarwinBoot",
+  "{edk2}",
+  "{uefi}/Common/Mu",
+  "{uefi}/Common/Mu_OEM_Sample",
+  "{uefi}/Silicon/Qualcomm",
+  "{uefi}/Silicon/Silicium",
+  "{uefi}/Silicium-ACPI",
+  "{uefi}/Silicium-ACPI/Silicon/Qualcomm",
+]
+
+[firmware.defines]
+ENABLE_SECUREBOOT = "0"
+DEVICE_MODEL = "m2582"
+MEMORY_PROTECTION = "TRUE"
+SHIP_MODE = "FALSE"
+BUILDID_STRING = "m2582-bringup"
+
+[payload]
+volume = "MEIZU22ESP"
+# [measured] boot partition is 96 MiB (100,663,296 B) and the stock image keeps ramdisk at
+# 0x01000000, so the FAT payload must stay under ~80 MiB. 80 MiB is the ceiling, not a target.
+size_mib = 80
+loader = "firmware"
+title = "m2582 first boot: source 4K XNU to console"
+# [measured] exactly one contiguous DRAM range is required. Live /proc/iomem gives
+#   0x8c0000000..0xbea340000 (top reserved from 0xbea340000) = 0x32a340000; the largest 2 MiB-aligned
+#   size that stays inside it is 0x32a200000 (12.658 GiB, ends 0xbea1fffff).
+# The ABL splash framebuffer 0xfc800000..0xff2fffff lives in the LOW bank; DarwinBoot's contiguous
+# window must therefore reach it (see owned_memory_size below). luming was blocked by exactly this.
+dram_size = "0x32a200000"
+panic_screen = true
+kernel_args = [
+  "-v",
+  "debug=0x14e",
+  "serial=3",
+  "keepsyms=1",
+  "native-ufs-root=1",
+  "sheng-pmgr=2",
+  "sheng-smp=1",
+  "m2582-data-persist=2",
+  "-apfs_shared_datavolume",
+  "ml-timeout-lock-panic-scale=40",
+  "allow-root-hash-mismatch=1",
+]
+
+[payload.adt]
+# [inherited] The arm64e profile's identity is iPad17,3 / board-id 12 / chip_id 33090; overriding
+# it makes MobileDevice fail to match the device class ("a software update is required"). A Mac
+# reads board-id, security-domain and chip-id over lockdown.
+chip_id = "33090"
+# [measured] must cover the ABL splash framebuffer at 0xfc800000 (low bank). 512 MiB is the
+# smallest 2 MiB-step size that can cover it below 4 GiB; DarwinBoot accepts 256 MiB..8 GiB.
+owned_memory_size = "0x20000000"
+# [inherited] profile `[payload.adt] root_match_volume_uuid` (the 27.0.1 OS volume), NOT the
+# 21H461 value `04769D26-...` that the arm64 ports use.
+root_match_volume_uuid = "2F8E6EED-68D5-4261-B8A3-12571BAA2DD4"
+packed_data_ramdisk = true
+persistent_data = false
+unique_chip_id = "required"
+# [measured] 8 cores, MPIDR Aff1 0..0x700 (Aff0 = 0)
+cpu_regs = "0,0x100,0x200,0x300,0x400,0x500,0x600,0x700"
+
+[adt]
+# [inherited] adt.root (model iPad17,3 / target-type J820 / compatible J820AP) and the
+# adt.chosen.u32 identity tuple (board-id 12, security-domain 1, certificate/effective
+# production and security modes, amfi-only-platform-code 1) all come from the arm64e profile.
+# Do not override them here: a board-level identity that does not match the IPSW's device class
+# breaks the MobileDevice lookup and the OS install path.
+[adt.chosen.string]
+crypto-hash-method = "sha2-384"
+[adt.chosen.u32]
+embedded-panic-log-size = 1048576
+
+[adt.defaults.u32]
+sleep-disabled = 1
+
+[adt.buttons]
+[adt.buttons.string]
+compatible = "buttons"
+device_type = "buttons"
+[adt.buttons.strings]
+# Meizu 22 has power + volume up/down, no home button.
+button-names = ["voldown", "volup"]
+[adt.buttons.u32]
+home-button-type = 2
+
+[bootimg]
+# [placeholder] The firmware DTB that goes into the boot image, built by the firmware preflight
+# from the board DTS through dtc. The ABL does not hand a usable DTB to the payload, so the boot
+# image must carry one (mainline Linux solves the same problem with a built-in DTB).
+dtb = "build/m2582/m2582.dtb"
+
+[bootimg.image]
+# [measured] stock M2582 boot.img: Android header v4, header_size 1584, kernel_size 36,387,328,
+# ramdisk_size 0, kernel_addr 0, tags_addr 0. Offsets are the stock mkbootimg arguments
+# (identical to luming's proven v4 values).
+#
+# [measured] kernel_compression = "none": the ABL on this board rejected a gzip kernel field and
+# marked the slot unbootable, while the mainline Linux image (a raw Image in the same field)
+# boots. The field is BootShim+FD+DTB, about 3.2 MB, which fits the 96 MiB partition easily.
+kernel_compression = "none"
+base = 0x0
+kernel_offset = 0x8000
+ramdisk_offset = 0x01000000
+tags_offset = 0x100
+pagesize = 4096
+header_version = 4
+
+# [measured] live /proc/iomem: fc800000-ff2fffff reserved inside fc800000-ff7fffff.
+# ABL powers the panel off when the boot-image DTB lacks this node.
+[[bootimg.dtb_node]]
+path = "/reserved-memory/splash_region"
+props = [
+  { name = "label", type = "s", value = "cont_splash_region" },
+  { name = "reg", type = "x", value = ["0x0", "0xfc800000", "0x0", "0x2b00000"] },
+]
+
+[package]
+# The UniXNU core checkout, relative to this repository. scripts/package.sh reads it.
+unixnu = "../UniXNU"
+
+[package.defconfig]
+# One entry per OS profile this board serves; the packaging script selects by --os.
+"ipados-27.0.1-24A446" = "m2582_defconfig"

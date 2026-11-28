@@ -1,0 +1,263 @@
+schema_version = 1
+
+[device]
+name = "m2582"
+soc = "SM8735"
+os_profile = "ipados-27.0.1-24A446"
+summary = "Meizu 22 (M2582, SM8735 Tuna, Adreno 825), arm64e. Format-2 skeleton: four-profile resolution works, UEFI firmware port in progress."
+
+[[area]]
+id = "configuration"
+status = "in-progress"
+components = ["ArmDTPlatform", "ArmCpu", "SoftwareAES", "XnuPrelink", "DarwinBoot"]
+paths = ["board.toml", "feeds.toml", "configs/**", ".gitmodules", ".github/**", ".gitignore"]
+inputs = [
+  "SoC feed is the local ../UniXNU-SM8735-common checkout (feeds.toml `local`); nothing is published yet.",
+  "OS profile ipados-27.0.1-24A446 (arm64e, XNU 12377.121.6, iPad17,3 / j820ap / chip_id 33090 / board_id 12).",
+  "Board identity and geometry measured on the running device: 16 GiB SKU, GPT on /dev/sda with 4096-byte LBAs.",
+]
+configuration = [
+  "board.toml pins soc_source = sm8735 and os_profile = ipados-27.0.1-24A446; [package] unixnu = ../src/UniXNU.",
+  "[kernel.prelink] is intentionally NOT set: the arm64e profile already pins slide, the 31 prelink roots and early_security_init, and arrays replace instead of merging.",
+]
+procedure = [
+  "./unixnu defconfig m2582_defconfig -D ../UniXNU-MEIZU-22",
+  "./unixnu status --json  (expect arch=arm64e, soc=UniXNU-SM8735-common, os=ipados-27.0.1-24A446, device=m2582)",
+]
+findings = [
+  "Resolution succeeds: 4 profiles, 5 components pinned to revisions, 73-patch order, 21 modules (2026-11-28).",
+  "LumingUfs and RamBlock/VerifiedRoot were removed from [components].include for M1: the UFS transport is not a catalog component and the console milestone needs no storage.",
+  "The catalog's components declare os_abi ipados-17.7.11-21H461 only; the resolver accepts the 27.0.1 arm64e profile, which stays an open ABI-compatibility question for S3.",
+]
+completion = ["All source pins resolve; every selected component has a record; status shows the intended overrides and patch order."]
+limits = ["The SoC feed is a local checkout with source_revision = local; the repository is unpublished.", "No OS ABI audit has been run against the components for the arm64e profile."]
+next_action = ["Publish UniXNU-SM8735-common and pin a 40-character commit; run the ABI audit before the first kernel build."]
+evidence = ["docs/progress/2026-11-28-立项与arm64e判定.md"]
+
+[[area]]
+id = "firmware"
+status = "planned"
+components = ["DarwinBoot"]
+paths = ["proprietary-files.txt", "scripts/*firmware*", "scripts/check-*", "dts/**"]
+inputs = [
+  "Boot chain measured: PBL -> XBL -> uefi partition (EDK2 DXE + uefisecapp) -> ABL -> boot_a|boot_b Android boot image v4.",
+  "Stock boot.img: header v4, header_size 1584, kernel_size 36,387,328, ramdisk_size 0, kernel_addr 0, tags_addr 0; partition limit 96 MiB.",
+  "The ABL rejects `fastboot boot` (`remote: unknown command`); every iteration must be flashed.",
+  "The ABL hands no usable DTB to the payload, so the boot image must carry one (mainline Linux uses a built-in DTB for the same reason).",
+  "Only the boot partition is writable: xbl/uefi/abl carry a signature chain checked by uefisecapp.",
+]
+configuration = [
+  "[bootimg.image] carries the stock v4 offsets (base 0x0, kernel_offset 0x8000, ramdisk_offset 0x01000000, tags_offset 0x100, pagesize 4096).",
+  "[[bootimg.dtb_node]] re-adds /reserved-memory/splash_region (0xfc800000 + 0x2b00000) or the ABL powers the panel off.",
+  "[bootimg] dtb is a placeholder path until the firmware preflight builds it.",
+]
+procedure = [
+  "Fork the Mu-Silicium multi-device tree (uefi-sheng), add Platform/Meizu/m2582Pkg and Silicon/Qualcomm/TunaPkg.",
+  "Integrate UniXNU, UniXNUDxe, UniXNURamDiskDxe, DarwinBoot, DiskIoDxe and FAT into the DSC/FDF, plus the Advanced Logger and QR log exporter.",
+  "./unixnu build firmware --uefi ../uefi-meizu22 ; ./unixnu bootimg --uefi ../uefi-meizu22 --dtb <m2582.dtb>",
+  "fastboot flash boot_b (boot_a keeps the known-good mainline Linux).",
+]
+findings = [
+  "The device's own uefi.img contains an EDK2 DXE core and DXE FV, so the platform already speaks UEFI under XBL; the port only replaces what ABL loads from the boot partition.",
+  "No hardware UART is known to be accessible and the Mu-Silicium tree has no Qualcomm UsbSerial DXE, so firmware logs are framebuffer + Advanced Logger QR only.",
+  "A probe kernel built from the mainline tree and flashed to boot_b boots and brings the USB ACM console back within ~12 s, which validates the flash-and-boot loop this stage depends on.",
+]
+completion = ["Firmware image builds, enters UniXNU, publishes the framebuffer and preserves the documented memory reservations."]
+limits = ["The UEFI package does not exist yet; FD base/size are unmeasured and gated on the memory map.", "No vendor DXE inventory has been extracted from the stock uefi.img yet."]
+next_action = ["Create m2582Pkg/TunaPkg in the uefi-sheng fork; measure FD base/size from the memory map before the first flash."]
+evidence = ["docs/progress/2026-11-28-PAC探针.md"]
+
+[[area]]
+id = "cpu"
+status = "in-progress"
+components = ["ArmCpu", "ArmDTPlatform"]
+paths = ["dts/m2582.dts", "package/CpuFreq*"]
+inputs = [
+  "8 CPUs, MPIDR Aff1 0x000..0x700 with Aff0 = 0; Cortex-X4 + A720 mix (MIDR 0x410fd821 / 0x410fd811 observed).",
+  "GICv3: GICD 0x17100000/0x10000, GICR 0x17180000/0x200000, redistributor stride 0x40000.",
+  "ARM generic timer: PPI 13/14/11/12 at 19.2 MHz -> virtual timer INTID 27 (same PPI list as the luming SM8735 port).",
+  "PSCI with the SMC conduit.",
+]
+configuration = ["dts/sm8735.dtsi carries the CPU list, PSCI and the GIC; the board DTS supplies only memory and reservations.", "CONFIG_XNU_ARMCPU and CONFIG_XNU_NATIVE_ARCH_TIMER are enabled in m2582_defconfig."]
+procedure = ["Compile the board DTS and inspect the ADT CPU/GIC resources before the first boot (docs/porting/device-tree)."]
+findings = [
+  "The virtual timer INTID 27 is inherited from the luming SM8735 measurement because the PPI list matches; it has not been measured on this board yet.",
+  "The converter has no typed binding for `virtual-timer-intid`, so the property is documentation until the arch profile consumes it.",
+]
+completion = ["Every enabled CPU reaches its entry checkpoint and timer/IPI handling works on each enabled CPU."]
+limits = ["Untested on hardware; the whole CPU stage depends on S1 booting at all.", "No per-CPU MIDR map recorded (two distinct part numbers seen on one boot)."]
+next_action = ["First boot with cpus=1, then enable the remaining cores one at a time."]
+evidence = []
+
+[[area]]
+id = "memory"
+status = "in-progress"
+components = []
+paths = ["dts/**", "package/*Smmu*", "package/*Memory*"]
+inputs = [
+  "Live /proc/iomem: System RAM from 0x8c0000000 with the first reserved carve-out at 0xbea340000.",
+  "Largest 2 MiB-aligned contiguous window: 0x8c0000000 + 0x32a200000 = 12.658 GiB, ends 0xbea1fffff.",
+  "The 16 GiB SKU is otherwise fragmented by XPU carve-outs (low bank 0x80000000.. and holes at 0x8af8fe000, 0x8b7f00000, 0x8b9f00000).",
+  "ABL splash framebuffer 0xfc800000 + 0x2b00000 sits in the low bank, outside the DRAM window.",
+]
+configuration = ["dts/m2582.dts memory node = 0x8c0000000/0x32a200000; board.toml [payload] dram_size must equal it.", "[payload.adt] owned_memory_size = 0x20000000 (512 MiB) so the DarwinBoot window can reach the framebuffer below 4 GiB."]
+procedure = ["Compare the ADT memory window with the DTS node and with payload.dram_size before the first kernel build."]
+findings = [
+  "Format 2 needs exactly one contiguous DRAM range, so most of the 16 GiB SKU cannot be expressed; this is the same shape the luming port had to accept.",
+  "DarwinBoot allocates its own contiguous window (256 MiB default, up to 8 GiB in 2 MiB steps). The luming port was blocked because its 256 MiB window did not cover 0xfc800000; 512 MiB is chosen here for that reason.",
+]
+completion = ["All handoff regions are accounted for and each enabled DMA engine accesses its allocated range with the documented cache policy."]
+limits = ["512 MiB is a reasoned choice, not a measured DarwinBoot acceptance.", "No SMMU/DMA analysis exists yet because no DMA-capable component is selected."]
+next_action = ["Measure the DarwinBoot window at the first kernel boot and record the accepted value."]
+evidence = ["AGENTS.md §2"]
+
+[[area]]
+id = "storage"
+status = "planned"
+components = []
+paths = ["drivers/*Ufs*", "scripts/*ufs*", "scripts/*storage*", "scripts/*userdata*"]
+inputs = [
+  "UFS host 0x1d84000/0x3000 + ICE 0x1d88000/0x18000 + MCQ SQD 0x1da5000/0x2000 + MCQ VS 0x1da4000/0x10 (live DT reg-names).",
+  "PHY 0x1d80000/0x2000, qcom,tuna-qmp-ufs-phy (niobe generation), 2 lanes per direction, SPI 265, reset GPIO TLMM 191.",
+  "GCC is qcom,tuna-gcc at 0x100000/0x1f4200; the nine UFS clocks are core_clk, bus_aggr_clk, iface_clk, core_clk_unipro, core_clk_ice, ref_clk, tx_lane0_sync_clk, rx_lane0_sync_clk, rx_lane1_sync_clk.",
+  "userdata GPT entry created on this board: LBA 181,860,096..248,969,210 (256.0 GiB, 4096-byte LBAs).",
+]
+configuration = ["Storage is deferred out of M1: no storage component is selected and CONFIG_XNU_NATIVE_UFS is off.", "[userdata] in board.toml carries the geometry and the OS/SystemOS windows."]
+procedure = ["Port the luming SM8735 transport as a board module, with the storage-class and kext-binding builders it requires."]
+findings = [
+  "The luming port proves the SM8735 controller can be adopted and the GPT read; its transport is a board module, not a catalog component.",
+  "This board had no userdata partition (the mainline install replaced it with `linux`); a new 256 GiB entry was created in the unallocated tail instead of shrinking Linux.",
+]
+completion = ["Host: register, clock, link and SMMU facts match the board inventory and the component builds from source.", "Reads: capacity, GPT and known blocks are correct; the OS/SystemOS windows stay inside userdata.", "Root: the configured volume mounts and launchd starts; persistence survives reboot."]
+limits = ["No storage driver exists for this board yet; the transport's clock/reset assumptions are inherited from the luming port.", "Root image and Data seed require the IPSW and the profile's volume UUIDs."]
+next_action = ["Build the M1 console first, then vendor the UFS transport with its storage-class builders."]
+evidence = ["docs/progress/2026-11-28-立项与arm64e判定.md"]
+
+[[area]]
+id = "display"
+status = "planned"
+components = []
+paths = ["package/*Display*", "package/*Framebuffer*", "package/*Backlight*", "scripts/*display*"]
+inputs = [
+  "ABL splash framebuffer 0xfc800000 + 0x2b00000 (44,032 KiB), label cont_splash_region.",
+  "Panel vtdr6130a, 1200x2670 @120 Hz (also 90 Hz), DSC 1.2 10bpc->8bpp 2x600x30, link 1.1 GHz; UBWC is broken on this panel and disabled in the mainline driver.",
+  "UEFI GOP hands the framebuffer to DarwinBoot; the M1 console is drawn by the platform expert (same route as luming).",
+]
+configuration = ["No display component for M1; the console comes from the GOP hand-off.", "The board DTS keeps the splash reservation so the ABL does not power the panel off."]
+procedure = ["First: text console through boot_args Video. Later: a display component with the panel/backlight/regulator inputs."]
+findings = ["The mainline port already drives this panel (DPU 0xae01000, DSI 0xae94000, PHY 0xae95000, TE GPIO 77), so the panel facts are measured rather than reverse-engineered."]
+completion = ["A known frame appears with correct geometry and colors, then userland presentation and backlight controls work."]
+limits = ["Only the framebuffer path is in scope for M1; there is no DSI/DPU component and the GPU family has no catalog component."]
+next_action = ["Record the first console frame at S3, then scope the display component from the mainline panel driver."]
+evidence = ["AGENTS.md §2"]
+
+[[area]]
+id = "input"
+status = "planned"
+components = []
+paths = ["package/*Touch*", "package/*Button*", "scripts/*touch*"]
+inputs = [
+  "Touch is a Synaptics TCM touchscreen on SPI4 (GENI SE4 at 0xa90000), not Novatek, so sheng's ShengNovatekTouch does not apply.",
+  "PMIC set: PMK8550 + PMIH010X + PMXR2230 + PM8550VS-G + PMD8028; the key nodes live on PMIC/SPMI.",
+]
+configuration = ["No input component for M1: the console milestone needs no touch."]
+procedure = ["Write a Synaptics TCM transport on top of a GENI SPI controller component; reuse the HID framing shape of ShengHidInput."]
+findings = ["Input is required for Setup/SpringBoard interaction, not for the console milestone.", "QcomGeniSpi exists in the catalog and is the generic GENI SPI controller, so only the TCM protocol and the sensor configuration are new."]
+completion = ["Touches map to the display, simultaneous contacts keep stable IDs, release events arrive, and buttons produce expected HID reports."]
+limits = ["No TCM protocol driver, no measured interrupt/reset GPIO map, no sensor configuration yet."]
+next_action = ["Extract the touch node (IRQ, reset GPIO, SPI mode/frequency) from the mainline DTS and the factory runtime DT."]
+evidence = []
+
+[[area]]
+id = "gpu"
+status = "not-applicable"
+components = []
+paths = ["package/*Gpu*", "package/*Adreno*", "scripts/*adreno*"]
+inputs = [
+  "GPU is qcom,adreno-gpu-gen8-6-0 (Adreno 825, chipid 0x44030000) at 0x3d00000, GMU 0x3d37000, GPU SMMU 0x3da0000, gpucc 0x3d90000, GX GDSC at gpucc+0x24.",
+  "GMU firmware gen80600_gmu.bin is available in the mainline workspace firmware/ tree.",
+]
+configuration = ["CONFIG_XNU_NATIVE_ADRENO stays off: the catalog component implements the A740/SM8550 interface."]
+procedure = ["S6: write an A8xx component plus kits/Sm8735Platform (GMU command database, GPU SMMU), using the A8xx register specification and the working mainline kgsl driver as references."]
+findings = [
+  "The catalog has no A8xx entry; the only verified GPU component is Adreno740 (sheng/SM8550).",
+  "The mainline port already runs this GPU (Mesa 26.2.6 turnip, OpenGL ES verified), so register semantics have a working reference implementation.",
+]
+completion = ["GPU submissions complete, mapping/fence handling is correct, a known image renders, and the selected Metal client presents it."]
+limits = ["Not applicable to the M1/M2 milestones; the GPU is the largest remaining risk and is scheduled on its own."]
+next_action = ["Keep GPU out of the critical path until the console and userland milestones land."]
+evidence = ["research/03-local-mainline-assets.md"]
+
+[[area]]
+id = "network"
+status = "planned"
+components = []
+paths = ["drivers/*Wifi*", "package/*Wifi*", "scripts/*wifi*"]
+inputs = ["Wi-Fi is WCN7850 ath12k on PCIe0 0x1c00000 (ath12k_pci at 0x40400000).", "Bluetooth is WCN7750 on GENI UART14 0x898000."]
+configuration = ["Nothing selected for M1."]
+procedure = ["Reuse Ath12kWifi (ath12k transport, MHI/QRTR) and QcaBluetooth (GENI UART) with this board's firmware."]
+findings = ["Both chips are the same families the catalog already implements, which makes networking one of the cheaper later milestones."]
+completion = ["Scanning, association, address configuration and sustained traffic pass with the selected firmware."]
+limits = ["No firmware extraction or PCIe enumeration done on the XNU side."]
+next_action = ["After userland: extract the ath12k/WCN firmware from the stock partitions and adapt Ath12kWifi."]
+evidence = []
+
+[[area]]
+id = "audio"
+status = "not-applicable"
+components = []
+paths = ["package/*Adsp*", "package/*Audio*", "scripts/*adsp*"]
+inputs = ["Battery/charging and the audio DSP both route through the ADSP (PMIC GLINK), not SPMI.", "The factory audio topology is in vendor-ref/audioreach-topology."]
+configuration = ["Nothing selected; the catalog has no ADSP/GPR/AudioReach component."]
+procedure = ["Out of scope until userland; would need a DSP transport, GPR and an AudioReach topology compiler."]
+findings = ["Audio is not on the critical path for any milestone in this plan."]
+completion = ["Each declared route carries the selected audio format through playback or capture and handles start/stop correctly."]
+limits = ["Not started; no ADSP transport exists."]
+next_action = ["Keep out of scope; revisit after G5."]
+evidence = []
+
+[[area]]
+id = "power"
+status = "planned"
+components = []
+paths = ["package/*Battery*", "package/*Power*", "package/*PlatformPower*", "scripts/*power*"]
+inputs = ["PMIC set PMK8550 + PMIH010X + PMXR2230 + PM8550VS-G + PMD8028.", "GCC 0x100000/0x1f4200, RPMh-backed rails, and the GX GDSC for the GPU domain.", "Gunyah is present and owns EL2; the payload runs at EL1."]
+configuration = ["No power component for M1: the ABL leaves the rails up and the payload inherits that state."]
+procedure = ["S5: enumerate rails from the factory runtime DT and the vendor modules, then publish them through an IOKit power tree."]
+findings = ["The mainline port has a complete regulator map in meizu-m2582-regulators.dtsi and meizu-m2582-power.dtsi, which is the input for this area.", "AMFI's PMGR instrument is still an open question: no SM8735 PMGR component exists, and CONFIG_XNU_TRUST_CACHE_RUNTIME is off for M1."]
+completion = ["All components that consume power own their rails explicitly; no rail is left to an implicit firmware state."]
+limits = ["No rail inventory for the XNU load yet.", "AMFI/PMGR path unbuilt on SM8735."]
+next_action = ["Carry the mainline regulator map into the XNU power tree once the console boots."]
+evidence = []
+
+[[area]]
+id = "packaging"
+status = "in-progress"
+components = ["XnuPrelink"]
+paths = ["scripts/package.sh", "package/**", "patches/**"]
+inputs = ["Payload volume MEIZU22ESP, 80 MiB ceiling from the 96 MiB boot partition and the 0x01000000 ramdisk offset.", "board.toml [package] points at ../src/UniXNU; [package.defconfig] maps the arm64e profile to m2582_defconfig."]
+configuration = ["scripts/package.sh is the unmodified template copy (a board changes board.toml, never the script)."]
+procedure = ["scripts/package.sh --os 27 runs deps, preflight, patches, build, pack and verify through unixnu release."]
+findings = ["The resolver already produces a 73-patch order and 21 modules for this board, which is the input every artifact build consumes.", "The payload size ceiling has not been measured against a real arm64e payload yet."]
+completion = ["Kernel and prelink succeed, the payload contains all declared inputs, and the boot image matches the bootloader format and size limit."]
+limits = ["No artifact has been built yet: fetch is in progress and the firmware package does not exist."]
+next_action = ["Quantify payload size and the 96 MiB margin, then build kernel/package/payload for the first time."]
+evidence = []
+
+[[area]]
+id = "diagnostics"
+status = "in-progress"
+components = []
+paths = ["scripts/check-*", "scripts/probe-*", "docs/**"]
+inputs = ["No hardware UART confirmed; the only bring-up channels are the framebuffer, panic screen and Advanced Logger QR.", "The mainline kernel boots with an embedded initramfs and a USB ACM console, which is available only after the kernel runs."]
+configuration = ["CONFIG_XNU_DT_PANIC_REGION is enabled so panic text is rendered on the framebuffer."]
+procedure = ["Record each milestone with a reproducible command and a device observation (screenshot/serial capture); keep the porting record current."]
+findings = [
+  "A mainline kernel probe measured the arm64e gate values on this board: PAC is functional (PACDA signs, AUTDA verifies, wrong modifier raises FPAC) while ID_AA64ISAR1_EL1 reports APA=API=0, i.e. Gunyah masks the ID view.",
+  "PAC key registers are writable and FEAT_FPAC exists; ID_AA64MMFR0_EL1 reports 4 KiB granule support.",
+  "The measurement loop that this whole project will rely on was exercised end to end: build -> pack -> flash boot_b -> capture.",
+]
+completion = ["Each claimed milestone has a reproducible command, a matching source/image revision and an accessible result."]
+limits = ["Firmware-stage logging does not exist yet; the probing technique is kernel-side only so far."]
+next_action = ["Integrate the Advanced Logger and QR exporter in the firmware stage so S1 has logs."]
+evidence = ["docs/progress/2026-11-28-PAC探针.md"]

@@ -1,0 +1,161 @@
+name: package
+
+# scripts/package.sh of this repository on a macOS runner, with the UniXNU core, the SM8735 SoC
+# support repository and the firmware tree beside it, in the layout board.toml and feeds.toml name.
+#
+# The firmware tree is not a fork: the uefi-sheng checkout is upstream at the commit pinned in
+# UniXNU-UEFI-MEIZU-22/upstream.toml, and the overlay repository is laid over it before the build.
+#
+# The platform seed comes from the repository secret UNIXNU_UNIQUE_CHIP_ID and is baked into the
+# images, so the run's artifacts belong to one device alone: download them, then delete the run.
+
+on:
+  workflow_dispatch:
+    inputs:
+      os:
+        description: "OS profile of the images"
+        type: choice
+        options: ["27"]
+        default: "27"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: package-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  package:
+    # iOS 27 SDK (Xcode 26.6) is only on the macOS 26 images.
+    runs-on: macos-26
+    timeout-minutes: 360
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+      UNIXNU_IPSW_JOBS: 16
+      GITHUB_TOKEN: ${{ github.token }}
+
+    steps:
+      - name: Check out the device repository
+        uses: actions/checkout@v4
+        with:
+          path: device
+          submodules: recursive
+
+      - name: Check out the UniXNU core
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          # Pinned: the tree this device's board.toml, defconfig and patches were written against.
+          ref: fdf81eaa832ce5c850d3c53c698407aa722a4653
+          path: UniXNU
+          submodules: recursive
+
+      - name: Check out the SoC support repository
+        uses: actions/checkout@v4
+        with:
+          repository: MEIZU-22-SM8735-Development/UniXNU-SM8735-common
+          path: UniXNU-SM8735-common
+
+      - name: Check out the firmware tree (upstream, pinned)
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/uefi-sheng
+          ref: b303410c8e401fc9419ae65a024356ed09a438ef
+          path: uefi-sheng
+          # Binaries/ carries the vendor blobs the firmware volume is assembled from.
+          submodules: recursive
+
+      - name: Check out the firmware overlay
+        uses: actions/checkout@v4
+        with:
+          repository: MEIZU-22-SM8735-Development/UniXNU-UEFI-MEIZU-22
+          path: uefi-overlay
+
+      - name: Apply the firmware overlay
+        run: uefi-overlay/scripts/apply-overlay.sh uefi-sheng
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+
+      - name: Tools
+        run: |
+          brew install dtc llvm lld llvm@22 lld@22 cmake mtools ninja glslang shaderc \
+                       spirv-tools bison pkgconf unifdef openssl@3 zstd blacktop/tap/ipsw
+          brew install rustup && rustup toolchain install stable --profile minimal --component rust-src || true
+          # EDK2's CLANGPDB toolchain needs lld-link, which Xcode does not ship.
+          mkdir -p uefi-toolchain
+          for t in clang llvm-lib llvm-rc; do ln -sf "/opt/homebrew/opt/llvm@22/bin/$t" uefi-toolchain/$t; done
+          ln -sf /opt/homebrew/opt/lld@22/bin/lld-link uefi-toolchain/lld-link
+          echo "CLANG_BIN=$PWD/uefi-toolchain/" >> "$GITHUB_ENV"
+          # Fail fast, naming the tool, before forty minutes of build.
+          ok=1
+          for t in clang xcodebuild make git ninja cmake dtc fdtget fdtput aea compression_tool \
+                   mformat mcopy ipsw; do
+            command -v "$t" >/dev/null || { echo "missing tool: $t"; ok=0; }
+          done
+          for t in lld-link llvm-lib llvm-rc; do
+            [ -x "uefi-toolchain/$t" ] || { echo "missing tool: $t"; ok=0; }
+          done
+          [ "$ok" = 1 ]
+
+      - name: Platform seed
+        env:
+          seed: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
+        run: |
+          if ! [[ "$seed" =~ ^[0-9a-fA-F]{8}$ ]]; then
+            echo 'Set the repository secret UNIXNU_UNIQUE_CHIP_ID: the platform seed of the device, 8 hex digits.' >&2
+            exit 1
+          fi
+
+      - name: Restore build inputs
+        uses: actions/cache/restore@v4
+        with:
+          key: m2582-27-${{ github.run_id }}
+          restore-keys: m2582-27-
+          path: |
+            UniXNU/out/feeds
+            UniXNU/out/m2582/*/tree/.cache/xnu-work
+            UniXNU/out/m2582/*/tree/.cache/fakeroot
+            UniXNU/out/m2582/*/tree/build/xnu
+
+      - name: Package
+        working-directory: device
+        env:
+          UNIXNU_UNIQUE_CHIP_ID: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
+        run: scripts/package.sh --os "${{ inputs.os }}" --uefi ../uefi-sheng
+
+      - name: Images
+        uses: actions/upload-artifact@v4
+        with:
+          name: images-${{ inputs.os }}
+          retention-days: 3
+          if-no-files-found: error
+          path: |
+            UniXNU/out/m2582/*/*/boot/boot.img
+            UniXNU/out/m2582/*/*/payload/payload.img
+            UniXNU/out/m2582/*/*/kernel/kernel.macho
+            UniXNU/out/m2582/*/*/package.manifest.json
+            uefi-sheng/Build/m2582Pkg/*/FV/SILICIUM_UEFI.fd
+
+      - name: Build logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-logs
+          retention-days: 3
+          path: |
+            UniXNU/out/m2582/*/*/logs/*.log
+            UniXNU/out/m2582/*/*/kernel/*.json
+
+      - name: Save build inputs
+        if: always() && success()
+        uses: actions/cache/save@v4
+        with:
+          key: m2582-27-${{ github.run_id }}
+          path: |
+            UniXNU/out/feeds
+            UniXNU/out/m2582/*/tree/.cache/xnu-work
+            UniXNU/out/m2582/*/tree/.cache/fakeroot
+            UniXNU/out/m2582/*/tree/build/xnu
