@@ -15,8 +15,9 @@ on:
       os:
         description: "OS profile of the images"
         type: choice
-        options: ["27"]
-        default: "27"
+        # A bare "27" resolves inside the iPadOS family, so name the profile in full.
+        options: ["ios-27.0.1-24A446"]
+        default: "ios-27.0.1-24A446"
 
 permissions:
   contents: read
