@@ -3,7 +3,7 @@ schema_version = 1
 [device]
 name = "m2582"
 soc = "SM8735"
-os_profile = "ipados-27.0.1-24A446"
+os_profile = "ios-27.0.1-24A446"
 summary = "Meizu 22 (M2582, SM8735 Tuna, Adreno 825), arm64e. Format-2 skeleton: four-profile resolution works, UEFI firmware port in progress."
 
 [[area]]
@@ -13,16 +13,16 @@ components = ["ArmDTPlatform", "ArmCpu", "SoftwareAES", "XnuPrelink", "DarwinBoo
 paths = ["board.toml", "feeds.toml", "configs/**", ".gitmodules", ".github/**", ".gitignore"]
 inputs = [
   "SoC feed is the local ../UniXNU-SM8735-common checkout (feeds.toml `local`); nothing is published yet.",
-  "OS profile ipados-27.0.1-24A446 (arm64e, XNU 12377.121.6, iPad17,3 / j820ap / chip_id 33090 / board_id 12).",
+  "OS profile ios-27.0.1-24A446 (arm64e, XNU 12377.121.6, iPhone18,1 / v53ap / chip_id 33104 / board_id 12), shipped by this repository: upstream has iPadOS for 27, not iOS.",
   "Board identity and geometry measured on the running device: 16 GiB SKU, GPT on /dev/sda with 4096-byte LBAs.",
 ]
 configuration = [
-  "board.toml pins soc_source = sm8735 and os_profile = ipados-27.0.1-24A446; [package] unixnu = ../src/UniXNU.",
+  "board.toml pins soc_source = sm8735 and os_profile = ios-27.0.1-24A446; [package] unixnu = ../UniXNU.",
   "[kernel.prelink] is intentionally NOT set: the arm64e profile already pins slide, the 31 prelink roots and early_security_init, and arrays replace instead of merging.",
 ]
 procedure = [
   "./unixnu defconfig m2582_defconfig -D ../UniXNU-MEIZU-22",
-  "./unixnu status --json  (expect arch=arm64e, soc=UniXNU-SM8735-common, os=ipados-27.0.1-24A446, device=m2582)",
+  "./unixnu status --json  (expect arch=arm64e, soc=UniXNU-SM8735-common, os=ios-27.0.1-24A446, device=m2582)",
 ]
 findings = [
   "Resolution succeeds: 4 profiles, 5 components pinned to revisions, 73-patch order, 21 modules (2026-11-28).",
