@@ -73,27 +73,29 @@ jobs:
               with dmg.open("rb") as f:
                   for chunk in iter(lambda: f.read(8 * 1024 * 1024), b""):
                       h.update(chunk)
-              attach_out = subprocess.run(
-                  ["hdiutil", "attach", "-nomount", "-readonly", "-noverify", "-noautofsck", str(dmg)],
-                  capture_output=True, text=True, check=True,
-              ).stdout
-              m = re.search(r"(/dev/disk\d+)", attach_out)
-              assert m, attach_out
-              disk = m.group(1)
+              attach_plist = plistlib.loads(subprocess.check_output(
+                  ["hdiutil", "attach", "-plist", "-nomount", "-readonly", "-noverify", "-noautofsck", str(dmg)]
+              ))
+              entities = attach_plist.get("system-entities", [])
+              devs = [e.get("dev-entry") for e in entities if e.get("dev-entry")]
+              disk = next((d for d in devs if re.fullmatch(r"/dev/disk\d+", d)), devs[0])
               try:
-                  apfs = plistlib.loads(subprocess.check_output(["diskutil", "apfs", "list", "-plist", disk]))
+                  apfs = plistlib.loads(subprocess.check_output(["diskutil", "apfs", "list", "-plist"]))
                   vols = []
+                  disk_prefix = disk + "s"
                   for c in apfs.get("Containers", []):
-                      for v in c.get("Volumes", []):
-                          vols.append({
-                              "Name": v.get("Name"),
-                              "VolumeUUID": v.get("VolumeUUID"),
-                              "Roles": v.get("Roles"),
-                              "SizeInBytes": v.get("CapacityInUse"),
-                          })
+                      stores = [p.get("DeviceIdentifier", "") for p in c.get("PhysicalStores", [])]
+                      ref = c.get("ContainerReference", "")
+                      if any(("/dev/" + s).startswith(disk_prefix) for s in stores) or ("/dev/" + ref) in devs:
+                          for v in c.get("Volumes", []):
+                              vols.append({
+                                  "Name": v.get("Name"),
+                                  "VolumeUUID": v.get("VolumeUUID"),
+                                  "Roles": v.get("Roles"),
+                                  "SizeInBytes": v.get("CapacityInUse"),
+                              })
                   if not vols:
-                      info = plistlib.loads(subprocess.check_output(["diskutil", "info", "-plist", disk]))
-                      vols.append({"DiskInfo": info.get("VolumeUUID")})
+                      vols = [{"entities": [{k: e.get(k) for k in ("dev-entry", "content-hint")} for e in entities]}]
               finally:
                   subprocess.run(["hdiutil", "detach", disk], check=False)
               results[window["name"]] = {
