@@ -45,6 +45,13 @@ if dtc -I dts -O dtb -o "$WORK/adt.dtb" -i "$SOC/dts" "$DEVICE/dts/m2582.dts" 2>
     else
         no 'spi@a90000 has no ranges'
     fi
+    # The converter refuses an exported node whose register base is below 16 MiB, which is what a SPI
+    # chip select would be: touch facts must live on the controller node, not on the child.
+    if awk '/touchscreen@0/,/};/' "$WORK/adt.dts" | grep -q 'adt-name'; then
+        no 'touchscreen@0 is exported (its reg 0 would be rejected)'
+    else
+        ok 'touchscreen@0 is not exported; the touch facts ride on spi@a90000'
+    fi
     for want in 0x4b0 0x88e3000 0x40 0x44030000; do
         if grep -qi "$want" "$WORK/adt.dts"; then ok "ADT carries $want"; else no "ADT is missing $want"; fi
     done

@@ -92,21 +92,21 @@
 		// The ADT converter translates a child's reg through every bus above it and refuses a bus
 		// without ranges; SPI chip selects are not memory addresses, so the mapping is empty.
 		ranges;
+		// The controller's own facts ride on this node, not on the child: an exported node must have a
+		// non-zero register base ("arm-io needs a non-zero base: an exported register lies below
+		// 16 MiB"), and a SPI chip select is 0. Inside the controller the attention line is gpio176
+		// and reset is gpio189; the ADT has no TLMM provider yet, so they travel as data cells:
+		// <pin> <flags>, flags 1 = active low and 8 = level low, matching the mainline description.
+		unixnu,touch-irq-gpio = <176 8>;
+		unixnu,touch-reset-gpio = <189 1>;
+		unixnu,touch-panel-width = <1200>;
+		unixnu,touch-panel-height = <2670>;
+		unixnu,touch-report-hz = <120>;
 
 		touchscreen@0 {
 			compatible = "synaptics,tcm-spi";
-			unixnu,adt-name = "touch";
 			reg = <0>;
 			spi-max-frequency = <15000000>;
-			interrupt-parent = <&gic>;
-			// Inside the controller the attention line is gpio176 and reset is gpio189; the ADT has
-			// no TLMM provider yet, so they travel as data cells: <pin> <flags>, flags 1 = active low
-			// and 8 = level low, matching the mainline description.
-			unixnu,touch-irq-gpio = <176 8>;
-			unixnu,touch-reset-gpio = <189 1>;
-			unixnu,touch-panel-width = <1200>;
-			unixnu,touch-panel-height = <2670>;
-			unixnu,touch-report-hz = <120>;
 		};
 	};
 };
