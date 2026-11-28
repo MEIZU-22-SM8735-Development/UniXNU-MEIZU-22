@@ -68,9 +68,8 @@ def weak_defaults(source):
         # so the attribute is the signal, not the storage class.
         if not line.endswith('__attribute__((weak_import));'):
             continue
-        if line.startswith('extern '):
-            line = line[len('extern '):]
-        else:
+        # Normalise to extern form only; the slice below removes it exactly once.
+        if not line.startswith('extern '):
             line = 'extern ' + line
         decl = line[len('extern '):-len('__attribute__((weak_import));')].replace('__attribute__((weak_import))', '').strip()
         call = re.match(r'^(.*?[\s*])([A-Za-z_]\w*)\s*\((.*)\)$', decl)
