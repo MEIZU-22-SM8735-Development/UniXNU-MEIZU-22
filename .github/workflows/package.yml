@@ -88,9 +88,11 @@ jobs:
 
       - name: Tools
         run: |
-          brew install dtc llvm lld llvm@22 lld@22 cmake mtools ninja glslang shaderc \
-                       spirv-tools bison pkgconf unifdef openssl@3 zstd blacktop/tap/ipsw
-          brew install rustup && rustup toolchain install stable --profile minimal --component rust-src || true
+          # Only what this board's build actually calls. The GPU/shader and rust entries a device
+          # with an AdrenoMetal stack needs are deliberately absent: the M1 target is the text
+          # console, and the firmware side needs only a clang+lld-link CLANGPDB pair.
+          brew install dtc llvm@22 lld@22 cmake mtools ninja bison pkgconf unifdef \
+                       openssl@3 zstd blacktop/tap/ipsw
           # EDK2's CLANGPDB toolchain needs lld-link, which Xcode does not ship.
           mkdir -p uefi-toolchain
           for t in clang llvm-lib llvm-rc; do ln -sf "/opt/homebrew/opt/llvm@22/bin/$t" uefi-toolchain/$t; done
