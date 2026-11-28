@@ -11,3 +11,6 @@ platform-sleep-hook.patch
 # the real one: with 4 KiB pages the whole allocation (two guard pages below, one above) is what
 # has to be aligned, so sp & stack_addr_mask never comes near zero inside a stack.
 kernel-stack-shift.patch
+# The source storage runtime registers after vfsinit(); bsd_init calls it behind a weak import so
+# a kernel built without the archive still links.
+source-storage-runtime.patch

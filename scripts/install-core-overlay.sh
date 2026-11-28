@@ -42,6 +42,14 @@ if [ -d "$HERE/core-overlay/scripts" ]; then
   done
 fi
 
+# The source-storage builder resolves --policy-dir inside the build tree, and the tree's scripts/
+# comes from the core, so the signed policy headers travel the same way as the scripts.
+if [ -d "$HERE/scripts/policies" ]; then
+  mkdir -p "$CORE/scripts/policies"
+  cp -a "$HERE"/scripts/policies/. "$CORE/scripts/policies/"
+  echo "policies: installed under scripts/policies"
+fi
+
 for fixture in "$HERE"/core-overlay/kits/XnuPrelink/fixtures/fileset-*-symbols.json; do
   [ -f "$fixture" ] || continue
   cp -a "$fixture" "$CORE/kits/XnuPrelink/fixtures/"

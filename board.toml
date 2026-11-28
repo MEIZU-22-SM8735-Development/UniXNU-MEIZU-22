@@ -36,7 +36,7 @@ example = false
 # component — it has to be vendored as a board module, and its storage-class/kext-binding
 # builders must come with it. Same for RamBlock/VerifiedRoot, which only matter once a root
 # filesystem exists.
-include = ["ArmDTPlatform", "ArmCpu", "SoftwareAES", "XnuPrelink", "DarwinBoot"]
+include = ["ArmDTPlatform", "ArmCpu", "SoftwareAES", "XnuPrelink", "DarwinBoot", "RamBlock", "VerifiedRoot"]
 
 [userdata]
 # [measured] THIS DEVICE HAS NO userdata PARTITION: the mainline Linux install replaced it with
@@ -73,7 +73,10 @@ archives = [
   "component:SoftwareAES",
   "build-software-aes-bindings.py",
   "build-libpthread-kernel.py",
-  "build-m2582-ufs.py --tree .",
+  # S4: the source UFS runtime, the authenticated policy handoff and the verified-root check,
+  # compiled into libM2582SourceStorage.a. The policy directory is resolved inside the build tree,
+  # which is where install-core-overlay.sh places this repository's scripts/.
+  "build-m2582-source-storage.py --tree . --policy-dir scripts/policies/ios-27.0.1-24A446",
   # The iPadOS 27 kernelcache is an MH_FILESET with stripped symbols, so the prelink matches calls
   # against a symbol-bearing RELEASE build of the same XNU source. sheng's arm64e configuration
   # carries the same entry.
@@ -182,6 +185,9 @@ kernel_args = [
   "use_contiguous_hint=0",
 ]
 
+# S4: the 544-byte signed headers travel in this bundle; the hash tables ride in the root image.
+root_policies = "{tree}/build/m2582-source-storage/root-policies.bin"
+
 [payload.adt]
 # The ADT generator reads this value as hex. The iPhone18,1 / V53AP profile
 # uses CPID 0x8150 (33104 in the IPSW identity).
@@ -209,6 +215,9 @@ kernel-ctrr-to-be-enabled = 1
 
 [adt.defaults.u32]
 sleep-disabled = 1
+# S4: the target AMFI otherwise panics with "No PMGR?" on the way to the root mount; the VMM flag
+# makes it take the VMM path, which is what a board without Apple's PMGR nub must report.
+vmm-present = 1
 
 [adt.buttons]
 [adt.buttons.string]

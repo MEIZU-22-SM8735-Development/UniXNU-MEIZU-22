@@ -48,3 +48,12 @@ CONFIG_XNU_NATIVE_UFS=y
 # CONFIG_XNU_NATIVE_MOBILE_DISPLAY is not set
 # CONFIG_XNU_NATIVE_VIRTIO_CONSOLE is not set
 # CONFIG_XNU_BOOT_PROGRESS is not set
+
+# S4: the root volume comes from the board's own UFS transport behind a verified-root check. The
+# signed 544-byte policy headers travel in the boot image (root-policies.bin); the block hash
+# tables ride in the root image itself, which is what SOURCE_STORAGE_TABLES="userdata" selects.
+CONFIG_XNU_SOURCE_STORAGE=y
+CONFIG_XNU_SOURCE_STORAGE_TABLES="userdata"
+CONFIG_XNU_OWNER_ROOT_AUDIT=y
+CONFIG_XNU_OWNER_ROOT_TRUST=y
+CONFIG_XNU_EXTRA_LD_ARCHIVES="-Wl,-force_load,{tree}/build/m2582-source-storage/libM2582SourceStorage.a"
