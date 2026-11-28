@@ -18,6 +18,10 @@
 #include <libkern/crypto/sha2.h>
 #include <vm/vm_kern.h>
 #include <vm/vm_map.h>
+#if __has_include(<vm/vm_kern_xnu.h>)
+#include <vm/vm_kern_xnu.h>
+#endif
+#include <mach/mach_vm.h>
 #include <sys/param.h>
 #include <sys/vnode.h>
 #include <sys/vfs_context.h>
@@ -33,6 +37,11 @@ extern const uint8_t verified_root_key[];
 #include <libkern/c++/OSIterator.h>
 #include <IOKit/IOBSD.h>
 #include <kern/thread.h>
+#include <kern/sched_prim.h>
+extern "C" {
+#include <kern/ast.h>   // ast_pending: no C linkage block of its own
+}
+#include <machine/machine_routines.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOMemoryDescriptor.h>
@@ -46,6 +55,7 @@ extern const uint8_t verified_root_key[];
 #include "GccUfs.h"
 #include "RootDiagnostics.h"
 #include "TransferPoll.h"
+#include "CompletionWait.h"
 #include "SmmuTakeover.h"
 
 static UfsRootDiagnostics gRootDiagnostic;
@@ -55,7 +65,13 @@ static void rootDiagnosticFailure (const char *reason);
 extern "C" {
 // Optional passive observer; absent in ordinary builds. It may run while a
 // window lock is held, so its contract forbids blocking or transport access.
+#if defined(NATIVE_UFS_SOURCE_API) && NATIVE_UFS_SOURCE_API
+// The source runtime archive carries a weak no-op definition; a weak
+// reference here would become an unresolved pointer-auth import instead.
+void boot_progress_poll (void);
+#else
 void boot_progress_poll (void) __attribute__((weak));
+#endif
 volatile uint32_t native_ufs_probe_calls = 0;
 volatile uint32_t native_ufs_matched = 0;
 volatile uint32_t native_ufs_probe_requested = 0;
@@ -999,12 +1015,15 @@ struct UfsHost {
   IOBufferMemoryDescriptor *dma;
   uint8_t *virt;
   uint64_t phys;
-  IOLock *lock;
+  uint32_t dmaBytes;
+  IOLock *lock;   // the command slot pool's (RootCommands.h)
   bool ready;
   bool poisoned = false;
   uintptr_t smmu = 0, cb = 0;
 };
-UfsHost gHost = { OSSharedPtr<IOMemoryMap> (), OSSharedPtr<IOMemoryMap> (), 0, nullptr, nullptr, 0, nullptr, false };
+UfsHost gHost = { OSSharedPtr<IOMemoryMap> (), OSSharedPtr<IOMemoryMap> (), 0, nullptr, nullptr, 0, 0, nullptr, false };
+// Command slots in use (1 to kSlots), for the log.
+extern "C" volatile uint32_t native_ufs_slots = 0;
 
 static IOReturn recordTransport (IOReturn result, uint32_t ocs)
 {
@@ -1064,7 +1083,194 @@ static void hostWrite (unsigned offset, uint32_t value)
 
 #include "RootQueue.h"
 
+// Completion interrupt hooks of RootCommands.h; defined after it.
+static uint32_t hostCompletionCount (unsigned slot);
+static bool hostInterruptMode (void);
+static void hostWaitCompletion (unsigned slot, uint32_t seen, uint64_t started);
+static void hostWaitDone (uint64_t started);
+static uint64_t hostDmaAddress (const void *va);
 #include "RootCommands.h"
+
+// ---- Completion interrupt ------------------------------------------------------------------------------------------
+// M2582 / SM8735 live DT (ufshc@1d84000 interrupts = <0 265 4>): GIC SPI 265 (INTID 297, level).
+// With only UTRCS enabled (IE bit 0), matches UFSHCI legacy doorbell mode under Linux ufshcd.
+extern "C" IOReturn armcpu_spi_attach (uint32_t, bool, void (*) (void *), void *, uint32_t *, uint64_t *) __attribute__((weak_import));
+extern "C" IOReturn armcpu_spi_mask (uint32_t, bool) __attribute__((weak_import));
+constexpr uint32_t kUfsIrq = 265 + 32;
+static volatile uint32_t gIrqCount = 0;
+static bool gIrqMode = false;
+extern "C" volatile uint64_t native_ufs_irq_sleeps = 0, native_ufs_irqs = 0;
+extern "C" volatile uint32_t native_ufs_irq_mode = 0;
+
+static uint32_t hostCompletionCount (unsigned slot) { return __atomic_load_n (&gSlotGen[slot], __ATOMIC_ACQUIRE); }
+static bool hostInterruptMode (void) { return gIrqMode && !gHostPanic; }
+static uint64_t gSpinTicks = 0;
+static uint32_t gSpinTicksUs = ~0U;
+static uint32_t gWaitMode = kUfsWaitSpin;   // boot-arg native-ufs-wait (CompletionWait.h)
+static volatile uint64_t gWaitPauses = 0, gWaitPauseTicks = 0, gIrqWakes = 0, gIrqWakeTicks = 0, gIrqWakeMaxTicks = 0, gIrqTimeouts = 0;
+static volatile uint64_t gWaitYields = 0, gWaitRange[kUfsWaitRanges] = {};
+struct alignas (64) UfsSlotSpin { volatile uint64_t pauses, ticks; };
+static UfsSlotSpin gSlotSpin[kSlots];
+static volatile uint64_t gSlotDoneAt[kSlots] = {};
+static void hostWaitCompletion (unsigned slot, uint32_t seen, uint64_t started)
+{
+  const uint32_t spinUs = *static_cast<volatile uint32_t *> (&gSpinUs);
+  if (spinUs != gSpinTicksUs) { nanoseconds_to_absolutetime (uint64_t (spinUs) * 1000, &gSpinTicks); gSpinTicksUs = spinUs; }
+  const uint64_t now = mach_absolute_time ();
+  const bool canBlock = preemption_enabled ();   // interrupts on and preemption level 0
+  const bool preemptPending = canBlock && (*ast_pending () & AST_PREEMPTION) != 0;
+  const UfsWaitStep step = ufsWaitStep (gWaitMode, hostInterruptMode (), canBlock, preemptPending, now - started, gSpinTicks);
+  if (step == UfsWaitStep::Spin) {
+    __builtin_arm_wfe ();
+    UfsSlotSpin &spin = gSlotSpin[slot];
+    spin.pauses = spin.pauses + 1;
+    spin.ticks = spin.ticks + (mach_absolute_time () - now);
+    return;
+  }
+  if (step == UfsWaitStep::Pause) {
+    IODelay (2);
+    __atomic_fetch_add (&gWaitPauses, 1, __ATOMIC_RELAXED);
+    __atomic_fetch_add (&gWaitPauseTicks, mach_absolute_time () - now, __ATOMIC_RELAXED);
+    return;
+  }
+  if (preemptPending && gWaitMode == kUfsWaitSpin && now - started < gSpinTicks) __atomic_fetch_add (&gWaitYields, 1, __ATOMIC_RELAXED);
+  __atomic_store_n (&gSlotDoneAt[slot], 0, __ATOMIC_RELAXED);
+  assert_wait_timeout ((event_t) (uintptr_t) &gSlotGen[slot], THREAD_UNINT, 1000, NSEC_PER_USEC);
+  if (hostCompletionCount (slot) != seen) {
+    clear_wait (current_thread (), THREAD_AWAKENED);
+    return;
+  }
+  __atomic_fetch_add (&native_ufs_irq_sleeps, 1, __ATOMIC_RELAXED);
+  thread_block (THREAD_CONTINUE_NULL);
+  if (hostCompletionCount (slot) == seen) {
+    __atomic_fetch_add (&gIrqTimeouts, 1, __ATOMIC_RELAXED);
+    return;
+  }
+  const uint64_t done = __atomic_load_n (&gSlotDoneAt[slot], __ATOMIC_RELAXED), woke = mach_absolute_time ();
+  if (!done) return;
+  const uint64_t late = woke > done ? woke - done : 0;
+  __atomic_fetch_add (&gIrqWakes, 1, __ATOMIC_RELAXED);
+  __atomic_fetch_add (&gIrqWakeTicks, late, __ATOMIC_RELAXED);
+  uint64_t longest = __atomic_load_n (&gIrqWakeMaxTicks, __ATOMIC_RELAXED);
+  while (late > longest && !__atomic_compare_exchange_n (&gIrqWakeMaxTicks, &longest, late, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) { }
+}
+
+static void hostWaitDone (uint64_t started)
+{
+  uint64_t ns = 0;
+  absolutetime_to_nanoseconds (mach_absolute_time () - started, &ns);
+  __atomic_fetch_add (&gWaitRange[ufsWaitRange (ns / 1000)], 1, __ATOMIC_RELAXED);
+}
+
+static void hostInterrupt (void *)
+{
+  if (read32 (gHost.hc, 0x20) & 1) {
+    write32 (gHost.hc, 0x20, 1);
+    __asm__ volatile ("dsb sy" ::: "memory");
+  }
+  __atomic_add_fetch (&gIrqCount, 1, __ATOMIC_RELEASE);
+  __atomic_fetch_add (&native_ufs_irqs, 1, __ATOMIC_RELAXED);
+  uint32_t done = __atomic_load_n (&gOutstanding, __ATOMIC_ACQUIRE) & ~read32 (gHost.hc, 0x58);
+  const uint64_t now = done ? mach_absolute_time () : 0;
+  while (done) {
+    const unsigned entry = static_cast<unsigned> (__builtin_ctz (done));
+    done &= done - 1;
+    const int slot = gEntrySlot[entry];
+    if (slot < 0) continue;
+    uint64_t clear = 0;
+    __atomic_compare_exchange_n (&gSlotDoneAt[slot], &clear, now, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+    __atomic_add_fetch (&gSlotGen[slot], 1, __ATOMIC_RELEASE);
+    thread_wakeup ((event_t) (uintptr_t) &gSlotGen[slot]);
+  }
+}
+
+// Zero copy (RootCommands.h): a kernel page's physical address, if the storage stream can reach it.
+static uint64_t gDmaLimit = 0;
+static uint64_t hostDmaAddress (const void *va)
+{
+  const uint64_t address = ml_vtophys (reinterpret_cast<vm_offset_t> (va));
+  return address && address < gDmaLimit && gDmaLimit - address >= 4096 ? address : 0;
+}
+extern "C" void native_ufs_set_zero_copy (int on) { gZeroCopy = on != 0; }
+extern "C" void native_ufs_set_spin (uint32_t us) { gSpinUs = us; }
+
+static void hostEnableInterrupt (void)
+{
+  if (gIrqMode || !&armcpu_spi_attach || !&armcpu_spi_mask) return;
+  uint32_t mode = kUfsWaitSpin, spinUs = 0;
+  if (PE_parse_boot_argn ("native-ufs-wait", &mode, sizeof (mode)) && mode <= kUfsWaitSleep) gWaitMode = mode;
+  if (PE_parse_boot_argn ("native-ufs-spin-us", &spinUs, sizeof (spinUs))) gSpinUs = spinUs;
+  if (armcpu_spi_attach (kUfsIrq, false, hostInterrupt, nullptr, nullptr, nullptr) != kIOReturnSuccess) return;
+  hostWrite (0x24, 1);                      // UTRCE only
+  if (armcpu_spi_mask (kUfsIrq, false) != kIOReturnSuccess) { hostWrite (0x24, 0); return; }
+  gIrqMode = true;
+  native_ufs_irq_mode = 1;
+}
+
+static OSSharedPtr<IOMemoryMap> gListMap;
+static IOBufferMemoryDescriptor *gListDma, *gRegionB;
+extern "C" volatile uint32_t native_ufs_list_mode = 0;   // 0 list in region A (entry 2s), 1 own write-combined page, 2 also region B
+
+static bool hostReachable (uint64_t phys, uint64_t bytes, bool wide)
+{
+  if (!wide && phys + bytes > 0x100000000ULL) return false;
+  if (!gHost.smmu) return false;
+  const uint32_t idr2 = read32 (gHost.smmu, 0x28);
+  for (unsigned shift = 0; shift <= 8; shift += 4) {
+    const unsigned bits = ufsSmmuAddressBits ((idr2 >> shift) & 15);
+    if (!bits || phys >= (1ULL << bits) || bytes > (1ULL << bits) - phys) return false;
+  }
+  return true;
+}
+
+static IOBufferMemoryDescriptor *hostContiguous (uint32_t bytes, IOOptionBits cache, bool wide, uint8_t **virt, uint64_t *phys)
+{
+  IOBufferMemoryDescriptor *dma = IOBufferMemoryDescriptor::inTaskWithOptions (
+    kernel_task, static_cast<IOOptionBits> (kIODirectionInOut) | static_cast<IOOptionBits> (kIOMemoryPhysicallyContiguous) |
+    static_cast<IOOptionBits> (kIOMemoryMapperNone) | cache, bytes, 4096);
+  if (!dma) return nullptr;
+  IOByteCount contiguous = 0;
+  *virt = static_cast<uint8_t *> (dma->getBytesNoCopy ());
+  *phys = dma->getPhysicalSegment (0, &contiguous, kIOMemoryMapperNone);
+  if (!*virt || !*phys || (*phys & 4095) || contiguous < bytes || !hostReachable (*phys, bytes, wide)) {
+    dma->release ();
+    return nullptr;
+  }
+  bzero (*virt, bytes);
+  cacheCivac (*virt, bytes);
+  return dma;
+}
+
+static void hostSlotsUpgrade (unsigned regionSlots, unsigned entries, bool wide)
+{
+  if (gListDma || regionSlots < 2 || entries < regionSlots) return;
+  uint8_t *cached = nullptr; uint64_t listPhys = 0;
+  IOBufferMemoryDescriptor *list = hostContiguous (4096, kIOMapWriteCombineCache, wide, &cached, &listPhys);
+  if (!list) return;
+  OSSharedPtr<IOMemoryMap> map (list->createMappingInTask (kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache), OSNoRetain);
+  uint8_t *listVirt = map ? reinterpret_cast<uint8_t *> (map->getVirtualAddress ()) : nullptr;
+  if (!listVirt) { list->release (); return; }
+  for (unsigned i = 0; i < 4096; ++i) listVirt[i] = 0;
+  __asm__ volatile ("dsb sy" ::: "memory");
+  gListDma = list; gListMap = map; gUtrlPhys = listPhys;
+  for (unsigned e = 0; e < 32; ++e) gEntrySlot[e] = -1;
+  for (unsigned s = 0; s < regionSlots; ++s)
+    hostSlotGeometry (s, listVirt + 32 * s, s, gHost.virt + ufsSlotUcdOffset (s), gHost.phys + ufsSlotUcdOffset (s),
+                      gHost.virt + ufsSlotDataOffset (s), gHost.phys + ufsSlotDataOffset (s));
+  gListUncached = true;
+  unsigned total = regionSlots;
+  native_ufs_list_mode = 1;
+  uint8_t *b = nullptr; uint64_t bPhys = 0;
+  if (regionSlots == kRegionSlots && entries >= kSlots && (gRegionB = hostContiguous (kRegionBBytes, 0, wide, &b, &bPhys))) {
+    for (unsigned k = 0; k < kRegionSlots; ++k)
+      hostSlotGeometry (kRegionSlots + k, listVirt + 32 * (kRegionSlots + k), kRegionSlots + k, b + k * kUcdStride,
+                        bPhys + k * kUcdStride, b + kRegionBDataOffset + k * kDataMax, bPhys + kRegionBDataOffset + k * kDataMax);
+    total = kSlots;
+    native_ufs_list_mode = 2;
+  }
+  hostSlotsInit (total, gHost.lock);
+  native_ufs_slots = gSlotCount;
+}
 
 // Bring the live controller up for reading: map, SMMU pass-through for the UFS stream, take over
 // the request list, wake the device from UFS-PowerDown and wait for LUN 0 to be ready.
@@ -1091,31 +1297,45 @@ static bool hostBringUp (const char **why)
     gRootDiagnostic.hce = read32 (gHost.hc, 0x34);
   }
   gRootDiagnostic.stage = "DMA allocation";
-  gHost.dma = IOBufferMemoryDescriptor::inTaskWithOptions (
-    kernel_task, static_cast<IOOptionBits> (kIODirectionInOut) | static_cast<IOOptionBits> (kIOMemoryPhysicallyContiguous) |
-    static_cast<IOOptionBits> (kIOMemoryMapperNone),
-    kDmaBytes, 4096);
+  const bool wide = read32 (gHost.hc, 0) & 0x01000000;
+  const unsigned entries = (read32 (gHost.hc, 0) & 0x1f) + 1;
+  unsigned slots = (entries + 1) / 2 < kRegionSlots ? (entries + 1) / 2 : kRegionSlots;
   gHost.lock = IOLockAlloc ();
-  if (!gHost.dma || !gHost.lock) {
-    *why = "dma buffer";
+  const uint32_t sizes[3] = { uint32_t (kDmaBytes), uint32_t (kDmaBytesEightSlots), uint32_t (kDmaBytesOneSlot) };
+  const unsigned counts[3] = { kRegionSlots, 8, 1 };
+  for (unsigned attempt = 0; attempt < 3 && !gHost.virt; ++attempt) {
+    const uint32_t bytes = sizes[attempt];
+    if (counts[attempt] > slots && counts[attempt] > 1) continue;
+    IOBufferMemoryDescriptor *dma = IOBufferMemoryDescriptor::inTaskWithOptions (
+      kernel_task, static_cast<IOOptionBits> (kIODirectionInOut) | static_cast<IOOptionBits> (kIOMemoryPhysicallyContiguous) |
+      static_cast<IOOptionBits> (kIOMemoryMapperNone),
+      bytes, 4096);
+    if (!dma) continue;
+    uint8_t *virt = static_cast<uint8_t *> (dma->getBytesNoCopy ());
+    IOByteCount contiguous = 0;
+    uint64_t phys = dma->getPhysicalSegment (0, &contiguous, kIOMemoryMapperNone);
+    gRootDiagnostic.dma = phys;
+    gRootDiagnostic.contiguous = contiguous;
+    if (!virt || !phys || (phys & 4095) || contiguous < bytes || (!wide && phys + bytes > 0x100000000ULL)) {
+      dma->release ();
+      continue;
+    }
+    gHost.dma = dma; gHost.virt = virt; gHost.phys = phys; gHost.dmaBytes = bytes;
+  }
+  if (!gHost.virt || !gHost.lock) {
+    *why = !gHost.lock ? "dma buffer" : "DMA address/contiguity";
     return false;
   }
-  gHost.virt = static_cast<uint8_t *> (gHost.dma->getBytesNoCopy ());
-  IOByteCount contiguous = 0;
-  gHost.phys = gHost.dma->getPhysicalSegment (0, &contiguous, kIOMemoryMapperNone);
-  gRootDiagnostic.dma = gHost.phys;
-  gRootDiagnostic.contiguous = contiguous;
-  if (!gHost.virt || !gHost.phys || (gHost.phys & 4095) || contiguous < kDmaBytes ||
-      (!(read32 (gHost.hc, 0) & 0x01000000) && gHost.phys + kDmaBytes > 0x100000000ULL)) {
-    *why = "DMA address/contiguity";
-    return false;
-  }
-  bzero (gHost.virt, kDmaBytes);
-  cacheCivac (gHost.virt, kDmaBytes);
+  const unsigned regionSlots = gHost.dmaBytes == kDmaBytes ? slots : gHost.dmaBytes == kDmaBytesEightSlots ? (slots < 8 ? slots : 8) : 1;
+  hostSlotGeometryRegionA (regionSlots);
+  hostSlotsInit (regionSlots, gHost.lock);
+  native_ufs_slots = gSlotCount;
+  bzero (gHost.virt, gHost.dmaBytes);
+  cacheCivac (gHost.virt, gHost.dmaBytes);
   uint32_t report[3] = { 0, 0, 0 };
   gRootDiagnostic.stage = "SMMU and request list";
   if (!hostStopQueue (why)) return false;
-  smmuBypassStream (0x60, gHost.smmuMap, report, gHost.phys, kDmaBytes);
+  smmuBypassStream (0x60, gHost.smmuMap, report, gHost.phys, gHost.dmaBytes);
   gHost.smmu = gHost.smmuMap->getVirtualAddress ();
   uint32_t idr1 = read32 (gHost.smmu, 0x24);
   gHost.cb = gHost.smmu + ((1U << (((idr1 >> 28) & 7) + 1)) + (report[0] >> 16)) * 4096;
@@ -1125,11 +1345,20 @@ static bool hostBringUp (const char **why)
     gRootDiagnostic.smmuId2 = read32 (gHost.smmu, 0x28);
     gRootDiagnostic.cba2r = read32 (gHost.smmu, 0x1800 + 4 * (report[0] >> 16));
   }
+  {
+    uint64_t limit = wide ? ~0ULL : 0x100000000ULL;
+    const uint32_t idr2 = gHost.smmu ? read32 (gHost.smmu, 0x28) : 0;
+    for (unsigned shift = 0; shift <= 8; shift += 4) {
+      const unsigned bits = ufsSmmuAddressBits ((idr2 >> shift) & 15);
+      const uint64_t width = bits ? (bits >= 64 ? ~0ULL : 1ULL << bits) : 0;
+      if (width < limit) limit = width;
+    }
+    gDmaLimit = limit;
+  }
+  hostSlotsUpgrade (regionSlots, entries, wide);
   if (!hostStartQueue (why)) return false;
-  // Prime the UIC path: the controller won't service UTP transfer list requests until it
-  // completes at least one UIC command after taking over from firmware. Without this, the
-  // doorbell sticks at 1, IS stays zero, and NOP OUT never completes (probe=10/root mode
-  // failed here while probe=9's adopt path succeeded).
+  // Prime the UIC path: SM8735 UFSHC requires at least one completed UIC command after taking
+  // over from firmware before it services UTP transfer list doorbells.
   write32 (gHost.hc, 0x20, 0xffffffffU);
   if (!NativeUfs::waitSet (gHost.hc, 0x30, 0x8, 100000)) { *why = "uic readiness"; return false; }
   write32 (gHost.hc, 0x94, (0x1571U << 16)); write32 (gHost.hc, 0x98, 0); write32 (gHost.hc, 0x9c, 0);
@@ -1174,6 +1403,7 @@ static bool hostBringUp (const char **why)
     uint32_t scsi = 0;
     if (hostScsi (0, tur, 6, false, 0, 200000, &scsi) == kIOReturnSuccess) {
       gHost.ready = true;
+      hostEnableInterrupt ();
       return true;
     }
     if (gHost.poisoned) break;
@@ -1191,18 +1421,15 @@ static uint32_t be32w (const uint8_t *at)
   return (uint32_t (at[0]) << 24) | (uint32_t (at[1]) << 16) | (uint32_t (at[2]) << 8) | at[3];
 }
 
-// The GPT partition that carries the root image and its manifest. The sheng transport keeps the root
-// in "userdata"; luming has a dedicated partition for it, so the root image never shares a partition
-// with anything the phone flashes or formats. One name, one place: the boot argument below only
-// chooses whether the root is published, never where it lives.
-static const char kRootPartition[] = "userdata";   // luming GPT entry (measured 3,124,736..128,619,514)
+// The GPT partition that carries the root image and its manifest on M2582 ("userdata").
+static const char kRootPartition[] = "userdata";
 
 #include "RootLayout.h"
 #ifdef NATIVE_UFS_BLOCK_DEVICE
-// The window reader and the publication plan belong to the block-device half: their helpers are static
-// functions in a header, so leaving the headers in a build that has no block device makes the
-// compiler report them as unused (-Wunused-function, -Wunneeded-internal-declaration).
 #include "RootWindowRead.h"
+#if defined(NATIVE_VERIFIED_BLOCK) && NATIVE_VERIFIED_BLOCK
+#include "VerifiedTableCache.h"
+#endif
 #include "RootPublication.h"
 #endif
 
@@ -1288,37 +1515,140 @@ extern "C" int native_ufs_store_open (uint64_t blocks, uint64_t *firstLba, const
   return ok;
 }
 
+// Store window commands, in mach_absolute_time ticks: count and time of reads, writes and cache flushes, and the longest single call.
+extern "C" volatile uint64_t native_ufs_store_rd_ops = 0, native_ufs_store_rd_ticks = 0, native_ufs_store_wr_ops = 0,
+                             native_ufs_store_wr_ticks = 0, native_ufs_store_sync_ops = 0, native_ufs_store_sync_ticks = 0,
+                             native_ufs_store_max_ticks = 0;
+static volatile uint32_t gStoreMaxKind = 0, gStoreMaxBlocks = 0;
+static void storeAccount (volatile uint64_t *ops, volatile uint64_t *ticks, uint64_t t0, char kind, uint32_t blocks)
+{
+  const uint64_t spent = mach_absolute_time () - t0;
+  __atomic_fetch_add (ops, 1, __ATOMIC_RELAXED);
+  __atomic_fetch_add (ticks, spent, __ATOMIC_RELAXED);
+  uint64_t seen = native_ufs_store_max_ticks;
+  while (spent > seen) {
+    if (!__atomic_compare_exchange_n (&native_ufs_store_max_ticks, &seen, spent, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) continue;
+    __atomic_store_n (&gStoreMaxKind, static_cast<uint32_t> (kind), __ATOMIC_RELAXED);
+    __atomic_store_n (&gStoreMaxBlocks, blocks, __ATOMIC_RELAXED);
+    break;
+  }
+}
+
 extern "C" int native_ufs_store_read (uint64_t rel, uint32_t blocks, void *dst)
 {
   if (!gStoreRegionBlocks || !dst || !blocks || rel >= gStoreRegionBlocks || blocks > gStoreRegionBlocks - rel) return 0;
+  const uint64_t t0 = mach_absolute_time ();
+  const uint32_t asked = blocks;
+  int ok = 1;
   while (blocks) {
-    uint32_t chunk = blocks > kDataMax / 4096 ? static_cast<uint32_t> (kDataMax / 4096) : blocks;
-    if (hostRead4k (0, gStoreRegionFirst + rel, chunk, dst) != kIOReturnSuccess) return 0;
+    uint32_t chunk = blocks > kXferMax / 4096 ? static_cast<uint32_t> (kXferMax / 4096) : blocks;
+    if (hostRead4k (0, gStoreRegionFirst + rel, chunk, dst) != kIOReturnSuccess) { ok = 0; break; }
     dst = static_cast<uint8_t *> (dst) + chunk * 4096ULL;
     rel += chunk;
     blocks -= chunk;
   }
-  return 1;
+  storeAccount (&native_ufs_store_rd_ops, &native_ufs_store_rd_ticks, t0, 'r', asked);
+  return ok;
 }
 
-extern "C" int native_ufs_store_write (uint64_t rel, uint32_t blocks, const void *src)
+static int storeWrite (uint64_t rel, uint32_t blocks, const void *src, bool fua)
 {
   if (storeMode () != 2 || !gStoreRegionBlocks || !src || !blocks || rel >= gStoreRegionBlocks ||
       blocks > gStoreRegionBlocks - rel) return 0;
+  const uint64_t t0 = mach_absolute_time ();
+  const uint32_t asked = blocks;
+  int ok = 1;
   while (blocks) {
-    uint32_t chunk = blocks > kDataMax / 4096 ? static_cast<uint32_t> (kDataMax / 4096) : blocks;
-    // Forced unit access: the block is on the medium when the command completes, so the overlay needs no cache flush.
-    if (hostWrite4k (0, gStoreRegionFirst + rel, chunk, src, true) != kIOReturnSuccess) return 0;
+    uint32_t chunk = blocks > kXferMax / 4096 ? static_cast<uint32_t> (kXferMax / 4096) : blocks;
+    if (hostWrite4k (0, gStoreRegionFirst + rel, chunk, src, fua) != kIOReturnSuccess) { ok = 0; break; }
     src = static_cast<const uint8_t *> (src) + chunk * 4096ULL;
     rel += chunk;
     blocks -= chunk;
   }
-  return 1;
+  storeAccount (&native_ufs_store_wr_ops, &native_ufs_store_wr_ticks, t0, 'w', asked);
+  return ok;
+}
+
+extern "C" int native_ufs_store_write (uint64_t rel, uint32_t blocks, const void *src)
+{
+  return storeWrite (rel, blocks, src, true);
+}
+
+extern "C" int native_ufs_store_write_cached (uint64_t rel, uint32_t blocks, const void *src)
+{
+  return storeWrite (rel, blocks, src, false);
 }
 
 extern "C" int native_ufs_store_sync (void)
 {
-  return storeMode () == 2 && gStoreRegionBlocks && hostSyncCache () == kIOReturnSuccess;
+  if (storeMode () != 2 || !gStoreRegionBlocks) return 0;
+  const uint64_t t0 = mach_absolute_time ();
+  const int ok = hostSyncCache () == kIOReturnSuccess;
+  storeAccount (&native_ufs_store_sync_ops, &native_ufs_store_sync_ticks, t0, 's', 0);
+  return ok;
+}
+
+extern "C" int native_ufs_query_desc (uint8_t idn, uint8_t index, void *dst, uint32_t max_bytes, uint32_t *actual_bytes)
+{
+  return hostQueryReadDesc (idn, index, dst, max_bytes, actual_bytes) == kIOReturnSuccess ? 0 : -1;
+}
+
+extern "C" int native_ufs_rpmb_scsi (const uint8_t *cdb, uint32_t cdb_len, int direction, void *buf, uint32_t bytes, uint32_t *scsi_status)
+{
+  if (direction < 0 || direction > 2) return -1;
+  return hostRpmbScsi (cdb, cdb_len, static_cast<unsigned> (direction), buf, bytes, scsi_status) == kIOReturnSuccess ? 0 : -1;
+}
+
+extern "C" int native_ufs_part_find (const char *name, uint32_t *lun, uint64_t *first, uint64_t *blocks)
+{
+  if (!gHost.ready || !name || !lun || !first || !blocks) return 0;
+  uint8_t *buffer = static_cast<uint8_t *> (IOMalloc (4096));
+  if (!buffer) return 0;
+  int found = 0;
+  const size_t length = strlen (name);
+  for (uint32_t l = 0; l < 6 && !found; ++l) {
+    if (hostRead4k (static_cast<uint8_t> (l), 1, 1, buffer) != kIOReturnSuccess || memcmp (buffer, "EFI PART", 8)) continue;
+    uint64_t entriesLba;
+    uint32_t count, size;
+    memcpy (&entriesLba, buffer + 72, 8);
+    memcpy (&count, buffer + 80, 4);
+    memcpy (&size, buffer + 84, 4);
+    if (size < 128 || size > 4096 || count > 512) continue;
+    for (uint32_t i = 0; i < count && !found; ++i) {
+      const uint64_t at = static_cast<uint64_t> (i) * size;
+      if (i == 0 || at % 4096 < size) {
+        if (hostRead4k (static_cast<uint8_t> (l), entriesLba + at / 4096, 1, buffer) != kIOReturnSuccess) break;
+      }
+      const uint8_t *entry = buffer + at % 4096;
+      uint64_t firstLba, lastLba;
+      memcpy (&firstLba, entry + 32, 8);
+      memcpy (&lastLba, entry + 40, 8);
+      if (!firstLba || lastLba < firstLba) continue;
+      size_t n = 0;
+      while (n < length && n < 36 && entry[56 + 2 * n] == static_cast<uint8_t> (name[n]) && entry[57 + 2 * n] == 0) ++n;
+      if (n == length && (n == 36 || (entry[56 + 2 * n] == 0 && entry[57 + 2 * n] == 0))) {
+        *lun = l;
+        *first = firstLba;
+        *blocks = lastLba - firstLba + 1;
+        found = 1;
+      }
+    }
+  }
+  IOFree (buffer, 4096);
+  return found;
+}
+
+extern "C" int native_ufs_part_read (uint32_t lun, uint64_t lba, uint32_t blocks, void *dst)
+{
+  if (!gHost.ready || !dst || !blocks || lun > 5) return 0;
+  while (blocks) {
+    uint32_t chunk = blocks > kXferMax / 4096 ? static_cast<uint32_t> (kXferMax / 4096) : blocks;
+    if (hostRead4k (static_cast<uint8_t> (lun), lba, chunk, dst) != kIOReturnSuccess) return 0;
+    dst = static_cast<uint8_t *> (dst) + chunk * 4096ULL;
+    lba += chunk;
+    blocks -= chunk;
+  }
+  return 1;
 }
 
 // ---- Diagnostic log window (luming-log=1) ---------------------------------------------------------------------------
@@ -1420,9 +1750,44 @@ extern "C" int native_ufs_export_write (uint64_t rel, uint32_t blocks, const voi
   return 1;
 }
 
+// ---- UniPro attributes (read only) --------------------------------------------------------------------------------
+extern "C" int native_ufs_dme_get (uint32_t attribute, uint32_t selector, uint32_t *value)
+{
+  if (!gHost.ready || !value || gHostPanic) return 0;
+  IOLockLock (gHost.lock);
+  int ok = 0;
+  *value = 0xffffffffU;
+  if (hostWaitRegister (0x30, 1U << 3, 1U << 3)) {
+    hostWrite (0x20, 1U << 10);                       // clear a stale UIC completion
+    hostWrite (0x94, (attribute << 16) | (selector & 0xffff));
+    hostWrite (0x98, 0);
+    hostWrite (0x9c, 0);
+    hostWrite (0x90, 0x01);                           // DME_GET
+    if (hostWaitRegister (0x20, 1U << 10, 1U << 10)) {
+      const uint32_t code = read32 (gHost.hc, 0x98) & 0xff;
+      if (!code) { *value = read32 (gHost.hc, 0x9c); ok = 1; }
+      else *value = 0xffff0000U | code;
+      hostWrite (0x20, 1U << 10);
+    }
+  }
+  IOLockUnlock (gHost.lock);
+  return ok;
+}
+
+extern "C" void native_ufs_slot_stats (uint32_t *slots, uint32_t *peak, uint64_t *waits)
+{
+  *slots = gSlotCount; *peak = gSlotsPeak; *waits = gSlotWaits;
+}
+
 extern "C" int native_ufs_log_sync (void)
 {
   return gLogRegionBlocks && hostSyncCache () == kIOReturnSuccess;
+}
+
+extern "C" int native_ufs_log_panic (void)
+{
+  gHostPanic = true;
+  return gLogRegionBlocks != 0;
 }
 
 // Re-read the GPT header and entry array and compare their CRCs with what was recorded at root start. 0 = unchanged.
@@ -1440,27 +1805,59 @@ extern "C" unsigned native_ufs_store_gpt_check (void)
   return rootCrc32 (entries, gStoreGeometry.entryCount * 128) == gStoreGeometry.entriesCrc ? 0 : 5;
 }
 
+static volatile uint64_t gWindowRequests = 0, gWindowBytes = 0, gWindowTicks = 0, gBounceWaits = 0, gBounceWaitTicks = 0;
+
 #ifdef NATIVE_UFS_BLOCK_DEVICE
 // One read-only window of the root image as a block device: 512-byte sectors on top of 4096-byte
-// UFS blocks, so the unchanged dmg disk images (GPT with 512-byte sectors) parse as they do on
-// the virtio path.
+// UFS blocks, so the unchanged dmg disk images (GPT with 512-byte sectors) parse cleanly.
 class NativeUfsBlock : public IOBlockStorageDevice {
   OSDeclareDefaultStructors (NativeUfsBlock)
   uint64_t absolute = 0;      // byte offset of the window on LUN 0
   uint64_t bytes = 0;
   char label[32] = {};
-  uint8_t *bounce = nullptr;
-  IOLock *windowLock = nullptr;
+  static constexpr unsigned kBounces = 4;
+  uint8_t *bounces[kBounces] = {};
+  uint32_t bounceFree = 0;
+  IOLock *windowLock = nullptr;   // guards bounceFree
   bool online = false;
+  uint8_t *takeBounce ()
+  {
+    IOLockLock (windowLock);
+    if (!bounceFree) {
+      const uint64_t t0 = mach_absolute_time ();
+      while (!bounceFree) IOLockSleep (windowLock, &bounceFree, THREAD_UNINT);
+      __atomic_fetch_add (&gBounceWaits, 1, __ATOMIC_RELAXED);
+      __atomic_fetch_add (&gBounceWaitTicks, mach_absolute_time () - t0, __ATOMIC_RELAXED);
+    }
+    const unsigned k = static_cast<unsigned> (__builtin_ctz (bounceFree));
+    bounceFree &= ~(1U << k);
+    IOLockUnlock (windowLock);
+    return bounces[k];
+  }
+  void giveBounce (uint8_t *buffer)
+  {
+    IOLockLock (windowLock);
+    for (unsigned k = 0; k < kBounces; ++k) if (bounces[k] == buffer) bounceFree |= 1U << k;
+    IOLockWakeup (windowLock, &bounceFree, true);
+    IOLockUnlock (windowLock);
+  }
 #if defined(NATIVE_VERIFIED_BLOCK) && NATIVE_VERIFIED_BLOCK
   struct vr_view verified = {};
   vm_offset_t verifiedStorage = 0;
   vm_size_t verifiedStorageBytes = 0;
+  bool verifiedReady = false;
+  VrootTable table = {};
+  vm_offset_t tableHashStorage = 0, tableIndexStorage = 0;
+  vm_size_t tableHashBytes = 0, tableIndexBytes = 0;
+  uint8_t envelopeDigest[48] = {};
+  volatile bool envelopeDigestReady = false;
+  bool cachedEnvelopeDigest (uint8_t out[48]);
   bool configureVerification ();
+  bool configureCachedTable (const uint8_t *manifest, uint64_t hashBytes);
 #endif
 public:
 #if defined(NATIVE_VERIFIED_BLOCK) && NATIVE_VERIFIED_BLOCK
-  bool authenticatesVolume (const char *uuid, uint8_t *manifestDigest = nullptr) const;
+  bool authenticatesVolume (const char *uuid, uint8_t *manifestDigest = nullptr);
   bool signedVolumeUuid (char out[37]) const;
 #endif
   const char *windowLabel () const { return label; }
@@ -1473,7 +1870,7 @@ public:
   char *getVendorString () override { return const_cast<char *> ("Native"); }
   char *getProductString () override { return label; }
   char *getRevisionString () override { return const_cast<char *> ("1.0"); }
-  char *getAdditionalDeviceInfoString () override { return const_cast<char *> ("UFS LUN 0 root window, read-only"); }
+  char *getAdditionalDeviceInfoString () override { return const_cast<char *> ("UFS LUN 0 userdata window, read-only"); }
   IOReturn reportBlockSize (UInt64 *value) override { *value = 512; return kIOReturnSuccess; }
   IOReturn reportEjectability (bool *value) override { *value = false; return kIOReturnSuccess; }
   IOReturn reportMaxValidBlock (UInt64 *value) override { *value = bytes / 512 - 1; return kIOReturnSuccess; }
@@ -1490,6 +1887,13 @@ public:
 };
 OSDefineMetaClassAndStructors (NativeUfsBlock, IOBlockStorageDevice)
 #endif // NATIVE_UFS_BLOCK_DEVICE
+
+#if defined(NATIVE_UFS_SOURCE_API) && NATIVE_UFS_SOURCE_API
+extern "C" IOService *native_ufs_source_create (void)
+{
+  return new NativeUfs;
+}
+#endif
 
 extern "C" {
 volatile uint32_t native_ufs_blocks_published = 0;
@@ -1536,31 +1940,204 @@ bool NativeUfsBlock::configure (const char *name, uint64_t absoluteOffset, uint6
   bytes = size;
   windowLock = IOLockAlloc ();
   if (!windowLock) return false;
-  bounce = static_cast<uint8_t *> (IOMalloc (kDataMax));
-  if (!bounce) {
-    return false;
+  for (unsigned k = 0; k < kBounces; ++k) {
+    bounces[k] = static_cast<uint8_t *> (IOMalloc (kDataMax));
+    if (!bounces[k]) {
+      if (!k) return false;
+      break;
+    }
+    bounceFree |= 1U << k;
   }
 #if defined(NATIVE_VERIFIED_BLOCK) && NATIVE_VERIFIED_BLOCK
-  // Reads are served only after each 4096-byte integrity block verifies against the owner-signed
-  // policy; without a matching policy the device is never published.
   return configureVerification ();
 #else
   return true;
 #endif
 }
 
-// The read timer is not part of verified block mode: every transport read is timed, whether or not the
-// window is authenticated. Both symbols therefore stay outside the guard below -- the read path uses them
-// unconditionally, and keeping them inside made a plain (unverified) NativeUfs build fail with
-// "use of undeclared identifier 'timerTicks'".
+static RootWindow gRootObject[4];
+static uint32_t gRootObjects;
+static uint64_t gRootObjectBase;
+
 volatile uint64_t native_ufs_read_ticks = 0;
 static inline uint64_t timerTicks (void) {uint64_t v; __asm__ volatile ("isb\n\tmrs %0, cntpct_el0" : "=r" (v)); return v;}
 
 #if defined(NATIVE_VERIFIED_BLOCK) && NATIVE_VERIFIED_BLOCK
 volatile uint64_t native_ufs_verified_blocks = 0;
-// Time spent hashing/verifying, in generic-timer ticks (diagnostic only).
+
+static bool policyTableLba (const char *window, uint64_t tableBytes, uint64_t *lba)
+{
+  char name[32];
+  if (snprintf (name, sizeof (name), "%s.vroot", window) >= static_cast<int> (sizeof (name))) return false;
+  const RootWindow *object = nullptr;
+  for (unsigned i = 0; i < gRootObjects; ++i)
+    if (!strcmp (gRootObject[i].name, name)) object = &gRootObject[i];
+  if (!object || object->size != tableBytes || ((gRootObjectBase + object->offset) & 4095)) return false;
+  *lba = (gRootObjectBase + object->offset) / 4096;
+  return true;
+}
+
+static bool readPolicyTable (const char *window, uint8_t *table, uint64_t tableBytes)
+{
+  uint64_t lba = 0, done = 0;
+  if (!policyTableLba (window, tableBytes, &lba)) return false;
+  while (done < tableBytes) {
+    uint64_t left = tableBytes - done;
+    uint32_t blocks = static_cast<uint32_t> (left >= kDataMax ? kDataMax / 4096 : (left + 4095) / 4096);
+    if (hostRead4k (0, lba, blocks, gScratch) != kIOReturnSuccess) return false;
+    uint64_t take = left < blocks * 4096ULL ? left : blocks * 4096ULL;
+    memcpy (table + done, gScratch, take);
+    done += take;
+    lba += blocks;
+  }
+  return true;
+}
+
 volatile uint64_t native_ufs_verify_ticks = 0;
 volatile uint32_t native_ufs_integrity_failures = 0;
+
+static VrootTableCache gVrootCache;
+static IOLock *gVrootLock = nullptr;
+static uint32_t gVrootCacheMiB = 8;
+static bool gVrootCacheParsed = false;
+volatile uint64_t native_ufs_vroot_wired_bytes = 0;
+struct VrootKernelOps {
+  void lock () { IOLockLock (gVrootLock); }
+  void unlock () { IOLockUnlock (gVrootLock); }
+  void sleep (void *event) { IOLockSleep (gVrootLock, event, THREAD_UNINT); }
+  void wakeup (void *event) { IOLockWakeup (gVrootLock, event, false); }
+  bool readPage (const VrootTable &table, uint64_t page, void *dst) {
+    return hostRead4k (0, table.firstLba + page, 1, dst) == kIOReturnSuccess;
+  }
+  bool sha256 (const void *data, size_t bytes, uint8_t out[32]) { return vr_xnu_crypto.sha256 (data, bytes, out) != 0; }
+};
+
+static bool vrootCacheWanted ()
+{
+  if (!gVrootCacheParsed) {
+    uint32_t mib = 0;
+    if (PE_parse_boot_argn ("native-vroot-cache", &mib, sizeof (mib))) gVrootCacheMiB = mib;
+    gVrootCacheParsed = true;
+  }
+  return gVrootCacheMiB != 0;
+}
+
+static bool vrootCacheReady ()
+{
+  if (gVrootCache.count) return true;
+  if (gVrootCacheMiB > UINT32_MAX / 256) return false;
+  const uint32_t count = gVrootCacheMiB * 256;
+  const vm_size_t pageBytes = static_cast<vm_size_t> (count) * 4096;
+  const vm_size_t entryBytes = round_page (static_cast<vm_size_t> (count) * sizeof (VrootCacheEntry));
+  vm_offset_t pages = 0, entries = 0;
+  if (!gVrootLock && !(gVrootLock = IOLockAlloc ())) return false;
+  if (kmem_alloc (kernel_map, &pages, pageBytes, static_cast<kma_flags_t> (KMA_KOBJECT | KMA_DATA),
+                  VM_KERN_MEMORY_SECURITY) != KERN_SUCCESS) return false;
+  if (kmem_alloc (kernel_map, &entries, entryBytes, static_cast<kma_flags_t> (KMA_KOBJECT | KMA_ZERO),
+                  VM_KERN_MEMORY_SECURITY) != KERN_SUCCESS) {
+    kmem_free (kernel_map, pages, pageBytes);
+    return false;
+  }
+  gVrootCache.pages = reinterpret_cast<uint8_t *> (pages);
+  gVrootCache.entries = reinterpret_cast<VrootCacheEntry *> (entries);
+  gVrootCache.count = count;
+  __atomic_fetch_add (&native_ufs_vroot_wired_bytes, pageBytes + entryBytes, __ATOMIC_RELAXED);
+  return true;
+}
+
+static bool hashPolicyTable (uint64_t lba, uint64_t hashBytes, uint8_t *buffer, uint8_t *pageHashes,
+                             const uint8_t *header, uint8_t whole[32], uint8_t *envelope = nullptr)
+{
+  SHA256_CTX table;
+  SHA384_CTX outer;
+  SHA256_Init (&table);
+  if (envelope) {
+    SHA384_Init (&outer);
+    SHA384_Update (&outer, header, VR_HEADER_BYTES + VR_SIGNATURE_BYTES);
+  }
+  for (uint64_t done = 0, page = 0; done < hashBytes;) {
+    const uint64_t left = hashBytes - done;
+    const uint32_t blocks = static_cast<uint32_t> (left >= kDataMax ? kDataMax / 4096 : (left + 4095) / 4096);
+    if (hostRead4k (0, lba, blocks, buffer) != kIOReturnSuccess) return false;
+    const uint64_t take = left < blocks * 4096ULL ? left : blocks * 4096ULL;
+    SHA256_Update (&table, buffer, take);
+    if (envelope) SHA384_Update (&outer, buffer, take);
+    for (uint64_t at = 0; pageHashes && at < take; at += 4096, ++page) {
+      const uint64_t length = take - at < 4096 ? take - at : 4096;
+      if (!vr_xnu_crypto.sha256 (buffer + at, static_cast<size_t> (length), pageHashes + page * 32)) return false;
+    }
+    done += take;
+    lba += blocks;
+  }
+  SHA256_Final (whole, &table);
+  if (envelope) SHA384_Final (envelope, &outer);
+  return true;
+}
+
+bool NativeUfsBlock::configureCachedTable (const uint8_t *manifest, uint64_t hashBytes)
+{
+  constexpr size_t kSigned = VR_HEADER_BYTES + VR_SIGNATURE_BYTES;
+  static_assert (kSigned + VR_KEY_BYTES <= 4096, "header, signature and key share one page");
+  gRootDiagnostic.stage = "policy allocation";
+  verifiedStorageBytes = round_page (static_cast<vm_size_t> (4096));
+  if (kmem_alloc (kernel_map, &verifiedStorage, verifiedStorageBytes,
+                  static_cast<kma_flags_t> (KMA_KOBJECT | KMA_DATA | KMA_ZERO), VM_KERN_MEMORY_SECURITY) != KERN_SUCCESS) {
+    verifiedStorage = 0;
+    return false;
+  }
+  __atomic_fetch_add (&native_ufs_vroot_wired_bytes, verifiedStorageBytes, __ATOMIC_RELAXED);
+  uint8_t *header = reinterpret_cast<uint8_t *> (verifiedStorage);
+  uint8_t *key = header + 4096 - VR_KEY_BYTES;
+  memcpy (header, manifest, kSigned);
+  memcpy (key, verified_root_key, VR_KEY_BYTES);
+  gRootDiagnostic.stage = "policy read-only protection";
+  if (mach_vm_protect (kernel_map, verifiedStorage, verifiedStorageBytes, TRUE, VM_PROT_READ) != KERN_SUCCESS) return false;
+  gRootDiagnostic.stage = "owner signature";
+  int status = vr_open_header (header, kSigned, key, 1, &vr_xnu_crypto, &verified);
+  gRootDiagnostic.verify = static_cast<uint32_t> (status);
+  if (status != VR_OK || verified.image_bytes != bytes || verified.block_count * 32 != hashBytes) return false;
+
+  gRootDiagnostic.stage = "policy table object";
+  uint64_t lba = 0;
+  if (!policyTableLba (label, hashBytes, &lba)) return false;
+  const uint64_t pages = (hashBytes + 4095) / 4096;
+  tableHashBytes = round_page (static_cast<vm_size_t> (pages * 32));
+  tableIndexBytes = round_page (static_cast<vm_size_t> (pages * sizeof (uint32_t)));
+  gRootDiagnostic.stage = "policy page hash allocation";
+  if (kmem_alloc (kernel_map, &tableHashStorage, tableHashBytes, static_cast<kma_flags_t> (KMA_KOBJECT | KMA_DATA),
+                  VM_KERN_MEMORY_SECURITY) != KERN_SUCCESS) {
+    tableHashStorage = 0;
+    return false;
+  }
+  __atomic_fetch_add (&native_ufs_vroot_wired_bytes, tableHashBytes, __ATOMIC_RELAXED);
+  if (kmem_alloc (kernel_map, &tableIndexStorage, tableIndexBytes, static_cast<kma_flags_t> (KMA_KOBJECT | KMA_DATA | KMA_ZERO),
+                  VM_KERN_MEMORY_SECURITY) != KERN_SUCCESS) {
+    tableIndexStorage = 0;
+    return false;
+  }
+  __atomic_fetch_add (&native_ufs_vroot_wired_bytes, tableIndexBytes, __ATOMIC_RELAXED);
+
+  gRootDiagnostic.stage = "policy table object read";
+  uint8_t *pageHashes = reinterpret_cast<uint8_t *> (tableHashStorage);
+  uint8_t digest[32];
+  if (!hashPolicyTable (lba, hashBytes, gScratch, pageHashes, nullptr, digest)) return false;
+  gRootDiagnostic.stage = "owner signature and hash table";
+  if (!vrootSame (digest, header + 88, 32)) {
+    gRootDiagnostic.verify = VR_HASH_TABLE;
+    return false;
+  }
+  gRootDiagnostic.stage = "policy read-only protection";
+  if (mach_vm_protect (kernel_map, tableHashStorage, tableHashBytes, TRUE, VM_PROT_READ) != KERN_SUCCESS) return false;
+  gRootDiagnostic.stage = "policy table cache allocation";
+  if (!vrootCacheReady ()) return false;
+  table.pageHashes = pageHashes;
+  table.where = reinterpret_cast<uint32_t *> (tableIndexStorage);
+  table.tableBytes = hashBytes;
+  table.pages = pages;
+  table.firstLba = lba;
+  verifiedReady = true;
+  return true;
+}
 
 bool NativeUfsBlock::configureVerification ()
 {
@@ -1568,7 +2145,6 @@ bool NativeUfsBlock::configureVerification ()
   gRootDiagnostic.windowBytes = bytes;
   gRootDiagnostic.policyCount = verified_root_policy_count;
   gRootDiagnostic.verify = 0xffffffff;
-  // Select the one policy whose signed image size equals this window; two matches are refused.
   const uint8_t *manifest = nullptr;
   uint64_t manifestBytes = 0;
   if (!verified_root_policy_count || verified_root_policy_count > 16) {
@@ -1599,6 +2175,19 @@ bool NativeUfsBlock::configureVerification ()
     gRootDiagnostic.stage = "no capacity-matching policy";
     return false;
   }
+  const bool headerOnly = manifestBytes == VR_HEADER_BYTES + VR_SIGNATURE_BYTES;
+  uint64_t hashBytes = 0;
+  if (headerOnly) {
+    uint64_t count = 0;
+    for (unsigned i = 0; i < 8; ++i) count |= static_cast<uint64_t> (manifest[32 + i]) << (8 * i);
+    if (!count || count > (UINT64_MAX - manifestBytes) / 32) {
+      gRootDiagnostic.stage = "policy header block count";
+      return false;
+    }
+    hashBytes = count * 32;
+    if (vrootCacheWanted ()) return configureCachedTable (manifest, hashBytes);
+    manifestBytes += hashBytes;
+  }
   gRootDiagnostic.stage = "policy storage";
   vm_size_t tableBytes = round_page (static_cast<vm_size_t> (manifestBytes));
   if (tableBytes < manifestBytes || tableBytes > UINT64_MAX - 4096) {
@@ -1609,26 +2198,56 @@ bool NativeUfsBlock::configureVerification ()
   gRootDiagnostic.stage = "policy allocation";
   if (kmem_alloc (kernel_map, &verifiedStorage, verifiedStorageBytes,
                   static_cast<kma_flags_t> (KMA_KOBJECT | KMA_DATA), VM_KERN_MEMORY_SECURITY) != KERN_SUCCESS) {
+    verifiedStorage = 0;
     return false;
   }
-  memcpy (reinterpret_cast<void *> (verifiedStorage), manifest, manifestBytes);
+  __atomic_fetch_add (&native_ufs_vroot_wired_bytes, verifiedStorageBytes, __ATOMIC_RELAXED);
+  if (headerOnly) {
+    memcpy (reinterpret_cast<void *> (verifiedStorage), manifest, VR_HEADER_BYTES + VR_SIGNATURE_BYTES);
+    gRootDiagnostic.stage = "policy table object read";
+    if (!readPolicyTable (label, reinterpret_cast<uint8_t *> (verifiedStorage) + VR_HEADER_BYTES + VR_SIGNATURE_BYTES,
+                          hashBytes)) {
+      return false;
+    }
+  } else {
+    memcpy (reinterpret_cast<void *> (verifiedStorage), manifest, manifestBytes);
+  }
   uint8_t *key = reinterpret_cast<uint8_t *> (verifiedStorage + tableBytes);
   memcpy (key, verified_root_key, VR_KEY_BYTES);
   gRootDiagnostic.stage = "policy read-only protection";
-  if (vm_map_protect (kernel_map, verifiedStorage, verifiedStorage + verifiedStorageBytes,
-                      VM_PROT_READ, TRUE) != KERN_SUCCESS) {
+  if (mach_vm_protect (kernel_map, verifiedStorage, verifiedStorageBytes,
+                       TRUE, VM_PROT_READ) != KERN_SUCCESS) {
     return false;
   }
   gRootDiagnostic.stage = "owner signature and hash table";
   int status = vr_open (reinterpret_cast<const uint8_t *> (verifiedStorage), manifestBytes, key, 1,
                         &vr_xnu_crypto, &verified);
   gRootDiagnostic.verify = static_cast<uint32_t> (status);
-  return status == VR_OK && verified.image_bytes == bytes;
+  verifiedReady = status == VR_OK && verified.hashes && verified.image_bytes == bytes;
+  return verifiedReady;
 }
 
-bool NativeUfsBlock::authenticatesVolume (const char *uuid, uint8_t *manifestDigest) const
+bool NativeUfsBlock::cachedEnvelopeDigest (uint8_t out[48])
 {
-  if (!uuid || !online || !verifiedStorage || !verified.hashes) {
+  if (!envelopeDigestReady) {
+    uint8_t *buffer = static_cast<uint8_t *> (IOMallocData (kDataMax));
+    if (!buffer) return false;
+    uint8_t whole[32], envelope[48];
+    const uint8_t *header = reinterpret_cast<const uint8_t *> (verifiedStorage);
+    const bool ok = hashPolicyTable (table.firstLba, table.tableBytes, buffer, nullptr, header, whole, envelope) &&
+                    vrootSame (whole, header + 88, 32);
+    IOFreeData (buffer, kDataMax);
+    if (!ok) return false;
+    memcpy (envelopeDigest, envelope, sizeof (envelope));
+    __atomic_store_n (&envelopeDigestReady, true, __ATOMIC_RELEASE);
+  }
+  memcpy (out, envelopeDigest, sizeof (envelopeDigest));
+  return true;
+}
+
+bool NativeUfsBlock::authenticatesVolume (const char *uuid, uint8_t *manifestDigest)
+{
+  if (!uuid || !online || !verifiedReady) {
     return false;
   }
   static const char hex[] = "0123456789ABCDEF";
@@ -1645,8 +2264,9 @@ bool NativeUfsBlock::authenticatesVolume (const char *uuid, uint8_t *manifestDig
   if (strcmp (uuid, expected)) {
     return false;
   }
-  if (manifestDigest) {
-    // Hash only the authenticated envelope, excluding allocation padding and the key.
+  if (manifestDigest && !verified.hashes) {
+    if (!cachedEnvelopeDigest (manifestDigest)) return false;
+  } else if (manifestDigest) {
     const uint64_t envelope = VR_HEADER_BYTES + VR_SIGNATURE_BYTES + verified.block_count * 32;
     SHA384_CTX context;
     SHA384_Init (&context);
@@ -1658,7 +2278,7 @@ bool NativeUfsBlock::authenticatesVolume (const char *uuid, uint8_t *manifestDig
 
 bool NativeUfsBlock::signedVolumeUuid (char out[37]) const
 {
-  if (!verifiedStorage || !verified.hashes) {
+  if (!verifiedReady) {
     return false;
   }
   static const char hex[] = "0123456789ABCDEF";
@@ -1674,8 +2294,6 @@ bool NativeUfsBlock::signedVolumeUuid (char out[37]) const
   return true;
 }
 
-// Called from the root authorization query in NativeVirtioBlock: -1 when `provider` is not a
-// UFS window, otherwise 1 if its signed volume UUID equals `uuid`, else 0.
 extern "C" int native_ufs_block_authenticates (IOService *provider, const char *uuid, uint8_t *digest)
 {
   NativeUfsBlock *block = OSDynamicCast (NativeUfsBlock, provider);
@@ -1688,9 +2306,27 @@ extern "C" int native_ufs_block_authenticates (IOService *provider, const char *
 
 bool NativeUfsBlock::start (IOService *provider)
 {
-  if (!bounce || !windowLock || !IOBlockStorageDevice::start (provider)) {
+  if (!bounceFree || !windowLock || !IOBlockStorageDevice::start (provider)) {
     return false;
   }
+  OSDictionary *protocol = OSDictionary::withCapacity (2);
+  OSString *location = OSString::withCString (kIOPropertyInternalKey);
+  OSString *interconnect = OSString::withCString (kIOPropertyPhysicalInterconnectTypeVirtual);
+  const bool identified = protocol && location && interconnect &&
+      protocol->setObject (kIOPropertyPhysicalInterconnectLocationKey, location) &&
+      protocol->setObject (kIOPropertyPhysicalInterconnectTypeKey, interconnect) &&
+      setProperty (kIOPropertyProtocolCharacteristicsKey, protocol);
+  OSSafeReleaseNULL (interconnect);
+  OSSafeReleaseNULL (location);
+  OSSafeReleaseNULL (protocol);
+  if (!identified) return false;
+  OSDictionary *characteristics = OSDictionary::withCapacity (1);
+  OSString *medium = OSString::withCString (kIOPropertyMediumTypeSolidStateKey);
+  if (characteristics && medium && characteristics->setObject (kIOPropertyMediumTypeKey, medium)) {
+    setProperty (kIOPropertyDeviceCharacteristicsKey, characteristics);
+  }
+  OSSafeReleaseNULL (medium);
+  OSSafeReleaseNULL (characteristics);
   online = true;
   registerService ();
   return true;
@@ -1710,13 +2346,13 @@ IOReturn NativeUfsBlock::doAsyncReadWrite (IOMemoryDescriptor *buffer, UInt64 bl
     return kIOReturnNotReady;
   }
   struct Operations {
-    IOLock *mutex;
     IOMemoryDescriptor *buffer;
 #if defined(NATIVE_VERIFIED_BLOCK) && NATIVE_VERIFIED_BLOCK
     const vr_view *view;
+    const VrootTable *table;
 #endif
-    void lock () { IOLockLock (mutex); }
-    void unlock () { IOLockUnlock (mutex); }
+    void lock () {}
+    void unlock () {}
     IOReturn read (uint64_t lba, uint32_t blocks, void *out) {
       uint64_t t0 = timerTicks ();
       IOReturn r = hostRead4k (0, lba, blocks, out);
@@ -1726,7 +2362,13 @@ IOReturn NativeUfsBlock::doAsyncReadWrite (IOMemoryDescriptor *buffer, UInt64 bl
     IOReturn verify (uint64_t index, const void *data, size_t length) {
 #if defined(NATIVE_VERIFIED_BLOCK) && NATIVE_VERIFIED_BLOCK
       uint64_t t0 = timerTicks ();
-      int status = vr_verify_block (view, index, data, length, &vr_xnu_crypto);
+      int status;
+      if (view->hashes) {
+        status = vr_verify_block (view, index, data, length, &vr_xnu_crypto);
+      } else {
+        VrootKernelOps ops;
+        status = vrootVerifyBlock (gVrootCache, ops, *table, *view, index, data, length, &vr_xnu_crypto);
+      }
       __atomic_fetch_add (&native_ufs_verify_ticks, timerTicks () - t0, __ATOMIC_RELAXED);
       if (status != VR_OK) {
         gRootDiagnostic.stage = "read block integrity";
@@ -1735,7 +2377,11 @@ IOReturn NativeUfsBlock::doAsyncReadWrite (IOMemoryDescriptor *buffer, UInt64 bl
         return kIOReturnNotPrivileged;
       }
       __atomic_fetch_add (&native_ufs_verified_blocks, 1, __ATOMIC_RELAXED);
+#if defined(NATIVE_UFS_SOURCE_API) && NATIVE_UFS_SOURCE_API
+      boot_progress_poll ();
+#else
       if (boot_progress_poll) boot_progress_poll ();
+#endif
 #else
       (void) index; (void) data; (void) length;
 #endif
@@ -1746,12 +2392,18 @@ IOReturn NativeUfsBlock::doAsyncReadWrite (IOMemoryDescriptor *buffer, UInt64 bl
       if (copied == length) __atomic_fetch_add (&native_ufs_block_reads, 1, __ATOMIC_RELAXED);
       return copied;
     }
-  } operations = { windowLock, buffer
+  } operations = { buffer
 #if defined(NATIVE_VERIFIED_BLOCK) && NATIVE_VERIFIED_BLOCK
-    , &verified
+    , &verified, &table
 #endif
   };
+  const uint64_t entered = mach_absolute_time ();
+  uint8_t *bounce = takeBounce ();
   UfsWindowResult outcome = ufsReadWindow (operations, absolute, bytes, block, count, bounce);
+  giveBounce (bounce);
+  __atomic_fetch_add (&gWindowRequests, 1, __ATOMIC_RELAXED);
+  __atomic_fetch_add (&gWindowBytes, outcome.done, __ATOMIC_RELAXED);
+  __atomic_fetch_add (&gWindowTicks, mach_absolute_time () - entered, __ATOMIC_RELAXED);
   IOReturn result = outcome.status;
   uint64_t done = outcome.done;
   if (result != kIOReturnSuccess) {
@@ -1763,18 +2415,75 @@ IOReturn NativeUfsBlock::doAsyncReadWrite (IOMemoryDescriptor *buffer, UInt64 bl
   return kIOReturnSuccess;
 }
 
+extern "C" void native_ufs_stats_text (char *out, size_t size)
+{
+  if (!out || !size) return;
+  const auto us = [] (uint64_t ticks) { uint64_t ns = 0; absolutetime_to_nanoseconds (ticks, &ns); return static_cast<unsigned long long> (ns / 1000); };
+  const auto count = [] (const volatile uint64_t &value) { return static_cast<unsigned long long> (__atomic_load_n (&value, __ATOMIC_RELAXED)); };
+#if defined(NATIVE_VERIFIED_BLOCK) && NATIVE_VERIFIED_BLOCK
+  const unsigned long long verified = count (native_ufs_verified_blocks);
+  const VrootCacheStats &vt = gVrootCache.stats;
+  const unsigned long long vtHits = count (vt.hits), vtMisses = count (vt.misses), vtReads = count (vt.reads),
+                           vtEvictions = count (vt.evictions), vtWaits = count (vt.waits), vtFailures = count (vt.failures),
+                           vtPages = gVrootCache.count, vtWiredKiB = count (native_ufs_vroot_wired_bytes) >> 10;
+#else
+  const unsigned long long verified = 0, vtHits = 0, vtMisses = 0, vtReads = 0, vtEvictions = 0, vtWaits = 0, vtFailures = 0,
+                           vtPages = 0, vtWiredKiB = 0;
+#endif
+  const uint32_t kind = __atomic_load_n (&gStoreMaxKind, __ATOMIC_RELAXED);
+  uint64_t spins = 0, spinTicks = 0, oldest = 0;
+  unsigned oldSlot = 0;
+  for (unsigned slot = 0; slot < kSlots; ++slot) { spins += gSlotSpin[slot].pauses; spinTicks += gSlotSpin[slot].ticks; }
+  const uint64_t now = mach_absolute_time ();
+  for (unsigned slot = 0; slot < kSlots; ++slot) {
+    const uint64_t at = __atomic_load_n (&gSlotIssuedAt[slot], __ATOMIC_RELAXED);
+    if (at && at < now && now - at > oldest) { oldest = now - at; oldSlot = slot; }
+  }
+  snprintf (out, size, "UFS direct=%llu staged=%llu busy=%llu long=%c/%u pauses=%llu/%lluus spins=%llu/%lluus yields=%llu "
+            "done=%llu/%llu/%llu/%llu/%llu old=%llu/%x/%u takers=%u poison=%u/%x/%x irqs=%llu sleeps=%llu wakes=%llu/%lluus "
+            "max=%lluus timeouts=%llu win=%llu/%lluM/%llums wait=%llu/%llums vb=%llu vt=%llu/%llu/%llu/%llu/%llu/%llu vtc=%llu/%llu",
+            count (gDirectCommands), count (gStagedCommands), count (gBusyRetries), kind ? static_cast<char> (kind) : '-',
+            __atomic_load_n (&gStoreMaxBlocks, __ATOMIC_RELAXED), count (gWaitPauses), us (count (gWaitPauseTicks)),
+            static_cast<unsigned long long> (spins), us (spinTicks), count (gWaitYields), count (gWaitRange[0]), count (gWaitRange[1]),
+            count (gWaitRange[2]), count (gWaitRange[3]), count (gWaitRange[4]), us (oldest) / 1000,
+            oldest ? gSlotOpcode[oldSlot] : 0U, oldest ? oldSlot : 0U, gSlotWaitersNow, gHost.poisoned ? 1U : 0U,
+            gHost.poisoned ? gRootDiagnostic.result : 0U, gHost.poisoned ? gRootDiagnostic.opcode : 0U,
+            count (native_ufs_irqs), count (native_ufs_irq_sleeps), count (gIrqWakes), us (count (gIrqWakeTicks)),
+            us (count (gIrqWakeMaxTicks)), count (gIrqTimeouts), count (gWindowRequests), count (gWindowBytes) >> 20,
+            us (count (gWindowTicks)) / 1000, count (gBounceWaits), us (count (gBounceWaitTicks)) / 1000, verified,
+            vtHits, vtMisses, vtReads, vtEvictions, vtWaits, vtFailures, vtPages, vtWiredKiB);
+}
+
 void NativeUfsBlock::free ()
 {
 #if defined(NATIVE_VERIFIED_BLOCK) && NATIVE_VERIFIED_BLOCK
+  if (table.where) {
+    VrootKernelOps ops;
+    vrootTableDrop (gVrootCache, ops, table);
+    table = {};
+  }
+  if (tableHashStorage) {
+    kmem_free (kernel_map, tableHashStorage, tableHashBytes);
+    __atomic_fetch_sub (&native_ufs_vroot_wired_bytes, tableHashBytes, __ATOMIC_RELAXED);
+    tableHashStorage = 0;
+  }
+  if (tableIndexStorage) {
+    kmem_free (kernel_map, tableIndexStorage, tableIndexBytes);
+    __atomic_fetch_sub (&native_ufs_vroot_wired_bytes, tableIndexBytes, __ATOMIC_RELAXED);
+    tableIndexStorage = 0;
+  }
   if (verifiedStorage) {
     kmem_free (kernel_map, verifiedStorage, verifiedStorageBytes);
+    __atomic_fetch_sub (&native_ufs_vroot_wired_bytes, verifiedStorageBytes, __ATOMIC_RELAXED);
     verifiedStorage = 0;
   }
+  verifiedReady = false;
 #endif
-  if (bounce) {
-    IOFree (bounce, kDataMax);
-    bounce = nullptr;
+  for (unsigned k = 0; k < kBounces; ++k) {
+    if (bounces[k]) IOFree (bounces[k], kDataMax);
+    bounces[k] = nullptr;
   }
+  bounceFree = 0;
   if (windowLock) {
     IOLockFree (windowLock);
     windowLock = nullptr;
@@ -2265,6 +2974,9 @@ bool NativeUfs::startRoot (IOService *provider)
   }
   gStoreGeometry = { true, layout->userdataFirst, layout->userdataLast, layout->imageBytes, layout->gptEntriesLba,
                      layout->gptHeaderCrc, layout->gptEntriesCrc, layout->gptEntryCount };
+  gRootObjects = layout->objects;
+  for (unsigned i = 0; i < layout->objects; ++i) gRootObject[i] = layout->object[i];
+  gRootObjectBase = layout->userdataFirst * 4096ULL;
   const char *names[4] = {};
   for (unsigned i = 0; i < layout->windows; ++i) names[i] = layout->window[i].name;
   if (!ufsBuildRootPlan (names, layout->windows, gPublicationPlan)) {

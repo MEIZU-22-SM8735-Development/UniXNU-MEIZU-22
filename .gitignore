@@ -12,3 +12,13 @@ unixnu.local.toml
 *.log
 *.tmp
 *.o
+
+# Root images and the large policy hash tables stay local: they are generated from the IPSW and
+# never belong in git. The signed 544-byte headers and verification records under
+# scripts/policies/ are small and do belong there.
+*.vroot
+hashes.bin
+userdata-root.img
+userdata*.img
+*.dmg
+*.dmg.aea

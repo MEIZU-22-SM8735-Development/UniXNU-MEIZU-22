@@ -10,7 +10,7 @@
 # Two values are still missing and both only matter past the text console:
 #   kernel.prelink.early_security_init  the AppleMobileFileIntegrity early initializer, to be
 #                                      located in this kernelcache (iPadOS: 0xfffffe00092551ac)
-#   root.*                             iOS 27 OS/SystemOS volume UUIDs and image digests (S4)
+#   root.*                             iOS 27 OS/SystemOS volume UUIDs and image digests (measured S4)
 ["os"]
 "name" = "ios-27.0.1-24A446"
 "arch" = "arm64e"
@@ -70,3 +70,12 @@
 "certificate-security-mode" = 1
 "effective-security-mode-sep" = 1
 "amfi-only-platform-code" = 1
+
+["root"]
+"os_volume_uuid" = "EC9BF0DA-59A1-45AD-8488-E9A736C65655"
+"os_image_sha256" = "f6ddc70b1152fac2fd9fb68c3918127c9ba4b3b264a4d09c4937aa3801d29154"
+"systemos_volume_uuid" = "D0A24C2B-F4BD-4C15-B60B-DA7A3E5BE5E6"
+"systemos_image_sha256" = "09bf50942337a4e4f81ee94a8a8570ff4f776d0a81752b0bfc8eaf399a741b81"
+
+["payload"."adt"]
+"root_match_volume_uuid" = "EC9BF0DA-59A1-45AD-8488-E9A736C65655"

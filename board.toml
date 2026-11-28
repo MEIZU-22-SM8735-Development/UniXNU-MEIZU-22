@@ -189,9 +189,8 @@ chip_id = "0x8150"
 # [measured] DarwinBoot's largest free run after loading inputs was 353.03 MiB.
 # The 256 MiB window fits and lets DarwinBoot validate inputs for handoff.
 owned_memory_size = "0x10000000"
-# [placeholder] iPadOS 27.0.1 reference UUID used during console bring-up.
-# Use the measured APFS volume UUID from the iPhone18,1 restore image before testing the root mount.
-root_match_volume_uuid = "2F8E6EED-68D5-4261-B8A3-12571BAA2DD4"
+# Measured APFS volume UUID from the iPhone18,1_27.0.1_24A446 restore OS image (Rave24A446.V53OS).
+root_match_volume_uuid = "EC9BF0DA-59A1-45AD-8488-E9A736C65655"
 packed_data_ramdisk = true
 persistent_data = false
 unique_chip_id = "required"

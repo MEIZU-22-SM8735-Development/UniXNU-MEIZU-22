@@ -4,7 +4,7 @@
 // ---- LUN 0 GPT and the root-image manifest -------------------------------------------------
 struct RootWindow {
   char name[32];
-  uint64_t offset;   // bytes from the start of the userdata partition
+  uint64_t offset;   // bytes from the start of the root partition
   uint64_t size;     // bytes
   uint8_t sha256[32];
 };
@@ -16,6 +16,8 @@ struct RootLayout {
   uint32_t gptHeaderCrc, gptEntriesCrc, gptEntryCount;
   uint32_t windows;
   RootWindow window[4];
+  uint32_t objects;                       // version 2: data the kernel reads itself (policy tables, firmware)
+  RootWindow object[4];
   uint32_t manifestStatus;                // 0 ok, 1 no manifest magic, 2 bad version/count, 3 hash, 4 bounds, 5 names, 6 overlap, 7 attributes
   uint32_t magic0, magic1;                // first 8 bytes of the partition's first block
   uint32_t ext4Magic;                     // 16 bits at byte 1080 of the partition (0xef53 on Linux ext4)
@@ -57,9 +59,7 @@ static bool rootEntryUsed (const uint8_t *entry)
 // Find the named partition in LUN 0's primary GPT (4096-byte sectors), then read the manifest at its
 // first block. Read-only. Returns false only if the GPT itself is unusable.
 //
-// `wanted` is the partition the root image was flashed to. The sheng port uses "userdata"; a port whose
-// root image lives in its own partition (luming: "linux") passes that name instead. The layout is the same
-// either way, so nothing below this point has to know which one was chosen.
+// M2582 passes "userdata" (or a dedicated partition name). The manifest layout is identical either way.
 static bool findRootLayout (RootLayout *layout, const char *wanted, const char **why)
 {
   gRootDiagnostic.stage = "GPT header";
@@ -76,30 +76,30 @@ static bool findRootLayout (RootLayout *layout, const char *wanted, const char *
   if (le32 (gScratch + 8) != 0x00010000 || headerBytes < 92 || headerBytes > 4096 ||
       le32 (gScratch + 20) || le64 (gScratch + 24) != 1 ||
       rootCrc32 (gScratch, headerBytes, true) != le32 (gScratch + 16)) {
-    *why = "GPT header CRC/revision";
+    *why = "GPT header";
     return false;
   }
-  uint64_t backup = le64 (gScratch + 32), first = le64 (gScratch + 40), last = le64 (gScratch + 48);
-  uint32_t entriesCrc = le32 (gScratch + 88);
+  uint64_t backup = le64 (gScratch + 32), firstUsable = le64 (gScratch + 40), lastUsable = le64 (gScratch + 48);
   uint64_t entriesLba = le64 (gScratch + 72);
-  uint32_t count = le32 (gScratch + 80);
-  layout->gptHeaderCrc = le32 (gScratch + 16);
-  layout->gptEntriesCrc = entriesCrc;
+  uint32_t count = le32 (gScratch + 80), entriesCrc = le32 (gScratch + 88);
+  uint32_t headerCrc = le32 (gScratch + 16);
   layout->gptEntriesLba = entriesLba;
+  layout->gptHeaderCrc = headerCrc;
+  layout->gptEntriesCrc = entriesCrc;
   layout->gptEntryCount = count;
   if (entriesLba < 2 || entriesLba > 64 || !count || count > 128) {
     *why = "GPT geometry";
     return false;
   }
-  uint32_t blocks = (count * 128 + 4095) / 4096;
+  uint32_t entryBlocks = (count * 128 + 4095) / 4096;
   // This path uses READ(10), so reject geometry beyond its actual LBA range.
-  if (first < entriesLba + blocks || last < first || backup <= last || backup > UINT32_MAX ||
-      backup - last <= blocks) {
+  if (firstUsable < entriesLba + entryBlocks || lastUsable < firstUsable || backup <= lastUsable ||
+      backup > UINT32_MAX || backup - lastUsable <= entryBlocks) {
     *why = "GPT usable range";
     return false;
   }
   gRootDiagnostic.stage = "GPT entries";
-  if (hostRead4k (0, entriesLba, blocks, gScratch) != kIOReturnSuccess) {
+  if (hostRead4k (0, entriesLba, entryBlocks, gScratch) != kIOReturnSuccess) {
     *why = "GPT entries read";
     return false;
   }
@@ -109,25 +109,25 @@ static bool findRootLayout (RootLayout *layout, const char *wanted, const char *
   }
   // The GPT name is 36 UTF-16LE code units. Only ASCII names are matched: the high byte must be zero
   // in every code unit the wanted name covers, and the code unit after it must be the terminator.
-  size_t wantedLength = strlen (wanted);
+  size_t wantedLength = wanted ? strlen (wanted) : 0;
   bool found = false;
   for (uint32_t index = 0; index < count; index++) {
     const uint8_t *entry = gScratch + index * 128;
-    if (!rootEntryUsed (entry)) continue;
-    uint64_t entryFirst = le64 (entry + 32), entryLast = le64 (entry + 40);
-    if (entryFirst < first || entryLast < entryFirst || entryLast > last) {
-      *why = "GPT partition bounds";
+    if (!rootEntryUsed (entry)) {
+      continue;
+    }
+    uint64_t first = le64 (entry + 32), last = le64 (entry + 40);
+    if (last < first || first < firstUsable || last > lastUsable) {
+      *why = "GPT range";
       return false;
     }
-    for (uint32_t prior = 0; prior < index; ++prior) {
+    for (uint32_t prior = 0; prior < index; prior++) {
       const uint8_t *other = gScratch + prior * 128;
-      if (rootEntryUsed (other) && entryFirst <= le64 (other + 40) && le64 (other + 32) <= entryLast) {
-        *why = "GPT partition overlap";
+      if (rootEntryUsed (other) && first <= le64 (other + 40) && le64 (other + 32) <= last) {
+        *why = "GPT overlap";
         return false;
       }
     }
-    // Compare the whole name: the wanted string, then the UTF-16 terminator. A name that merely starts
-    // with the wanted one ("linux2") must not match.
     bool match = wantedLength && wantedLength < 36;
     for (size_t c = 0; match && c < wantedLength; c++) {
       match = entry[56 + 2 * c] == static_cast<uint8_t> (wanted[c]) && entry[57 + 2 * c] == 0;
@@ -140,8 +140,8 @@ static bool findRootLayout (RootLayout *layout, const char *wanted, const char *
         *why = "duplicate root partition";
         return false;
       }
-      layout->userdataFirst = le64 (entry + 32);
-      layout->userdataLast = le64 (entry + 40);
+      layout->userdataFirst = first;
+      layout->userdataLast = last;
       found = true;
     }
   }
@@ -166,7 +166,9 @@ static bool findRootLayout (RootLayout *layout, const char *wanted, const char *
     uint32_t version = le32 (gScratch + 8), n = le32 (gScratch + 12);
     uint64_t imageBytes = le64 (gScratch + 16);
     layout->manifestStatus = 2;
-    if (version == 1 && n && n <= 4) {
+    // Version 1 holds windows only. Version 2 adds data objects (flags 3, 4096-byte blocks), which are read
+    // by the kernel and never published as block devices; a version 1 parser refuses such a manifest.
+    if ((version == 1 && n && n <= 4) || (version == 2 && n && n <= 8)) {
       SHA256_CTX context;
       uint8_t digest[32];
       SHA256_Init (&context);
@@ -180,12 +182,14 @@ static bool findRootLayout (RootLayout *layout, const char *wanted, const char *
         for (uint32_t index = 0; index < n && bounds; index++) {
           const uint8_t *entry = gScratch + 24 + 128 * index;
           uint64_t offset = le64 (entry + 32), size = le64 (entry + 40);
-          if ((offset & 4095) || offset < 4096 || (size & 511) || !size || offset >= imageBytes ||
+          const bool isWindow = le32 (entry + 48) == 512 && le32 (entry + 52) == 1;
+          const bool isObject = version == 2 && le32 (entry + 48) == 4096 && le32 (entry + 52) == 3;
+          if ((offset & 4095) || offset < 4096 || (isWindow && (size & 511)) || !size || offset >= imageBytes ||
               size > imageBytes - offset || ((size + 4095) & ~4095ULL) > imageBytes - offset) {
             bounds = false;
             break;
           }
-          if (le32 (entry + 48) != 512 || le32 (entry + 52) != 1) {
+          if ((!isWindow && !isObject) || (isWindow && layout->windows == 4) || (isObject && layout->objects == 4)) {
             layout->manifestStatus = 7; bounds = false; break;
           }
           unsigned length = 0;
@@ -193,8 +197,8 @@ static bool findRootLayout (RootLayout *layout, const char *wanted, const char *
           if (!length || length == 32 || entry[length] != 0) {
             layout->manifestStatus = 5; bounds = false; break;
           }
-          for (uint32_t prior = 0; prior < index; ++prior) {
-            const RootWindow &other = layout->window[prior];
+          for (uint32_t prior = 0; prior < layout->windows + layout->objects; ++prior) {
+            const RootWindow &other = prior < layout->windows ? layout->window[prior] : layout->object[prior - layout->windows];
             if (!strcmp (reinterpret_cast<const char *> (entry), other.name)) {
               layout->manifestStatus = 5; bounds = false; break;
             }
@@ -205,16 +209,22 @@ static bool findRootLayout (RootLayout *layout, const char *wanted, const char *
             }
           }
           if (!bounds) break;
-          memcpy (layout->window[index].name, entry, 32);
-          layout->window[index].name[31] = 0;
-          layout->window[index].offset = offset;
-          layout->window[index].size = size;
-          memcpy (layout->window[index].sha256, entry + 56, 32);
+          RootWindow &slot = isWindow ? layout->window[layout->windows++] : layout->object[layout->objects++];
+          memcpy (slot.name, entry, 32);
+          slot.name[31] = 0;
+          slot.offset = offset;
+          slot.size = size;
+          memcpy (slot.sha256, entry + 56, 32);
+        }
+        if (bounds && !layout->windows) {
+          layout->manifestStatus = 7;
+          bounds = false;
         }
         if (bounds) {
-          layout->windows = n;
           layout->imageBytes = imageBytes;
           layout->manifestStatus = 0;
+        } else {
+          layout->windows = layout->objects = 0;
         }
       }
     }
