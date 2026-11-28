@@ -107,3 +107,41 @@
 		};
 	};
 };
+
+// [measured] USB: one DWC3 core behind the Qualcomm glue, from the mainline port
+// (tuna-usb.dtsi, which the M2582 dtsi includes). Core window 0xa600000 (the glue also owns
+// tcsr_dyn_en_dis at 0x1fc6000), controller interrupt GIC SPI 133 level high, stream 0x40 in
+// apps_smmu. The PHYs are the eUSB2 one at 0x88e3000 (plus its EUD windows at 0x88e2000 and
+// 0xc278000) and the QMP USB3/DP one at 0x88e8000; the PMIH010X in-SPMI eUSB2 repeater completes the
+// high-speed path, and this board has no PS5169 retimer (unlike the SM8550 reference device).
+//
+// A driver for it is the QcomDwc3 component (AppleUSBXDCI/AppleUSBXHCI subclasses); it is not
+// selected yet because it needs the charger's UCSI channel over ADSP+GLINK for role detection.
+// docs/research/05-usb-dwc3.md records what that costs.
+&{/soc} {
+	usb: usb@a600000 {
+		compatible = "qcom,dwc-usb3-msm";
+		unixnu,adt-name = "usb";
+		reg = <0 0x0a600000 0 0x100000>,
+		      <0 0x01fc6000 0 0x4>;
+		reg-names = "core_base", "tcsr_dyn_en_dis";
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		dwc3: dwc3@a600000 {
+			compatible = "snps,dwc3";
+			unixnu,adt-name = "dwc3";
+			reg = <0 0x0a600000 0 0xd93c>;
+			interrupt-parent = <&gic>;
+			interrupts = <0 133 4>;          // GIC SPI 133, level high
+			unixnu,smmu-stream-id = <0x40>;  // measured: iommus = <&apps_smmu 0x40 0>
+			unixnu,phy-hs-base = <0x088e3000 0x154>;
+			unixnu,phy-hs-eud-enable = <0x088e2000>;
+			unixnu,phy-hs-eud-detect = <0x0c278000>;
+			unixnu,phy-qmp-base = <0x088e8000 0x4000>;
+			unixnu,eusb2-repeater = "pmih010x";
+			unixnu,retimer = "none";
+		};
+	};
+};
