@@ -32,6 +32,39 @@ bool tcm_read_bits(const uint8_t *payload, size_t bytes, size_t bit_offset, uint
     return true;
 }
 
+
+TcmResult tcm_message_parse(const uint8_t *buffer, size_t length, TcmMessage *message)
+{
+    uint16_t declared;
+
+    if (buffer == NULL || message == NULL) {
+        return TCM_BAD_ARGUMENT;
+    }
+    if (length < TCM_MESSAGE_HEADER) {
+        return TCM_SHORT_MESSAGE;
+    }
+    // struct syna_tcm_message_header: marker, code, length[2] little endian.
+    if (buffer[0] != TCM_MESSAGE_MARKER) {
+        return TCM_BAD_MARKER;
+    }
+    message->code = buffer[1];
+    declared = (uint16_t)((uint16_t)buffer[2] | ((uint16_t)buffer[3] << 8));
+    message->length = declared;
+    message->is_report = message->code >= TCM_REPORT_IDENTIFY;
+    if ((size_t)declared > TCM_MAX_REPORT) {
+        return TCM_PAYLOAD_TOO_LARGE;
+    }
+    if ((size_t)declared + TCM_MESSAGE_HEADER > length) {
+        return TCM_SHORT_MESSAGE;
+    }
+    message->payload = buffer + TCM_MESSAGE_HEADER;
+    // A response (not a report) carries its status in the code byte; only idle and ok pass.
+    if (!message->is_report && message->code != TCM_STATUS_OK && message->code != TCM_STATUS_IDLE) {
+        return TCM_BAD_STATUS;
+    }
+    return TCM_OK;
+}
+
 size_t tcm_default_report_config(TcmEntity *config, size_t capacity)
 {
     static const TcmEntity wanted[] = {

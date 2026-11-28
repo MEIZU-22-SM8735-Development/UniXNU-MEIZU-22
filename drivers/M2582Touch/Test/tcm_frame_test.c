@@ -144,6 +144,43 @@ static void test_report_limits(void)
     }
 }
 
+static void test_message_header(void)
+{
+    uint8_t buffer[64];
+    TcmMessage message;
+
+    printf("message header\n");
+    memset(buffer, 0, sizeof buffer);
+    // A touch report: marker 0xa5, code 0x11, length 6 little endian.
+    buffer[0] = 0xa5; buffer[1] = 0x11; buffer[2] = 6; buffer[3] = 0;
+    CHECK(tcm_message_parse(buffer, 10, &message) == TCM_OK);
+    CHECK(message.is_report && message.code == 0x11);
+    CHECK(message.length == 6 && message.payload == buffer + 4);
+
+    // The length is little endian: 0x0200 = 512 exceeds the report bound, while 0x0002 would not.
+    buffer[2] = 0x00; buffer[3] = 0x02;
+    CHECK(tcm_message_parse(buffer, 300, &message) == TCM_PAYLOAD_TOO_LARGE);
+
+    // A bad marker is refused.
+    buffer[0] = 0x5a; buffer[2] = 0; buffer[3] = 0;
+    CHECK(tcm_message_parse(buffer, 4, &message) == TCM_BAD_MARKER);
+
+    // Fewer bytes than the header.
+    buffer[0] = 0xa5;
+    CHECK(tcm_message_parse(buffer, 3, &message) == TCM_SHORT_MESSAGE);
+
+    // A declared payload the transfer does not contain.
+    buffer[1] = 0x11; buffer[2] = 8; buffer[3] = 0;
+    CHECK(tcm_message_parse(buffer, 6, &message) == TCM_SHORT_MESSAGE);
+
+    // A status response: OK passes, an error status is surfaced.
+    buffer[1] = 0x01; buffer[2] = 0; buffer[3] = 0;
+    CHECK(tcm_message_parse(buffer, 4, &message) == TCM_OK);
+    CHECK(!message.is_report);
+    buffer[1] = 0x0f;   // STATUS_ERROR
+    CHECK(tcm_message_parse(buffer, 4, &message) == TCM_BAD_STATUS);
+}
+
 static void test_commands(void)
 {
     printf("command bytes\n");
@@ -158,6 +195,7 @@ int main(void)
     test_default_config();
     test_report_two_fingers();
     test_report_limits();
+    test_message_header();
     test_commands();
     if (failures) {
         printf("%u check(s) failed\n", failures);

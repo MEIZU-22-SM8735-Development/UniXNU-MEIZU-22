@@ -58,6 +58,7 @@ static void publish(const TcmReport &report)
 // provider; the ADT carries them as data cells for that reason. Until then the caller must poll.
 extern "C" int m2582_touch_poll(struct geni_spi *spi, uint8_t *buffer, size_t capacity)
 {
+    TcmMessage message;
     TcmEntity config[TCM_MAX_ENTITIES];
     size_t config_length;
     TcmReport report;
@@ -65,15 +66,21 @@ extern "C" int m2582_touch_poll(struct geni_spi *spi, uint8_t *buffer, size_t ca
     if (geni_spi_transfer(spi, nullptr, buffer, capacity, 1) != 0) {
         return -1;
     }
-    // The report is answered in the shape of the config this driver sent; the SPI-level message
-    // header around it is still pending (see TcmFrame.h), so the payload is taken to start at the
-    // buffer for now and that is the one place to change when the framing is confirmed.
-    config_length = tcm_default_report_config(config, TCM_MAX_ENTITIES);
-    if (config_length == 0) {
+    // One SPI read yields one message: a 4-byte header (marker 0xa5, code, little-endian length)
+    // followed by the payload, which a touch report answers in the shape of the config sent.
+    TcmResult parsed = tcm_message_parse(buffer, capacity, &message);
+    if (parsed == TCM_BAD_STATUS || parsed == TCM_BAD_MARKER) {
         return -2;
     }
-    if (tcm_report_decode(config, config_length, buffer, capacity, &report) != TCM_OK) {
+    if (parsed != TCM_OK || !message.is_report || message.code != TCM_REPORT_TOUCH) {
+        return 0;
+    }
+    config_length = tcm_default_report_config(config, TCM_MAX_ENTITIES);
+    if (config_length == 0) {
         return -3;
+    }
+    if (tcm_report_decode(config, config_length, message.payload, message.length, &report) != TCM_OK) {
+        return -4;
     }
     publish(report);
     return 0;

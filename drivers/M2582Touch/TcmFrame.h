@@ -18,9 +18,16 @@
 //     (vendor_dlkm:/lib/modules/synaptics_tcm2_ts.ko): enable report 0x05, disable 0x06, and the
 //     controller reports at most eight objects.
 //
-// What remains PENDING: the SPI-level message header (marker/length placement) that wraps a report.
-// That is isolated in tcm_frame_parse below and marked; the report decoder above it does not depend
-// on it, and the tests drive it directly.
+// The message header that wraps a report is confirmed as well, from the same driver family's
+// synaptics_tcm_core.h / synaptics_tcm_core.c:
+//
+//     struct syna_tcm_message_header {   // MESSAGE_HEADER_SIZE == 4
+//         unsigned char marker;          // MESSAGE_MARKER == 0xa5
+//         unsigned char code;            // >= REPORT_IDENTIFY (0x10) is a report, else a status
+//         unsigned char length[2];       // little endian
+//     };
+//
+// with REPORT_TOUCH = 0x11 and the status codes below. tcm_message_parse implements exactly that.
 #ifndef M2582_TCM_FRAME_H
 #define M2582_TCM_FRAME_H
 
@@ -29,12 +36,30 @@
 #include <stdint.h>
 
 #define TCM_MAX_OBJECTS   8u    // [verified] factory module: cmp ..., #0x8
+#define TCM_MESSAGE_HEADER 4u   // [verified] reference driver: MESSAGE_HEADER_SIZE
+#define TCM_MESSAGE_MARKER 0xa5u // [verified] reference driver: MESSAGE_MARKER
 #define TCM_MAX_ENTITIES  32u   // a config is a short list of code/width pairs
 #define TCM_MAX_REPORT    256u  // bytes of one report payload
 
 // [verified] command bytes
 #define TCM_CMD_ENABLE_REPORT  0x05u
 #define TCM_CMD_DISABLE_REPORT 0x06u
+
+// [verified] report types (code >= TCM_REPORT_IDENTIFY means "this is a report, not a status")
+#define TCM_REPORT_IDENTIFY 0x10u
+#define TCM_REPORT_TOUCH    0x11u
+
+// [verified] status codes carried in the code byte of a response
+#define TCM_STATUS_IDLE                 0x00u
+#define TCM_STATUS_OK                   0x01u
+#define TCM_STATUS_BUSY                 0x02u
+#define TCM_STATUS_CONTINUED_READ       0x03u
+#define TCM_STATUS_NOT_EXECUTED        0x0bu
+#define TCM_STATUS_RX_OVERFLOW         0x0cu
+#define TCM_STATUS_PREVIOUS_PENDING    0x0du
+#define TCM_STATUS_NOT_IMPLEMENTED     0x0eu
+#define TCM_STATUS_ERROR               0x0fu
+#define TCM_STATUS_INVALID             0xffu
 
 // Report-config entity codes, in the order the controller's protocol defines them.
 typedef enum {
@@ -90,7 +115,23 @@ typedef enum {
     TCM_OK = 0,
     TCM_BAD_CONFIG,      // malformed config list
     TCM_BAD_ARGUMENT,
+    TCM_BAD_MARKER,      // the header's marker byte is not 0xa5
+    TCM_SHORT_MESSAGE,   // fewer bytes than a header, or fewer than it declares
+    TCM_PAYLOAD_TOO_LARGE,
+    TCM_BAD_STATUS,      // a response whose status is not OK/IDLE
 } TcmResult;
+
+// One parsed message: the 4-byte header plus the payload that follows it.
+typedef struct {
+    uint8_t        code;          // report type or status code
+    bool           is_report;     // code >= TCM_REPORT_IDENTIFY
+    uint16_t       length;        // declared payload length
+    const uint8_t *payload;       // inside the caller's buffer
+} TcmMessage;
+
+// Parse a message header, exactly as synaptics_tcm_read_message does: the marker must be 0xa5, the
+// length is little endian, and the payload that follows must be present in the buffer.
+TcmResult tcm_message_parse(const uint8_t *buffer, size_t length, TcmMessage *message);
 
 // Decode one report payload according to `config` (a list of TcmEntity, in report order).
 // `objects` receives up to `max_objects` decoded fingers. The walk follows the reference driver:
