@@ -82,7 +82,11 @@ def main():
     parser.add_argument('--check-inputs', action='store_true', help='Validate policy and source inputs without compiling')
     args = parser.parse_args()
     tree = args.tree.resolve()
-    device = (args.device or tree).resolve()
+    # The archive steps run with the build tree as cwd and learn where this repository is from
+    # UNIXNU_DEVICE (the same hand-off build-m2582-ufs.py uses); without it the device sources are
+    # looked up inside the tree, which only holds the core.
+    device = args.device or (Path(os.environ['UNIXNU_DEVICE']) if os.environ.get('UNIXNU_DEVICE') else tree)
+    device = device.resolve()
     storage = (args.storage_source or tree / 'refer/IOStorageFamily').resolve()
     # The OS profile names the root images ([root]); kernel.py passes them in the environment.
     build_id = os.environ.get('UNIXNU_IPSW_BUILD')
