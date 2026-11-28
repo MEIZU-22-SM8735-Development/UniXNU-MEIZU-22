@@ -1,84 +1,198 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 //
-// See TcmFrame.h: the framing and object layout below are the pending part; the validation and
-// clamping around them is what the device and the tests rely on.
+// Config-driven touch-report decoding; see TcmFrame.h for what is grounded and what is pending.
 #include "TcmFrame.h"
 
-// [pending] A TCM2 response as the factory transport reads it: one report code, one status byte, a
-// 16-bit big-endian payload length, then the payload. Confirm against synaptics_tcm2_ts.ko's
-// syna_tcm_read_message before trusting the offsets.
-#define TCM_HEADER_BYTES 4u
-
-// [pending] Touch report object table: a count byte, then per object six bytes in this order.
-#define TCM_TOUCH_COUNT_OFFSET  0u
-#define TCM_TOUCH_OBJECT_BYTES  6u
-#define TCM_TOUCH_X_OFFSET      0u   // 16-bit big-endian
-#define TCM_TOUCH_Y_OFFSET      2u   // 16-bit big-endian
-#define TCM_TOUCH_ID_OFFSET     4u
-#define TCM_TOUCH_STATE_OFFSET  5u
-
-static uint16_t read_be16(const uint8_t *p)
+bool tcm_read_bits(const uint8_t *payload, size_t bytes, size_t bit_offset, uint8_t bits,
+                   uint32_t *value)
 {
-    return (uint16_t)((uint16_t)p[0] << 8 | p[1]);
+    uint32_t out = 0;
+    size_t consumed = 0;
+
+    if (payload == NULL || value == NULL || bits == 0 || bits > 32) {
+        return false;
+    }
+    if (bit_offset + bits > bytes * 8) {
+        return false;
+    }
+    // LSB first inside each byte, fields packed from the least significant bit up: the reference
+    // driver shifts each byte right by the bit offset, masks the low bits still wanted, and appends
+    // them at the current shift.
+    while (consumed < bits) {
+        size_t byte_offset = (bit_offset + consumed) / 8;
+        unsigned bit_in_byte = (unsigned)((bit_offset + consumed) % 8);
+        unsigned available = 8u - bit_in_byte;
+        unsigned take = available < (bits - consumed) ? available : (unsigned)(bits - consumed);
+        uint8_t byte = (uint8_t)(payload[byte_offset] >> bit_in_byte);
+        byte = (uint8_t)(byte & (0xffu >> (8u - take)));
+        out |= (uint32_t)byte << consumed;
+        consumed += take;
+    }
+    *value = out;
+    return true;
 }
 
-TcmResult tcm_frame_parse(const uint8_t *buffer, size_t length, TcmFrame *frame)
+size_t tcm_default_report_config(TcmEntity *config, size_t capacity)
 {
-    uint16_t declared;
+    static const TcmEntity wanted[] = {
+        { TOUCH_NUM_OF_ACTIVE_OBJECTS, 8 },
+        { TOUCH_FOREACH_ACTIVE_OBJECT, 0 },
+        { TOUCH_OBJECT_N_INDEX, 4 },
+        { TOUCH_OBJECT_N_CLASSIFICATION, 4 },
+        { TOUCH_OBJECT_N_X_POSITION, 12 },
+        { TOUCH_OBJECT_N_Y_POSITION, 12 },
+        { TOUCH_FOREACH_END, 0 },
+        { TOUCH_END, 0 },
+    };
+    size_t count = sizeof wanted / sizeof wanted[0];
 
-    if (buffer == NULL || frame == NULL) {
-        return TCM_SHORT_BUFFER;
+    if (config == NULL || capacity < count) {
+        return 0;
     }
-    if (length < TCM_HEADER_BYTES) {
-        return TCM_SHORT_BUFFER;
+    for (size_t i = 0; i < count; i++) {
+        config[i] = wanted[i];
     }
-    frame->code = buffer[0];
-    frame->status = buffer[1];
-    declared = read_be16(buffer + 2);
-    frame->length = declared;
-    if (declared > TCM_MAX_PAYLOAD) {
-        return TCM_PAYLOAD_TOO_LARGE;
-    }
-    if ((size_t)declared + TCM_HEADER_BYTES > length) {
-        // The transport returned less than the header promised: never hand a short payload on.
-        return TCM_LENGTH_OVERFLOW;
-    }
-    if (frame->status != TCM_STATUS_OK && frame->status != TCM_STATUS_COMPLETE) {
-        return TCM_BAD_STATUS;
-    }
-    frame->payload = buffer + TCM_HEADER_BYTES;
-    return TCM_OK;
+    return count;
 }
 
-TcmResult tcm_touch_decode(const TcmFrame *frame, TcmTouchReport *report)
+TcmResult tcm_report_decode(const TcmEntity *config, size_t config_length,
+                            const uint8_t *payload, size_t payload_bytes,
+                            TcmReport *report)
 {
-    uint8_t claimed, usable, i;
-    size_t need;
+    size_t index = 0, offset = 0;
+    size_t foreach_start = 0;
+    uint8_t objects = 0;
+    bool in_foreach_active = false, in_foreach_object = false;
 
-    if (frame == NULL || report == NULL || frame->payload == NULL) {
-        return TCM_SHORT_BUFFER;
+    if (config == NULL || report == NULL || payload == NULL) {
+        return TCM_BAD_ARGUMENT;
     }
-    if (frame->length < TCM_TOUCH_COUNT_OFFSET + 1u) {
-        return TCM_LENGTH_OVERFLOW;
+    if (config_length == 0 || config_length > TCM_MAX_ENTITIES || payload_bytes > TCM_MAX_REPORT) {
+        return TCM_BAD_CONFIG;
     }
-    claimed = frame->payload[TCM_TOUCH_COUNT_OFFSET];
-    // Clamp instead of trusting the controller: the factory module refuses more than eight objects,
-    // and a report that claims more is a protocol error the caller must still survive.
-    usable = claimed > TCM_MAX_OBJECTS ? (uint8_t)TCM_MAX_OBJECTS : claimed;
-    need = TCM_TOUCH_COUNT_OFFSET + 1u + (size_t)usable * TCM_TOUCH_OBJECT_BYTES;
-    if (need > frame->length) {
-        return TCM_LENGTH_OVERFLOW;
+    for (size_t i = 0; i < TCM_MAX_OBJECTS; i++) {
+        report->objects[i].present = false;
     }
-    report->count = usable;
-    report->reported_count = claimed;
-    report->clamped = claimed > TCM_MAX_OBJECTS;
-    for (i = 0; i < usable; i++) {
-        const uint8_t *object = frame->payload + TCM_TOUCH_COUNT_OFFSET + 1u + (size_t)i * TCM_TOUCH_OBJECT_BYTES;
-        report->touches[i].x = (int32_t)read_be16(object + TCM_TOUCH_X_OFFSET);
-        report->touches[i].y = (int32_t)read_be16(object + TCM_TOUCH_Y_OFFSET);
-        report->touches[i].id = object[TCM_TOUCH_ID_OFFSET];
-        report->touches[i].state = object[TCM_TOUCH_STATE_OFFSET];
-        report->touches[i].pressure = 0;
+    report->count = 0;
+    report->active_objects = 0;
+    report->has_active_count = false;
+    report->truncated = false;
+
+    while (index < config_length) {
+        // Each entity carries its own width, so the pair is one element, not two.
+        uint8_t code = config[index].code;
+
+        switch (code) {
+        case TOUCH_END:
+            index++;
+            return TCM_OK;
+
+        case TOUCH_FOREACH_ACTIVE_OBJECT:
+            index++;
+            foreach_start = index;
+            in_foreach_active = true;
+            in_foreach_object = false;
+            objects = 0;
+            if (report->count == 0 && report->has_active_count) {
+                objects = 0;   // the body starts at the first object again
+            }
+            continue;
+
+        case TOUCH_FOREACH_OBJECT:
+            index++;
+            foreach_start = index;
+            in_foreach_object = true;
+            in_foreach_active = false;
+            objects = 0;
+            continue;
+
+        case TOUCH_FOREACH_END: {
+            bool repeat;
+            index++;
+            if (in_foreach_active) {
+                // Bounded by the count the report carried; without one, by the payload as far as it
+                // goes, which is what the reference driver does.
+                if (report->has_active_count) {
+                    objects++;
+                    repeat = objects < report->active_objects;
+                } else {
+                    repeat = offset < payload_bytes * 8;
+                    if (repeat) {
+                        objects++;
+                    }
+                }
+            } else if (in_foreach_object) {
+                objects++;
+                repeat = objects < TCM_MAX_OBJECTS;
+            } else {
+                repeat = false;
+            }
+            if (repeat && objects < TCM_MAX_OBJECTS) {
+                index = foreach_start;
+                if (report->count < objects) {
+                    report->count = objects;
+                }
+            } else {
+                if (objects > report->count) {
+                    report->count = objects;
+                }
+                in_foreach_active = in_foreach_object = false;
+            }
+            continue;
+        }
+
+        case TOUCH_PAD_TO_NEXT_BYTE:
+            index++;
+            offset = (offset + 7u) / 8u * 8u;
+            continue;
+
+        default:
+            break;
+        }
+
+        // Every other entity carries a width and a value; a width outside 1..32 is a broken config.
+        {
+            uint8_t bits = config[index].bits;
+            if (bits == 0 || bits > 32) {
+                return TCM_BAD_CONFIG;
+            }
+            uint32_t value = 0;
+            bool read;
+            index++;
+            read = tcm_read_bits(payload, payload_bytes, offset, bits, &value);
+            if (!read) {
+                report->truncated = true;
+                return TCM_OK;
+            }
+            offset += bits;
+
+            if (code == TOUCH_NUM_OF_ACTIVE_OBJECTS) {
+                report->active_objects = (uint8_t)(value > 255u ? 255u : value);
+                report->has_active_count = true;
+            } else if (objects < TCM_MAX_OBJECTS) {
+                TcmObject *object = &report->objects[objects];
+                switch (code) {
+                case TOUCH_OBJECT_N_INDEX:
+                    object->id = (uint8_t)value;
+                    object->present = true;
+                    break;
+                case TOUCH_OBJECT_N_CLASSIFICATION:
+                    object->classification = (uint8_t)value;
+                    break;
+                case TOUCH_OBJECT_N_X_POSITION:
+                    object->x = (int32_t)value;
+                    break;
+                case TOUCH_OBJECT_N_Y_POSITION:
+                    object->y = (int32_t)value;
+                    break;
+                default:
+                    break;
+                }
+                if (report->count <= objects) {
+                    report->count = (uint8_t)(objects + 1);
+                }
+            }
+        }
     }
     return TCM_OK;
 }
