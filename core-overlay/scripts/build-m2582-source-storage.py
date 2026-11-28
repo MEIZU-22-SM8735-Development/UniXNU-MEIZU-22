@@ -55,7 +55,7 @@ def weak_defaults(source):
         stripped = line.strip()
         if pending:
             pending += ' ' + stripped
-        elif stripped.startswith('extern '):
+        elif stripped.startswith('extern ') or '__attribute__((weak_import))' in stripped:
             pending = stripped
         else:
             continue
@@ -64,8 +64,14 @@ def weak_defaults(source):
             pending = ''
     lines = []
     for line in statements:
-        if not (line.startswith('extern ') and line.endswith('__attribute__((weak_import));')):
+        # C++ sources declare weak kernel entry points without `extern` (bool f(args) __attribute__…),
+        # so the attribute is the signal, not the storage class.
+        if not line.endswith('__attribute__((weak_import));'):
             continue
+        if line.startswith('extern '):
+            line = line[len('extern '):]
+        else:
+            line = 'extern ' + line
         decl = line[len('extern '):-len('__attribute__((weak_import));')].replace('__attribute__((weak_import))', '').strip()
         call = re.match(r'^(.*?[\s*])([A-Za-z_]\w*)\s*\((.*)\)$', decl)
         if call and '(*' not in decl.split(call.group(2))[0]:
@@ -202,6 +208,13 @@ def main():
     # signed hash tables are a separate firmware handoff, authenticated in XNU.
     boot_log_defaults = out / 'BootLogDefaults.c'
     boot_log_defaults.write_text(weak_defaults(device_source('BootLog.c')))
+    # The RAM block declares kernel entry points that only the macOS profiles patch in (for example
+    # ml_static_mfree_prepare from payload-addon-release.patch); it guards each with weak_import, so
+    # the same generator gives a false-returning stub and the guarded path stays off. Compiled as
+    # C++, because these are C++ declarations and the stub has to carry the mangled name.
+    ram_block_source = ROOT / 'drivers/RamBlock/NativeRamBlock.cpp'
+    ram_block_defaults = out / 'NativeRamBlockDefaults.cpp'
+    ram_block_defaults.write_text(weak_defaults(ram_block_source))
     anchor = out / 'RootAnchor.c'
     anchor.write_text('#include <stdint.h>\nconst uint8_t verified_root_key[395] = {' +
                       ','.join(str(b) for b in key) + '};\n')
