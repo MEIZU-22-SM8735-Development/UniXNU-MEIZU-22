@@ -88,9 +88,14 @@ jobs:
                       ref = c.get("ContainerReference", "")
                       if any(("/dev/" + s).startswith(disk_prefix) for s in stores) or ("/dev/" + ref) in devs:
                           for v in c.get("Volumes", []):
+                              vdev = v.get("DeviceIdentifier", "")
+                              vinfo = {}
+                              if vdev:
+                                  vinfo = plistlib.loads(subprocess.check_output(["diskutil", "info", "-plist", "/dev/" + vdev]))
                               vols.append({
-                                  "Name": v.get("Name"),
-                                  "VolumeUUID": v.get("VolumeUUID"),
+                                  "Name": v.get("Name") or vinfo.get("VolumeName"),
+                                  "DeviceIdentifier": vdev,
+                                  "VolumeUUID": vinfo.get("VolumeUUID") or v.get("APFSVolumeUUID") or v.get("VolumeUUID"),
                                   "Roles": v.get("Roles"),
                                   "SizeInBytes": v.get("CapacityInUse"),
                               })
