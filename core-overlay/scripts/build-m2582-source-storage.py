@@ -88,11 +88,17 @@ def weak_defaults(source, cpp=False):
     includes += [m.group(0) for m in re.finditer(r'^struct (\w+) \{[^;{}]*(?:;[^;{}]*)*\};', source.read_text(), re.M)
                  if m.group(1) in named]
     # The defaults keep the declarations' unnamed parameters.
-    pragma = ['#pragma clang diagnostic ignored "-Wc23-extensions"']
+    # The pragmas have to precede the includes: the headers a source pulls in carry their own
+    # static helpers, and a -Werror build fails on those as "unused function" in a file that only
+    # exists to define weak stubs.
+    pragma = ['#pragma clang diagnostic ignored "-Wc23-extensions"',
+              '#pragma clang diagnostic ignored "-Wunused-function"',
+              '#pragma clang diagnostic ignored "-Wunused-variable"',
+              '#pragma clang diagnostic ignored "-Wunused-const-variable"']
     # A C++ source keeps its weak imports inside extern "C", so the stubs need C linkage as well:
     # a mangled name would not match the reference and the link would still ask for the symbol.
     body = (['extern "C" {'] + lines + ['}']) if cpp else lines
-    return '\n'.join(includes + pragma + body) + '\n'
+    return '\n'.join(pragma + includes + body) + '\n'
 
 
 def main():
