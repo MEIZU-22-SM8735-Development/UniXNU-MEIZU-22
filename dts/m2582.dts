@@ -82,16 +82,19 @@
 &{/soc} {
 	spi4: spi@a90000 {
 		compatible = "qcom,geni-spi";
-		unixnu,adt-name = "spi4";
+		// NOT exported: 0xa90000 is 10.6 MiB, and the ADT's arm-io window is 16 MiB aligned from the
+		// lowest exported register, so exporting this node makes the window base 0 and the whole tree
+		// is refused ("arm-io needs a non-zero base"). Measured by running the converter on this file:
+		// every other exported node is above 16 MiB. Where the touch driver should find the controller
+		// instead is the open S5 question -- see docs/research/04-touch-synaptics-tcm.md.
 		reg = <0 0x00a90000 0 0x4000>;
 		// GIC SPI 357, level high. Raw cells, like the SoC DTSI, because the ADT source does not
 		// include the dt-bindings headers (GIC_SPI 357 -> <0 357 4>).
 		interrupts = <0 357 4>;
-		#address-cells = <1>;
-		#size-cells = <0>;
-		// The ADT converter translates a child's reg through every bus above it and refuses a bus
-		// without ranges; SPI chip selects are not memory addresses, so the mapping is empty.
-		ranges;
+		// No #address-cells/#size-cells override here: the converter parses a node's own reg with
+		// the node's cells, so declaring 1/0 made it read <0 0xa90000 0 0x4000> as address 0 and
+		// refuse the whole tree ("arm-io needs a non-zero base"). Inheriting the SoC bus's 2/2 is
+		// what the address above is actually written in.
 		// The controller's own facts ride on this node, not on the child: an exported node must have a
 		// non-zero register base ("arm-io needs a non-zero base: an exported register lies below
 		// 16 MiB"), and a SPI chip select is 0. Inside the controller the attention line is gpio176
@@ -103,9 +106,10 @@
 		unixnu,touch-panel-height = <2670>;
 		unixnu,touch-report-hz = <120>;
 
+		// Documentation only: no reg, because a chip select is 0 and any node the converter walks
+		// with a reg under this bus would need a ranges to translate it through.
 		touchscreen@0 {
 			compatible = "synaptics,tcm-spi";
-			reg = <0>;
 			spi-max-frequency = <15000000>;
 		};
 	};

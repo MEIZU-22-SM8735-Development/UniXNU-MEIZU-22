@@ -40,10 +40,12 @@ if dtc -I dts -O dtb -o "$WORK/adt.dtb" -i "$SOC/dts" "$DEVICE/dts/m2582.dts" 2>
     fi
     # A bus node the converter must translate through needs ranges, or the payload step refuses it
     # with "spi@a90000: ranges is required for address translation".
-    if awk '/spi@a90000/,/touchscreen@0/' "$WORK/adt.dts" | grep -q 'ranges'; then
-        ok 'spi@a90000 carries ranges (the ADT converter translates touchscreen@0 through it)'
+    # The converter parses a node's own reg with that node's cells: an override here made it read
+    # the reg as address 0 and refuse the tree.
+    if awk '/spi@a90000/,/touchscreen@0/' "$WORK/adt.dts" | grep -q '#address-cells'; then
+        no 'spi@a90000 overrides #address-cells (the converter would misread its own reg)'
     else
-        no 'spi@a90000 has no ranges'
+        ok 'spi@a90000 inherits the bus cell sizes, so its reg parses as 0xa90000'
     fi
     # The converter refuses an exported node whose register base is below 16 MiB, which is what a SPI
     # chip select would be: touch facts must live on the controller node, not on the child.
@@ -117,6 +119,15 @@ if grep -q 'source = "device:dts/m2582.dts"' "$DEVICE/board.toml"; then
     ok 'board.toml feeds the ADT from device:dts/m2582.dts (the nodes above reach the payload)'
 else
     no 'board.toml does not point [device_tree] at the board DTS'
+fi
+
+echo '== 3b. the ADT converter itself accepts the tree =='
+if python3 "$ROOT/tools/check-adt.py" --core "$CORE/scripts" "$DEVICE/dts/m2582.dts" "$SOC/dts" > "$WORK/conv.log" 2>&1; then
+    ok "$(sed -n 's/^arm-io //p' "$WORK/conv.log")"
+    ok "exported: $(sed -n 's/^exported: //p' "$WORK/conv.log")"
+else
+    no 'the ADT converter rejects the tree'
+    tail -3 "$WORK/conv.log"
 fi
 
 echo '== 4. S4 flash kit =='
