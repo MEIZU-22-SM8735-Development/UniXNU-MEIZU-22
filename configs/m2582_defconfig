@@ -39,11 +39,11 @@ CONFIG_XNU_DT_PANIC_REGION=y
 CONFIG_XNU_TRUST_CACHE_RUNTIME=n
 
 # Not applicable yet, and deliberately off:
-#   UFS        - the SM8735 transport is not a component yet (S4)
 #   Adreno     - the catalog implementation is A740/SM8550; this SoC is A8xx (S6)
 #   display    - the M1 console comes from the UEFI GOP hand-off, not from a display component
 #   virtio     - QEMU only
-# CONFIG_XNU_NATIVE_UFS is not set
+# S4 probe transport: default-off at boot unless `native-ufs-probe=...` is passed in kernel_args.
+CONFIG_XNU_NATIVE_UFS=y
 # CONFIG_XNU_NATIVE_ADRENO is not set
 # CONFIG_XNU_NATIVE_MOBILE_DISPLAY is not set
 # CONFIG_XNU_NATIVE_VIRTIO_CONSOLE is not set

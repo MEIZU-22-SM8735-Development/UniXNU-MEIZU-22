@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Install this board's additions into a UniXNU core checkout.
 #
-# Two things cannot live in the device repository alone, because the core only looks for them in
+# These files cannot live in the device repository alone, because the core only looks for them in
 # its own tree:
 #
 #   profiles/os/<name>/     an OS profile the core does not ship upstream. This board needs one:
@@ -9,6 +9,9 @@
 #                           has to match the device class it is installed on.
 #   scripts/*.py            a `[firmware] preflight` entry resolves against the build tree, whose
 #                           scripts/ directory is populated from the core.
+#
+# It also installs reviewed XnuPrelink bindings, the interrupt-parent ADT fix,
+# and the m2582 DarwinBoot text-console option.
 #
 # usage: scripts/install-core-overlay.sh <UniXNU checkout>
 set -euo pipefail
@@ -37,4 +40,25 @@ if [ -d "$HERE/core-overlay/scripts" ]; then
     cp -a "$script" "$CORE/scripts/$name"
     echo "script $name: installed"
   done
+fi
+
+for fixture in "$HERE"/core-overlay/kits/XnuPrelink/fixtures/fileset-*-symbols.json; do
+  [ -f "$fixture" ] || continue
+  cp -a "$fixture" "$CORE/kits/XnuPrelink/fixtures/"
+  echo "fixture $(basename "$fixture"): installed"
+done
+
+patch="$HERE/core-overlay/patches/devicetree-aapl-phandle.patch"
+if git -C "$CORE" apply --check "$patch" 2>/dev/null; then
+  git -C "$CORE" apply "$patch"
+else
+  git -C "$CORE" apply --reverse --check "$patch"
+fi
+
+patch="$HERE/core-overlay/patches/darwinboot-text-console.patch"
+loader="$CORE/drivers/DarwinBoot"
+if git -C "$loader" apply --check "$patch" 2>/dev/null; then
+  git -C "$loader" apply "$patch"
+else
+  git -C "$loader" apply --reverse --check "$patch"
 fi

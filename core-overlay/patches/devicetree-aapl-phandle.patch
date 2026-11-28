@@ -1,0 +1,13 @@
+diff --git a/scripts/unixnu/devicetree.py b/scripts/unixnu/devicetree.py
+--- a/scripts/unixnu/devicetree.py
++++ b/scripts/unixnu/devicetree.py
+@@ -253,6 +253,9 @@ def hardware_properties(entry, handles, base=0):
+         elif key == 'reg':
+             pairs = [(physical(entry.parent, address, size) - base, size) for address, size in registers(entry)]
+             properties.append((key, b''.join(struct.pack('<QQ', *pair) for pair in pairs)))
++    if 'phandle' in entry.properties and '#interrupt-cells' in entry.properties:
++        # IOKit indexes interrupt parents by the Apple property name.
++        properties.append(('AAPL,phandle', struct.pack('<I', entry.scalar('phandle'))))
+     return properties
+ 
+ 

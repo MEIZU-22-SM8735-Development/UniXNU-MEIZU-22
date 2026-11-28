@@ -1,0 +1,115 @@
+name: inspect-ipsw-root
+
+on:
+  workflow_dispatch:
+    inputs:
+      os:
+        description: "OS profile to inspect OS/SystemOS DMGs for"
+        type: choice
+        options: ["ios-27.0.1-24A446"]
+        default: "ios-27.0.1-24A446"
+
+permissions:
+  contents: read
+
+jobs:
+  inspect:
+    runs-on: macos-26
+    timeout-minutes: 60
+
+    steps:
+      - name: Check out the device repository
+        uses: actions/checkout@v4
+        with:
+          path: device
+
+      - name: Check out the UniXNU core
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: fdf81eaa832ce5c850d3c53c698407aa722a4653
+          path: UniXNU
+
+      - name: Check out the SoC support repository
+        uses: actions/checkout@v4
+        with:
+          repository: MEIZU-22-SM8735-Development/UniXNU-SM8735-common
+          path: UniXNU-SM8735-common
+
+      - name: Install board core overlay
+        run: device/scripts/install-core-overlay.sh UniXNU
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+
+      - name: Install tools
+        run: brew install blacktop/tap/ipsw
+
+      - name: Download, decrypt, and inspect OS/SystemOS DMGs
+        env:
+          OS_PROFILE: ${{ inputs.os }}
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os, plistlib, re, subprocess
+          from pathlib import Path
+          import sys
+          sys.path.insert(0, "UniXNU/scripts")
+          from unixnu.pipeline import Context
+          from unixnu.ipsw import Ipsw
+          from unixnu.userdata import image_size
+
+          device = Path("device").resolve()
+          core = Path("UniXNU").resolve()
+          ctx = Context(core, device, os.environ["OS_PROFILE"])
+          src = Ipsw(ctx)
+          results = {}
+          for window in ctx.board.get("userdata", {}).get("windows", []):
+              comp = window["component"]
+              dmg = src.disk_image(comp)
+              raw_bytes = image_size(dmg)
+              h = hashlib.sha256()
+              with dmg.open("rb") as f:
+                  for chunk in iter(lambda: f.read(8 * 1024 * 1024), b""):
+                      h.update(chunk)
+              attach_out = subprocess.run(
+                  ["hdiutil", "attach", "-nomount", "-readonly", "-noverify", "-noautofsck", str(dmg)],
+                  capture_output=True, text=True, check=True,
+              ).stdout
+              m = re.search(r"(/dev/disk\d+)", attach_out)
+              assert m, attach_out
+              disk = m.group(1)
+              try:
+                  apfs = plistlib.loads(subprocess.check_output(["diskutil", "apfs", "list", "-plist", disk]))
+                  vols = []
+                  for c in apfs.get("Containers", []):
+                      for v in c.get("Volumes", []):
+                          vols.append({
+                              "Name": v.get("Name"),
+                              "VolumeUUID": v.get("VolumeUUID"),
+                              "Roles": v.get("Roles"),
+                              "SizeInBytes": v.get("CapacityInUse"),
+                          })
+                  if not vols:
+                      info = plistlib.loads(subprocess.check_output(["diskutil", "info", "-plist", disk]))
+                      vols.append({"DiskInfo": info.get("VolumeUUID")})
+              finally:
+                  subprocess.run(["hdiutil", "detach", disk], check=False)
+              results[window["name"]] = {
+                  "component": comp,
+                  "dmg": dmg.name,
+                  "dmg_size": dmg.stat().st_size,
+                  "dmg_sha256": h.hexdigest(),
+                  "raw_bytes": raw_bytes,
+                  "volumes": vols,
+              }
+              print(json.dumps({window["name"]: results[window["name"]]}, indent=2))
+          Path("root-metadata.json").write_text(json.dumps(results, indent=2) + "\n")
+          PY
+
+      - name: Upload root metadata
+        uses: actions/upload-artifact@v4
+        with:
+          name: ipsw-root-${{ inputs.os }}
+          retention-days: 3
+          path: root-metadata.json

@@ -1,0 +1,14 @@
+diff --git a/DarwinBootPkg/Driver/DarwinBoot.c b/DarwinBootPkg/Driver/DarwinBoot.c
+--- a/DarwinBootPkg/Driver/DarwinBoot.c
++++ b/DarwinBootPkg/Driver/DarwinBoot.c
+@@ -956,6 +956,10 @@ Boot (
+   }
+   Status = ReadBootVideo (Video);
+   if (EFI_ERROR (Status)) { goto Fail; }
++#if defined (M2582_DARWIN_TEXT_CONSOLE)
++  // ARM64 XNU selects its text console when boot_args.Video.v_display is zero.
++  Video[1] = 0;
++#endif
+   RamdiskBytes = ALIGN_VALUE (KeepPacked ? Request->RamdiskSize : RamdiskExpandedSize, EFI_PAGE_SIZE);
+   if (ExcludedOffset == MAX_UINTN) {
+     Status = AllocateWindow (&Kernel, WindowSize, &Address);

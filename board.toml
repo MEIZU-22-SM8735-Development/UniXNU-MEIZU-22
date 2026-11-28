@@ -73,6 +73,7 @@ archives = [
   "component:SoftwareAES",
   "build-software-aes-bindings.py",
   "build-libpthread-kernel.py",
+  "build-m2582-ufs.py --tree .",
   # The iPadOS 27 kernelcache is an MH_FILESET with stripped symbols, so the prelink matches calls
   # against a symbol-bearing RELEASE build of the same XNU source. sheng's arm64e configuration
   # carries the same entry.
@@ -159,11 +160,12 @@ volume = "MEIZU22ESP"
 size_mib = 92
 loader = "firmware"
 title = "m2582 first boot: source 4K XNU to console"
+tools = true
 # [measured] exactly one contiguous DRAM range is required. Live /proc/iomem gives
 #   0x8c0000000..0xbea340000 (top reserved from 0xbea340000) = 0x32a340000; the largest 2 MiB-aligned
 #   size that stays inside it is 0x32a200000 (12.658 GiB, ends 0xbea1fffff).
-# The ABL splash framebuffer 0xfc800000..0xff2fffff lives in the LOW bank; DarwinBoot's contiguous
-# window must therefore reach it (see owned_memory_size below). luming was blocked by exactly this.
+# The ABL splash framebuffer 0xfc800000..0xff2fffff lives in the low bank and
+# is handed off separately through the GOP video descriptor.
 dram_size = "0x32a200000"
 panic_screen = true
 # [staged] M1 is "source 4K XNU to the text console": no root volume is mounted, so nothing here
@@ -175,18 +177,20 @@ kernel_args = [
   "debug=0x14e",
   "serial=3",
   "keepsyms=1",
+  # The 4 KiB fileset overlaps kernel __TEXT with the collection's
+  # __PRELINK_TEXT. Finalizing that range must not remove live L3 hints.
+  "use_contiguous_hint=0",
 ]
 
 [payload.adt]
-# [inherited] The arm64e profile's identity is iPad17,3 / board-id 12 / chip_id 33090; overriding
-# it makes MobileDevice fail to match the device class ("a software update is required"). A Mac
-# reads board-id, security-domain and chip-id over lockdown.
-chip_id = "33090"
-# [measured] must cover the ABL splash framebuffer at 0xfc800000 (low bank). 512 MiB is the
-# smallest 2 MiB-step size that can cover it below 4 GiB; DarwinBoot accepts 256 MiB..8 GiB.
-owned_memory_size = "0x20000000"
-# [inherited] profile `[payload.adt] root_match_volume_uuid` (the 27.0.1 OS volume), NOT the
-# 21H461 value `04769D26-...` that the arm64 ports use.
+# The ADT generator reads this value as hex. The iPhone18,1 / V53AP profile
+# uses CPID 0x8150 (33104 in the IPSW identity).
+chip_id = "0x8150"
+# [measured] DarwinBoot's largest free run after loading inputs was 353.03 MiB.
+# The 256 MiB window fits and lets DarwinBoot validate inputs for handoff.
+owned_memory_size = "0x10000000"
+# [placeholder] iPadOS 27.0.1 reference UUID used during console bring-up.
+# Use the measured APFS volume UUID from the iPhone18,1 restore image before testing the root mount.
 root_match_volume_uuid = "2F8E6EED-68D5-4261-B8A3-12571BAA2DD4"
 packed_data_ramdisk = true
 persistent_data = false
@@ -195,15 +199,14 @@ unique_chip_id = "required"
 cpu_regs = "0,0x100,0x200,0x300,0x400,0x500,0x600,0x700"
 
 [adt]
-# [inherited] adt.root (model iPad17,3 / target-type J820 / compatible J820AP) and the
-# adt.chosen.u32 identity tuple (board-id 12, security-domain 1, certificate/effective
-# production and security modes, amfi-only-platform-code 1) all come from the arm64e profile.
-# Do not override them here: a board-level identity that does not match the IPSW's device class
-# breaks the MobileDevice lookup and the OS install path.
+# The iOS profile supplies the root model, target type, and the chosen identity
+# properties that must match the IPSW.
 [adt.chosen.string]
 crypto-hash-method = "sha2-384"
 [adt.chosen.u32]
 embedded-panic-log-size = 1048576
+# XNU uses this iBoot field to keep DTrace's kernel-text writes restricted.
+kernel-ctrr-to-be-enabled = 1
 
 [adt.defaults.u32]
 sleep-disabled = 1
@@ -237,6 +240,7 @@ dtb = "build/m2582/m2582.dtb"
 # marked the slot unbootable, while the mainline Linux image (a raw Image in the same field)
 # boots. The field is BootShim+FD+DTB, about 3.2 MB, which fits the 96 MiB partition easily.
 kernel_compression = "none"
+ramdisk_compression = "uefi-chunks"
 base = 0x0
 kernel_offset = 0x8000
 ramdisk_offset = 0x01000000
@@ -259,4 +263,5 @@ unixnu = "../UniXNU"
 
 [package.defconfig]
 # One entry per OS profile this board serves; the packaging script selects by --os.
+"ios-27.0.1-24A446" = "m2582_defconfig"
 "ipados-27.0.1-24A446" = "m2582_defconfig"

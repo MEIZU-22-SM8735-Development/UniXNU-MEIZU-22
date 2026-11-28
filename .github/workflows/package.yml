@@ -143,6 +143,16 @@ jobs:
           UNIXNU_UNIQUE_CHIP_ID: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
         run: scripts/package.sh --os "${{ inputs.os }}" --uefi ../uefi-sheng
 
+      - name: Embed the payload for the m2582 bootloader
+        env:
+          OS_PROFILE: ${{ inputs.os }}
+        run: |
+          boot_dir="UniXNU/out/m2582/$OS_PROFILE/m2582/boot"
+          python3 device/scripts/pack-embedded-payload.py "$boot_dir/boot.img" \
+            uefi-sheng/BootShim/BootShim.S \
+            uefi-sheng/Build/m2582Pkg/DEBUG_CLANGPDB/FV/SILICIUM_UEFI.fd \
+            "$boot_dir/boot-m2582-embedded.img"
+
       - name: Images
         uses: actions/upload-artifact@v4
         with:
@@ -150,7 +160,7 @@ jobs:
           retention-days: 3
           if-no-files-found: error
           path: |
-            UniXNU/out/m2582/*/*/boot/boot.img
+            UniXNU/out/m2582/*/*/boot/boot-m2582-embedded.img
             UniXNU/out/m2582/*/*/payload/payload.img
             UniXNU/out/m2582/*/*/kernel/kernel.macho
             UniXNU/out/m2582/*/*/package.manifest.json

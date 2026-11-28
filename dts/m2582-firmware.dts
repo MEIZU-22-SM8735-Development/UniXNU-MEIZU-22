@@ -289,4 +289,18 @@
 			linux,cma-default;
 		};
 	};
+
+	/*
+	 * The bootloader writes the payload's address here as /chosen/linux,initrd-start and
+	 * linux,initrd-end (32- or 64-bit big-endian cells). UniXNURamDiskDxe reads that hand-off and
+	 * publishes the payload FAT volume as a block device; without this node the bootloader has
+	 * nowhere to write it and the UniXNU menu comes up with "no boot entry found".
+	 *
+	 * The properties are declared with placeholder values so a bootloader that updates existing
+	 * properties (rather than creating them) has something to update.
+	 */
+	chosen {
+		linux,initrd-start = <0x0 0x0>;
+		linux,initrd-end = <0x0 0x0>;
+	};
 };
