@@ -144,9 +144,13 @@ BUILDID_STRING = "m2582-bringup"
 
 [payload]
 volume = "MEIZU22ESP"
-# [measured] boot partition is 96 MiB (100,663,296 B) and the stock image keeps ramdisk at
-# 0x01000000, so the FAT payload must stay under ~80 MiB. 80 MiB is the ceiling, not a target.
-size_mib = 80
+# [measured] the boot partition is 96 MiB (100,663,296 B). A v3/v4 boot image has no load
+# addresses: the ramdisk bytes simply follow the kernel, so the partition size is the only limit.
+# The payload's own files measured 89 MiB on the first iOS build, and the kernel field is about
+# 3 MiB (BootShim + firmware volume + DTB), so 92 MiB is the smallest FAT volume that leaves the
+# image inside the partition. max_image_bytes below makes that the enforced limit instead of a
+# remembered number.
+size_mib = 92
 loader = "firmware"
 title = "m2582 first boot: source 4K XNU to console"
 # [measured] exactly one contiguous DRAM range is required. Live /proc/iomem gives
@@ -209,6 +213,10 @@ button-names = ["voldown", "volup"]
 home-button-type = 2
 
 [bootimg]
+# [measured] the whole image must fit the boot partition; 96 MiB is the partition, and unixnu
+# refuses an image above this instead of letting the flash fail.
+max_image_bytes = 100663296
+
 # [placeholder] The firmware DTB that goes into the boot image, built by the firmware preflight
 # from the board DTS through dtc. The ABL does not hand a usable DTB to the payload, so the boot
 # image must carry one (mainline Linux solves the same problem with a built-in DTB).
