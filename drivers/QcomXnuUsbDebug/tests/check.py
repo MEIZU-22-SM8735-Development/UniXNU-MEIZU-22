@@ -2,6 +2,7 @@
 """Sanitized real-source models plus relocated SoC and freestanding builds."""
 import argparse
 import hashlib
+import importlib.util
 import json
 from pathlib import Path
 import shutil
@@ -117,6 +118,18 @@ def main():
     checks['native-screenshot-control'] = 'backpressure, stale sequence, capture failure, reboot gate passed'
     checks['screenshot-host-cli'] = run([sys.executable, '-B', ROOT / 'tests/test_screenshot.py',
         '--wire', out / 'native-screenshot.wire', '--output', out])
+    # The archive audit compares symbol names, and the name a nm reports depends on the host:
+    # Apple's nm decorates a Mach-O symbol with the ptrauth discriminator and a lazy prefix.
+    # These are the exact strings a macOS build reported for this module.
+    spec = importlib.util.spec_from_file_location('qud_build', ROOT / 'scripts/build.py')
+    build = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(build)
+    for raw, expected in (('l_boot_progress_persist.ptrauth', '_boot_progress_persist'),
+                          ('_boot_progress_persist', '_boot_progress_persist'),
+                          ('_qcom_usb_debug_putc', '_qcom_usb_debug_putc'),
+                          ('l_ml_io_map.ptrauth', '_ml_io_map')):
+        assert build.undecorate(raw) == expected, (raw, build.undecorate(raw))
+    checks['nm-decoration'] = 'ptrauth suffix and lazy prefix removed before the import audit'
     report = {'hardware_verified': False, 'checks': checks,
               'source_sha256': {str(f.relative_to(ROOT)): hashlib.sha256(f.read_bytes()).hexdigest()
                                 for f in ROOT.rglob('*') if f.is_file() and f.suffix in ('.c', '.h')}}

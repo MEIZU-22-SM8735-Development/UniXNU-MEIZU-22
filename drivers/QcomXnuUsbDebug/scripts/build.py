@@ -16,6 +16,20 @@ UNITS = ('kernel/QcomXnuUsbDebug.c', 'kernel/QcomUsbScreenshot.c',
          'soc/QcomUsbDmaDomain.c')
 
 
+def undecorate(name):
+    """Strip the Mach-O decorations the running nm adds to a symbol name.
+
+    Apple's nm appends the ptrauth discriminator (`.ptrauth`) to an authenticated symbol and
+    prefixes `l` to a lazy external, so the same archive reports
+    `l_boot_progress_persist.ptrauth` there and `_boot_progress_persist` on Linux. The audit
+    compares the undecorated name; the raw list still goes into the report.
+    """
+    bare = name.split('.ptrauth')[0]
+    if len(bare) > 1 and bare[0] == 'l' and bare[1] == '_':
+        bare = bare[1:]
+    return bare
+
+
 def compile_flags(record):
     args = record['arguments']
     if not isinstance(args, list) or not args or not all(isinstance(a, str) for a in args):
@@ -117,11 +131,15 @@ def main():
         subprocess.run(command, check=True)
         report['commands'].append(command)
         archive = out / 'libQcomXnuUsbDebug.a'
+
         def symbols(mode):
             lines = subprocess.check_output([nm, mode, '--extern-only', str(archive)], text=True).splitlines()
             return {line.split()[-1] for line in lines if line.strip() and not line.endswith(':')}
+        def bare_symbols(mode):
+            return {undecorate(name) for name in symbols(mode)}
         defined = symbols('--defined-only')
         external = symbols('--undefined-only') - defined
+        bare_external = bare_symbols('--undefined-only') - bare_symbols('--defined-only')
         allowed = {'_PE_halt_restart', '_PE_parse_boot_argn', '_cpu_number',
                    '_ml_get_cpu_count', '_ml_get_boot_cpu_number',
                    '_ml_io_map', '_ml_static_vtop', '___stack_chk_guard', '___stack_chk_fail',
@@ -130,13 +148,13 @@ def main():
                    # kernel has one. It is a weak_import, so a kernel without boot progress still
                    # links and simply loses the line.
                    '_boot_progress_stage', '_boot_progress_persist'}
-        if external - allowed:
-            raise RuntimeError('unexpected XNU imports: ' + str(sorted(external - allowed)))
+        if bare_external - allowed:
+            raise RuntimeError('unexpected XNU imports: ' + str(sorted(bare_external - allowed)))
         required = {'_qcom_usb_debug_' + s for s in
                     ('init', 'write', 'putc', 'poll', 'panic_prepare', 'panic_drain', 'stop', 'get_status',
                      'control_start', 'control_take_reboot', 'control_arm_reboot',
                      'control_reboot_failed', 'wait_drained', 'register_screenshot', 'register_framebuffer')}
-        if not required <= defined:
+        if not required <= bare_symbols('--defined-only'):
             raise RuntimeError('missing public API exports')
         # The native adapter must never select the historical identity path.
         native_imports = subprocess.check_output([nm, '--undefined-only', str(out / 'QcomXnuUsbDebug.o')], text=True)
