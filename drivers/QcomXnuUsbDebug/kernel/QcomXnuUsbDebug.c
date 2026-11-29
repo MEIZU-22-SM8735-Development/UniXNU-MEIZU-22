@@ -1573,6 +1573,7 @@ void qcom_usb_debug_panic_drain(void)
 {
     static const char end[] = "\nQCOM PANIC END\n";
     uint64_t flags, now;
+    unsigned int stolen;
     unsigned int iterations = 200000u, marker_queued = 0, announced = 0;
     char announcement[192];
     size_t announcement_bytes;
@@ -1581,7 +1582,12 @@ void qcom_usb_debug_panic_drain(void)
         diag_reset(100u + 2u * usb_diag_checkpoint);
     /* panic_spin_forever can precede CPU-data initialization. Inactive USB
      * must not call cpu_number(), touch MMIO or acquire a guard in that case. */
-    if (native.status.phase != QCOM_USB_DEBUG_ACTIVE || !acquire(&flags)) return;
+    /* Steal the guard when the panic interrupted this same CPU inside a guarded transport region.
+     * A plain acquire() refuses there, and the panic text has already been written to the backlog
+     * ring by qcom_usb_debug_write(), so it would stay there unsent -- indistinguishable from a
+     * kernel that never printed. Every other CPU is halted by now, so taking the guard over is
+     * safe for the same reason it is in kdp_acquire(). */
+    if (native.status.phase != QCOM_USB_DEBUG_ACTIVE || !kdp_acquire(&flags, &stolen)) return;
     if (native.status.phase != QCOM_USB_DEBUG_ACTIVE) goto out;
     {
         char *p = append_text(announcement, "\nQCOM USB PANIC pending_at_start=");
@@ -1621,7 +1627,7 @@ void qcom_usb_debug_panic_drain(void)
     }
 out:
     buffer_status_owned();
-    release(flags);
+    kdp_release(flags);
     if (usb_diag_enabled) diag_reset(10);
 }
 int qcom_usb_debug_stop(void)
