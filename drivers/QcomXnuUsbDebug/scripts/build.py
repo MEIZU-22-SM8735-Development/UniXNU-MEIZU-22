@@ -65,10 +65,17 @@ def main():
                    help='replace an existing output directory instead of refusing it; '
                         'for a build driven by the component catalog, where the same path is '
                         'reused on every incremental pass')
+    p.add_argument('--define', action='append', default=[], metavar='NAME[=VALUE]',
+                   help='extra -D for every unit, for a board whose controller needs a '
+                        'documented deviation such as DWC3_SKIP_CSFTRST; repeatable')
     a = p.parse_args()
     profile = (ROOT / a.soc).resolve()
     if ROOT not in profile.parents or not profile.is_file():
         p.error('SoC profile must exist within the module')
+    for define in a.define:
+        name = define.split('=', 1)[0]
+        if not name.replace('_', 'a').isalnum() or name[0].isdigit() or not name:
+            p.error('define must be NAME or NAME=VALUE: ' + define)
     out = a.output.resolve()
     if not any(part in ('tmp', '.cache') for part in out.parts) or out == ROOT or ROOT in out.parents:
         p.error('output must be outside source and under tmp/ or .cache/')
@@ -88,9 +95,10 @@ def main():
     defines = ['-I' + str(ROOT), '-I' + str(ROOT / 'kernel'), '-I' + str(ROOT / 'include'),
                '-DQUD_SOC_HEADER="' + profile.relative_to(ROOT).as_posix() + '"',
                '-Wno-reserved-identifier', '-Wno-pre-c11-compat']
+    defines += ['-D' + define for define in a.define]
     report = {'hardware_verified': False, 'kernel_linked': False,
               'compile_record_sha256': hashlib.sha256(record_bytes).hexdigest(),
-              'soc': a.soc, 'commands': [], 'source_sha256': {}}
+              'soc': a.soc, 'defines': list(a.define), 'commands': [], 'source_sha256': {}}
     inputs = [p for p in ROOT.rglob('*') if p.is_file() and p.suffix in ('.c', '.h')]
     before = {str(p.relative_to(ROOT)): hashlib.sha256(p.read_bytes()).hexdigest() for p in inputs}
     objects = []

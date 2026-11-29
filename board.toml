@@ -79,6 +79,11 @@ archives = [
   # Every component named in [components] include needs a recipe position here as well.
   "component:RamBlock",
   "build-m2582-source-storage.py --tree . --policy-dir scripts/policies/ios-27.0.1-24A446",
+  # USB console: libQcomXnuUsbDebug.a plus the public header the six patched XNU units
+  # include, staged at build/qcom-xnu-usb-debug (see configs/m2582_defconfig). The module is
+  # an independent repository at drivers/QcomXnuUsbDebug and is built with the kernel's own
+  # pe_kprintf compile record and the DWC3_SKIP_CSFTRST define this controller needs.
+  "build-qcom-xnu-usb-debug.py --tree .",
   # The iPadOS 27 kernelcache is an MH_FILESET with stripped symbols, so the prelink matches calls
   # against a symbol-bearing RELEASE build of the same XNU source. sheng's arm64e configuration
   # carries the same entry.
@@ -192,6 +197,12 @@ kernel_args = [
   # The 4 KiB fileset overlaps kernel __TEXT with the collection's
   # __PRELINK_TEXT. Finalizing that range must not remove live L3 hints.
   "use_contiguous_hint=0",
+  # USB console: the module's polling thread only runs when the boot argument asks for it, and
+  # the firmware hands over a live CDC ACM link on this board, so this is the log channel.
+  "qcom-usb-debug=1",
+  # The port's pe_kprintf tee is gated on `!disable_kprintf_output`, which is false on a
+  # DEVELOPMENT kernel without this argument; without it only printf/_cnputs reaches the ring.
+  "-enable_kprintf_spam",
 ]
 
 # S4: the 544-byte signed headers travel in this bundle; the hash tables ride in the root image.

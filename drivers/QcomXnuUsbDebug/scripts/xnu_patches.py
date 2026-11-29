@@ -38,6 +38,18 @@ XNU_PROFILES = {
             'bsd/kern/bsd_init.c',
         ),
     },
+    'darwin25': {
+        'xnu_version': '12377.121.6',
+        'xnu_revision': 'ac9718fb1af618d5ce8678d0dc6e8a58f252216f',
+        'translation_units': (
+            'pexpert/arm/pe_kprintf.c',
+            'osfmk/kern/debug.c',
+            'osfmk/kern/printf.c',
+            'osfmk/console/serial_console.c',
+            'osfmk/console/serial_general.c',
+            'bsd/kern/bsd_init.c',
+        ),
+    },
 }
 
 

@@ -1,0 +1,95 @@
+#!/usr/bin/env python3
+"""
+Build libQcomXnuUsbDebug.a for the Meizu 22 with the kernel's own compile record.
+
+The module is an independent repository vendored at drivers/QcomXnuUsbDebug. Its
+scripts/build.py already performs the build, the import/export audit and the
+evidence report; this recipe only supplies the three things the kernel build knows
+and the module cannot: the compile record of the selected XNU, the SoC profile of
+this board, and the one documented build define (DWC3_SKIP_CSFTRST).
+
+Staging, because a defconfig may only name paths inside the build tree:
+
+  build/qcom-xnu-usb-debug/libQcomXnuUsbDebug.a   force-loaded by XNU_EXTRA_LD_ARCHIVES
+  build/qcom-xnu-usb-debug/include/               -I target for the six patched XNU units
+  build/qcom-xnu-usb-debug/build-report.json      the module's own evidence
+
+The module refuses to write outside tmp/ or .cache/, so the archive is built in
+.cache/qud-module-build and copied here afterwards; nothing in the module tree is
+modified.
+"""
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+OBJECTS = Path('build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837')
+RECORD = Path('pexpert/DEVELOPMENT/pe_kprintf.o.json')
+MODULE = Path('drivers/QcomXnuUsbDebug')
+
+
+def tool(name):
+    found = shutil.which(name)
+    if not found:
+        sys.exit(f'{name} is missing; run sudo scripts/linux/setup-toolchain.py')
+    return found
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--tree', type=Path, default=ROOT)
+    parser.add_argument('--device', type=Path)
+    parser.add_argument('--soc', default='soc/Sm8735.h',
+                        help='SoC profile, relative to the module; this board uses Sm8735.h')
+    parser.add_argument('--define', action='append', default=['DWC3_SKIP_CSFTRST'],
+                        help='build define for every unit; default is the M2582 controller fix')
+    args = parser.parse_args()
+    tree = args.tree.resolve()
+    # The archive steps run with the build tree as cwd; this repository is not assembled
+    # into the tree, so its location comes from UNIXNU_DEVICE, like the storage recipe.
+    device = args.device or (Path(os.environ['UNIXNU_DEVICE']) if os.environ.get('UNIXNU_DEVICE') else tree)
+    device = device.resolve()
+    module = (device / MODULE) if (device / MODULE).is_dir() else (tree / MODULE)
+    if not (module / 'scripts/build.py').is_file():
+        parser.error(f'QcomXnuUsbDebug not found under {device} or {tree}')
+    record = tree / OBJECTS / RECORD
+    if not record.is_file():
+        # The bootstrap pass leaves the records behind; a board build reaches here only once
+        # the kernel has been compiled at least once.
+        parser.error(f'compile record missing: {record}; run unixnu build kernel once')
+    staged = tree / 'build/qcom-xnu-usb-debug'
+    scratch = tree / '.cache/qud-module-build'
+    staged.mkdir(parents=True, exist_ok=True)
+    command = [sys.executable, '-B', str(module / 'scripts/build.py'),
+               '--compile-record', str(record), '--soc', args.soc,
+               '--ar', tool('llvm-ar'), '--nm', tool('llvm-nm'),
+               '--output', str(scratch), '--replace']
+    for define in args.define:
+        command += ['--define', define]
+    result = subprocess.run(command, cwd=str(module), text=True,
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    if result.returncode:
+        sys.exit(result.stdout[-4000:])
+    report = json.loads((scratch / 'build-report.json').read_text())
+    if (report.get('soc') != args.soc or report.get('defines') != list(args.define)
+            or not report.get('successful_archive')):
+        sys.exit(f"module report does not match this build: {report.get('soc')} {report.get('defines')}")
+    shutil.copyfile(scratch / 'libQcomXnuUsbDebug.a', staged / 'libQcomXnuUsbDebug.a')
+    shutil.copyfile(scratch / 'build-report.json', staged / 'build-report.json')
+    # The six patched XNU units include only the public header, which the kernel compile cannot
+    # reach at its own source location.
+    include = staged / 'include'
+    if include.exists():
+        shutil.rmtree(include)
+    shutil.copytree(module / 'include', include)
+    headers = sorted(path.name for path in include.iterdir())
+    print(f'QcomXnuUsbDebug: {report["soc"]} defines={report["defines"]} '
+          f'archive={report["archive_sha256"][:16]} headers={headers} - PASS')
+
+
+if __name__ == '__main__':
+    main()
