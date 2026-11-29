@@ -783,7 +783,11 @@ int qcom_usb_debug_init(void)
             qus_screen_write(header, sizeof(header) - 1);
             qus_screen_report();
         }
-        int diagnostic = 0;
+        {
+        static const char mark[] = "\ninit enter\n";
+        screen_log(mark, sizeof(mark) - 1);
+    }
+    int diagnostic = 0;
         if (QUD_PSCI_SMC_RESET &&
             PE_parse_boot_argn("qcom-usb-diag", &diagnostic, sizeof(diagnostic)) &&
             (diagnostic == 1 || diagnostic == 2 || (diagnostic >= 101 && diagnostic <= 119) ||
@@ -956,6 +960,10 @@ int qcom_usb_debug_init(void)
     if (ret || native.status.io_failed) {
         fail(QCOM_USB_DEBUG_CORE_INIT_FAILED, ret); (void)restore_after_failure(); ret = 0; goto out;
     }
+    {
+        static const char mark[] = "core init ok\n";
+        screen_log(mark, sizeof(mark) - 1);
+    }
     native.core_initialized = 1;
     {
         static const char banner[] = "QCOM XNU USB CDC ACM v1\n";
@@ -969,6 +977,10 @@ int qcom_usb_debug_init(void)
     }
     diag_checkpoint(QCOM_USB_DEBUG_DIAG_CORE_STARTED);
     usb_diag_polling = 1;
+    {
+        static const char mark[] = "core started\n";
+        screen_log(mark, sizeof(mark) - 1);
+    }
     /* Let the host complete EP0 enumeration before early kernel startup can
      * reach a path with no more log output. Once-per-character polling alone
      * may stop before the host has even requested the device descriptor.
@@ -1013,12 +1025,20 @@ int qcom_usb_debug_init(void)
     native.status.phase = QCOM_USB_DEBUG_ACTIVE;
     /* KDP is armed here rather than by a caller: the callers (PE_init_kprintf, bsd_init) can be
      * skipped by boot-progress or by an early return, and a lost KDP registration is invisible. */
+    {
+        static const char mark[] = "kdp armed\n";
+        screen_log(mark, sizeof(mark) - 1);
+    }
     (void)qcom_usb_debug_kdp_start_owned();
     report_progress("QCOM USB ACTIVE (CDC-ACM started)", 0xff00ff88u);
     {
         static const char active[] = "QCOM USB ACTIVE (CDC-ACM started)\n";
         screen_log(active, sizeof(active) - 1);
         screen_status();
+    }
+    {
+        static const char mark[] = "init done\n";
+        screen_log(mark, sizeof(mark) - 1);
     }
     ret = 1;
 out:
