@@ -295,6 +295,21 @@ static void screen_line(char *text, char *end)
     *end = 0;
     screen_log(text, (size_t)(end - text));
 }
+/* A bring-up stage is worth recording twice: on the panel (3x, for a photograph) and in the
+ * DWC3 TX ring (CPU-side only, so it needs neither MMIO nor the guard). The ring copy survives
+ * until something polls, so a host that opens the port late still learns how far init got. */
+static void screen_stage(const char *text)
+{
+    char line[64], *p = line;
+    qus_screen_banner(text);
+    p = append_text(p, "QCOM STAGE ");
+    p = append_text(p, text);
+    p = append_text(p, "\n");
+    *p = 0;
+    if (native.core_initialized && native.status.phase != QCOM_USB_DEBUG_DISABLED &&
+        DWC3_TX_BYTES - dwc3_queued(native.core) >= (size_t)(p - line))
+        (void)dwc3_queue(native.core, line, (size_t)(p - line));
+}
 static void screen_trace(enum dwc3_trace event, uint32_t a, uint32_t b)
 {
     char line[112], *p = line;
@@ -786,7 +801,7 @@ int qcom_usb_debug_init(void)
         {
         static const char mark[] = "\ninit enter\n";
         screen_log(mark, sizeof(mark) - 1);
-        qus_screen_banner("init enter");
+        screen_stage("init enter");
     }
     int diagnostic = 0;
         if (QUD_PSCI_SMC_RESET &&
@@ -964,7 +979,7 @@ int qcom_usb_debug_init(void)
     {
         static const char mark[] = "core init ok\n";
         screen_log(mark, sizeof(mark) - 1);
-        qus_screen_banner("core init ok");
+        screen_stage("core init ok");
     }
     native.core_initialized = 1;
     {
@@ -982,7 +997,7 @@ int qcom_usb_debug_init(void)
     {
         static const char mark[] = "core started\n";
         screen_log(mark, sizeof(mark) - 1);
-        qus_screen_banner("core started");
+        screen_stage("core started");
     }
     /* Let the host complete EP0 enumeration before early kernel startup can
      * reach a path with no more log output. Once-per-character polling alone
@@ -1031,7 +1046,7 @@ int qcom_usb_debug_init(void)
     {
         static const char mark[] = "kdp armed\n";
         screen_log(mark, sizeof(mark) - 1);
-        qus_screen_banner("kdp armed");
+        screen_stage("kdp armed");
     }
     (void)qcom_usb_debug_kdp_start_owned();
     report_progress("QCOM USB ACTIVE (CDC-ACM started)", 0xff00ff88u);
@@ -1043,7 +1058,7 @@ int qcom_usb_debug_init(void)
     {
         static const char mark[] = "init done\n";
         screen_log(mark, sizeof(mark) - 1);
-        qus_screen_banner("init done");
+        screen_stage("init done");
     }
     ret = 1;
 out:
