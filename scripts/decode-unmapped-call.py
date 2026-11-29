@@ -26,7 +26,18 @@ import sys
 from pathlib import Path
 
 WORKSPACE = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(WORKSPACE / 'src' / 'UniXNU' / 'kits' / 'XnuPrelink'))
+
+
+def find_kit():
+    """Locate kits/XnuPrelink: this script may be run from the device repo or the workspace."""
+    for parent in Path(__file__).resolve().parents:
+        candidate = parent / 'src' / 'UniXNU' / 'kits' / 'XnuPrelink'
+        if candidate.is_dir():
+            return candidate
+    raise SystemExit('kits/XnuPrelink not found above ' + str(Path(__file__).resolve()))
+
+
+sys.path.insert(0, str(find_kit()))
 
 import capstone  # noqa: E402
 from kc_image import Image  # noqa: E402

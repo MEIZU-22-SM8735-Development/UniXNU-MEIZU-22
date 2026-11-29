@@ -198,12 +198,17 @@ static int kdp_acquire(uint64_t *saved_daif, unsigned int *stolen)
 }
 static void kdp_release(uint64_t saved_daif)
 {
+    /* Forget the owner: kdp_acquire() lets a CPU take the guard only when it finds its own
+     * number there, so a stale owner would let a panic on that CPU steal a guard another CPU
+     * is actively holding -- and then two CPUs walk the same TRB/tx state. */
+    usb_busy_owner = 0xffffffffu;
     __atomic_store_n(&usb_busy, 0u, __ATOMIC_RELEASE);
     __asm__ volatile("msr daif, %0" :: "r"(saved_daif) : "memory");
 }
 static int qcom_usb_debug_kdp_start_owned(void);
 static void release(uint64_t saved_daif)
 {
+    usb_busy_owner = 0xffffffffu;
     __atomic_store_n(&usb_busy, 0u, __ATOMIC_RELEASE);
     __asm__ volatile("msr daif, %0" :: "r"(saved_daif) : "memory");
 }
@@ -1429,10 +1434,13 @@ size_t qcom_usb_debug_write(const void *bytes, size_t count)
 {
     uint64_t flags;
     size_t accepted = 0;
-    /* Draw first: this is the kernel console for the whole boot, whether or not the
-     * transport below ever becomes usable. */
+    /* The argument check comes first: qus_screen_write() walks the buffer, so a NULL with a
+     * non-zero count would fault inside the console path itself. */
+    if (!bytes || !count) return 0;
+    /* Draw before the transport: this is the kernel console for the whole boot, whether or not
+     * the transport below ever becomes usable. */
     qus_screen_write(bytes, count);
-    if (!bytes || !count || native.status.phase == QCOM_USB_DEBUG_DISABLED ||
+    if (native.status.phase == QCOM_USB_DEBUG_DISABLED ||
         native.status.phase == QCOM_USB_DEBUG_STOPPED) return 0;
     accepted = backlog_write(bytes, count);
     if (native.status.phase != QCOM_USB_DEBUG_ACTIVE || !acquire(&flags)) return accepted;
@@ -1584,15 +1592,20 @@ void qcom_usb_debug_panic_drain(void)
     unsigned int iterations = 200000u, marker_queued = 0, announced = 0;
     char announcement[192];
     size_t announcement_bytes;
+    static volatile unsigned int draining;
     if (usb_diag_enabled && (native.status.phase == QCOM_USB_DEBUG_PREPARING ||
         (native.status.phase == QCOM_USB_DEBUG_NOT_INITIALIZED && usb_diag_checkpoint)))
         diag_reset(100u + 2u * usb_diag_checkpoint);
-    /* panic_spin_forever can precede CPU-data initialization. Inactive USB
-     * must not call cpu_number(), touch MMIO or acquire a guard in that case. */
-    /* Leave evidence before any gate below: the guards themselves are what usually block a
-     * panic report. dwc3_queue() only touches the CPU-side ring, so it is safe even when the
-     * controller was in the middle of a transfer, and it survives to be sent by whoever polls
-     * next -- including a later best-effort pass in this function. */
+    /* A nested panic must not run a second drain: it would release the guard the outer call
+     * still owns and send a second end marker. */
+    if (__atomic_exchange_n(&draining, 1u, __ATOMIC_ACQ_REL)) return;
+    /* Leave evidence before the guard: the guard itself is what usually blocks a panic report.
+     * dwc3_queue() only touches the CPU-side ring, so it is safe even when the controller was
+     * mid-transfer, and it survives to be sent by whoever polls next -- including the
+     * best-effort pass below. core_initialized also implies CPU data exists, because init calls
+     * cpu_number() before it can succeed. Register reads stay behind a phase check:
+     * screen_status() reads MMIO through dwc3_snapshot() and is only meaningful while this CPU
+     * owns a live controller (STOPPED/REFUSED/IO_FAILED may have the block gated). */
     if (native.core_initialized && native.status.phase != QCOM_USB_DEBUG_DISABLED) {
         char text[192], *p = text;
         p = append_text(p, "\nQCOM PANIC ph="); p = append_decimal(p, native.status.phase);
@@ -1603,8 +1616,9 @@ void qcom_usb_debug_panic_drain(void)
         p = append_text(p, "\n");
         if (DWC3_TX_BYTES - dwc3_queued(native.core) >= (size_t)(p - text))
             (void)dwc3_queue(native.core, text, (size_t)(p - text));
-        /* The panel is the only channel left when the transport cannot speak. */
-        screen_status();
+        /* The panel is the only channel left when the transport cannot speak, but drawing its
+         * status line needs the controller's registers. */
+        if (native.status.phase == QCOM_USB_DEBUG_ACTIVE) screen_status();
     }
     if (native.status.phase != QCOM_USB_DEBUG_ACTIVE) {
         /* PREPARING and IO_FAILED still have a live controller: push whatever is queued with a

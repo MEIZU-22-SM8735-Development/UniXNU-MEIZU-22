@@ -23,7 +23,18 @@ import sys
 from pathlib import Path
 
 WORKSPACE = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(WORKSPACE / 'src' / 'UniXNU' / 'kits' / 'XnuPrelink'))
+
+
+def find_kit():
+    """Locate kits/XnuPrelink: this script may be run from the device repo or the workspace."""
+    for parent in Path(__file__).resolve().parents:
+        candidate = parent / 'src' / 'UniXNU' / 'kits' / 'XnuPrelink'
+        if candidate.is_dir():
+            return candidate
+    raise SystemExit('kits/XnuPrelink not found above ' + str(Path(__file__).resolve()))
+
+
+sys.path.insert(0, str(find_kit()))
 
 import capstone  # noqa: E402
 from kc_image import Image  # noqa: E402
@@ -98,7 +109,7 @@ def main():
     names = {address: sorted(values) for address, values in symbols.items()}
     starts = sorted(address for address in names
                     if any(s['va'] <= address < s['va'] + s['filesize'] and s['name'] in
-                           ('__TEXT', '__TEXT_EXEC', '__TEXT_BOOT_EXEC') for s in native_reads))
+                           ('__TEXT_EXEC', '__TEXT_BOOT_EXEC') for s in native_reads))
     print(f'\nsearching {len(starts)} named native functions')
 
     matches = []
@@ -109,7 +120,10 @@ def main():
         # Read past the requested count: entry markers (bti/pacibsp) are dropped from the
         # signature, so a window of exactly count instructions keeps fewer than count.
         end = min(start + (args.instructions + 4) * 4, segment['va'] + segment['filesize'])
-        if signature(native.read(start, end - start), start, args.instructions) == wanted:
+        # Compare on the shorter of the two: an original shorter than --instructions would
+        # otherwise never match, which is exactly the tiny-stub case this tool exists for.
+        count = min(len(wanted), args.instructions)
+        if signature(native.read(start, end - start), start, count) == wanted[:count]:
             matches.append(start)
 
     print(f'\n{len(matches)} native function(s) with the same {len(wanted)}-instruction signature:')

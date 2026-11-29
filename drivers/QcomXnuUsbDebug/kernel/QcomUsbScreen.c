@@ -163,6 +163,7 @@ int qus_screen_ready(void)
 void qus_screen_write(const void *bytes, size_t count)
 {
     const char *text = bytes;
+    if (!bytes || !count) return;
     /* Mapping happens only when qcom_usb_debug_init() asks for it, never lazily from a
      * console write: PE_state.video is filled in PE_init_platform(), which runs before the
      * startup phases, so a lazy map here could reach ml_io_map() earlier than any proven

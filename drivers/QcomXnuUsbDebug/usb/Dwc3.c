@@ -211,12 +211,23 @@ static int end_transfer(struct dwc3 *d, unsigned ep)
     d->active[ep] = 0;
     return 0;
 }
-static int end_noncontrol(struct dwc3 *d)
+/* Force-end every non-control endpoint and forget what was armed.
+ *
+ * A bus reset or a second SET_CONFIGURATION can arrive while a bulk transfer is armed, and the
+ * controller may then refuse ENDTRANSFER ("command status 1", measured on M2582). Treating that
+ * as a fatal core error latches d->failed and kills the console for the rest of the boot, so the
+ * recovery path forces the command through and only warns, exactly like the EP0 handling below. */
+static void end_noncontrol_forced(struct dwc3 *d)
 {
     unsigned ep;
-    for (ep = EP_NOTIFY; ep < EP_COUNT; ep++) if (end_transfer(d, ep)) return -4;
+    for (ep = EP_NOTIFY; ep < EP_COUNT; ep++) {
+        if (end_transfer(d, ep)) {
+            (void)ep_command(d, ep, DWC3_DEPCMD_ENDTRANSFER | DWC3_DEPCMD_HIPRI_FORCERM, 0, 0, 0);
+            trace(d, DWC3_TRACE_UNSUPPORTED, (uint32_t)ep, 0x454e44u);
+        }
+    }
     d->zlp_pending = 0;
-    return 0;
+    d->in_length = 0;
 }
 static int configure_ep(struct dwc3 *d, unsigned ep, unsigned type,
                         unsigned packet, int modify)
@@ -290,7 +301,9 @@ const void *dwc3_descriptor(const struct dwc3 *d, unsigned type, unsigned index,
 static int set_configuration(struct dwc3 *d, unsigned value)
 {
     if (value > 1) return -1;
-    if (d->configured && end_noncontrol(d)) return -4;
+    /* Re-configuration is a recovery event, not a fatal one: force the endpoints closed and keep
+     * going instead of latching d->failed through the ENDTRANSFER refusal. */
+    if (d->configured) end_noncontrol_forced(d);
     d->configured = (uint8_t)value;
     d->dtr = 0;
     wr(d, DWC3_DALEPENA, 3u | (value ? ((1u << EP_NOTIFY) | (1u << EP_OUT) |
@@ -428,11 +441,15 @@ static int device_event(struct dwc3 *d, unsigned event)
     if (event == DWC3_DEVT_USBRST || event == DWC3_DEVT_DISCONN) {
         d->configured = d->dtr = d->zlp_pending = 0;
         rx_reset(d);
-        if (end_noncontrol(d)) return -4;
+        /* Never let a refused ENDTRANSFER latch d->failed here: a reset is exactly when the
+         * controller may refuse it, and a latched failure silences the console permanently. */
+        end_noncontrol_forced(d);
         /* EP0 SETUP/STATUS have special hardware rules; only an active DATA
          * transfer needs ENDTRANSFER before resetting the control state. */
-        if (d->control_state == CTRL_IN_ACTIVE && end_transfer(d, 1)) return -4;
-        if (d->control_state == CTRL_OUT_ACTIVE && end_transfer(d, 0)) return -4;
+        if (d->control_state == CTRL_IN_ACTIVE && end_transfer(d, 1))
+            (void)ep_command(d, 1, DWC3_DEPCMD_ENDTRANSFER | DWC3_DEPCMD_HIPRI_FORCERM, 0, 0, 0);
+        if (d->control_state == CTRL_OUT_ACTIVE && end_transfer(d, 0))
+            (void)ep_command(d, 0, DWC3_DEPCMD_ENDTRANSFER | DWC3_DEPCMD_HIPRI_FORCERM, 0, 0, 0);
         /* M2582: also force-end whatever EP0 still has armed, exactly like Linux'
          * dwc3_stop_active_transfers(). Clearing active[] alone leaves the hardware
          * thinking the endpoint is busy, and the STARTTRANSFER issued from the next
