@@ -28,6 +28,13 @@ int  qus_screen_ready(void);
  * dropped and everything outside 0x20..0x7e draws as blank. */
 void qus_screen_write(const void *bytes, size_t count);
 
+/* Draws one line at 3x in the first three rows of this console's area, so a photograph of the
+ * panel still names the last bring-up stage. */
+void qus_screen_banner(const char *text);
+
+/* Moves the scrolling log below the banner (row 0 is the first log row). */
+void qus_screen_log_row(uint32_t row);
+
 /* Replaces the live status line at the bottom of the screen. */
 void qus_screen_status(const char *line);
 

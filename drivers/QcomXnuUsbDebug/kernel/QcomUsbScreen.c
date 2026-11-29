@@ -24,6 +24,8 @@
 /* A failed map means boot_args.Video was not populated yet; the handoff can land after
  * the first console writes, so retry a few times instead of giving up for good. */
 #define QUS_INIT_ATTEMPTS 64
+/* The first three text rows hold the 3x stage banner; the log scrolls below them. */
+#define QUS_LOG_FIRST_ROW 4u
 
 static struct {
     volatile uint32_t *pixels;
@@ -51,26 +53,47 @@ static void qus_fill(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t co
         for (uint32_t i = 0; i < count; i++) line[i] = color;
     }
 }
-static void qus_cell(uint32_t col, uint32_t row, char ch, uint32_t color)
+static void qus_cell_at(uint32_t x0, uint32_t y0, char ch, uint32_t color, uint32_t scale)
 {
     const uint8_t *glyph = 0;
-    uint32_t x0 = col * QUS_GLYPH_WIDTH;
-    uint32_t y0 = (qus.first_row + row) * QUS_GLYPH_HEIGHT;
-    if (x0 + QUS_GLYPH_WIDTH > qus.width || y0 + QUS_GLYPH_HEIGHT > qus.height) return;
+    uint32_t w = QUS_GLYPH_WIDTH * scale, h = QUS_GLYPH_HEIGHT * scale;
+    if (!scale || x0 + w > qus.width || y0 + h > qus.height) return;
     if (ch >= 0x20 && ch <= 0x7e) glyph = qus_font_glyphs[ch - 0x20];
     for (uint32_t r = 0; r < QUS_GLYPH_HEIGHT; r++) {
-        volatile uint32_t *line = qus.pixels + (size_t)(y0 + r) * qus.stride + x0;
         uint8_t bits = glyph ? glyph[r] : 0;
-        for (uint32_t c = 0; c < QUS_GLYPH_WIDTH; c++)
-            line[c] = (bits & (0x80u >> c)) ? color : QUS_BG_COLOR;
+        for (uint32_t dy = 0; dy < scale; dy++) {
+            volatile uint32_t *line = qus.pixels + (size_t)(y0 + r * scale + dy) * qus.stride + x0;
+            for (uint32_t c = 0; c < QUS_GLYPH_WIDTH; c++) {
+                uint32_t value = (bits & (0x80u >> c)) ? color : QUS_BG_COLOR;
+                for (uint32_t dx = 0; dx < scale; dx++) line[c * scale + dx] = value;
+            }
+        }
     }
 }
+static void qus_cell(uint32_t col, uint32_t row, char ch, uint32_t color)
+{
+    qus_cell_at(col * QUS_GLYPH_WIDTH, (qus.first_row + row) * QUS_GLYPH_HEIGHT,
+                ch, color, 1);
+}
+/* The stage banner is what a photograph has to survive: three glyph rows at 3x fills 57 px and
+ * carries about 50 characters, so the last bring-up stage stays legible from arm's length. */
+void qus_screen_banner(const char *text)
+{
+    uint32_t y0, scale = 3, w = QUS_GLYPH_WIDTH * 3, h = QUS_GLYPH_HEIGHT * 3;
+    if (!qus.ready) return;
+    y0 = qus.first_row * QUS_GLYPH_HEIGHT;
+    qus_fill(0, y0, qus.width, (QUS_LOG_FIRST_ROW + 1) * QUS_GLYPH_HEIGHT, QUS_BG_COLOR);
+    for (uint32_t i = 0; text[i] && (i + 1) * w <= qus.width; i++)
+        qus_cell_at(i * w, y0, text[i], QUS_STATUS_COLOR, scale);
+}
+
 static void qus_clear_text(void)
 {
-    qus_fill(0, qus.first_row * QUS_GLYPH_HEIGHT, qus.width,
-             qus.text_rows * QUS_GLYPH_HEIGHT, QUS_BG_COLOR);
+    /* Rows above QUS_LOG_FIRST_ROW hold the stage banner and are never cleared here. */
+    qus_fill(0, (qus.first_row + QUS_LOG_FIRST_ROW) * QUS_GLYPH_HEIGHT, qus.width,
+             (qus.text_rows - QUS_LOG_FIRST_ROW) * QUS_GLYPH_HEIGHT, QUS_BG_COLOR);
     qus.x = 0;
-    qus.y = 0;
+    qus.y = QUS_LOG_FIRST_ROW;
 }
 static void qus_newline(void)
 {
@@ -170,6 +193,13 @@ void qus_screen_write(const void *bytes, size_t count)
      * point -- and faulting inside the console path is the silent death this console fixes. */
     if (!qus.ready) return;
     while (count--) qus_putc(*text++, QUS_TEXT_COLOR);
+}
+
+void qus_screen_log_row(uint32_t row)
+{
+    if (!qus.ready || row >= qus.text_rows) return;
+    qus.x = 0;
+    qus.y = row;
 }
 
 void qus_screen_status(const char *line)

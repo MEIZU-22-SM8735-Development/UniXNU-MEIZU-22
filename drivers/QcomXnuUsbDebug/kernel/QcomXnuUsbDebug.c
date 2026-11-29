@@ -782,10 +782,13 @@ int qcom_usb_debug_init(void)
             static const char header[] = "\nM2582 XNU screen console\n";
             qus_screen_write(header, sizeof(header) - 1);
             qus_screen_report();
+            /* Keep rows 0..3 for the 3x stage banner that follows. */
+            qus_screen_log_row(4);
         }
         {
         static const char mark[] = "\ninit enter\n";
         screen_log(mark, sizeof(mark) - 1);
+        qus_screen_banner("init enter");
     }
     int diagnostic = 0;
         if (QUD_PSCI_SMC_RESET &&
@@ -963,6 +966,7 @@ int qcom_usb_debug_init(void)
     {
         static const char mark[] = "core init ok\n";
         screen_log(mark, sizeof(mark) - 1);
+        qus_screen_banner("core init ok");
     }
     native.core_initialized = 1;
     {
@@ -980,6 +984,7 @@ int qcom_usb_debug_init(void)
     {
         static const char mark[] = "core started\n";
         screen_log(mark, sizeof(mark) - 1);
+        qus_screen_banner("core started");
     }
     /* Let the host complete EP0 enumeration before early kernel startup can
      * reach a path with no more log output. Once-per-character polling alone
@@ -1028,6 +1033,7 @@ int qcom_usb_debug_init(void)
     {
         static const char mark[] = "kdp armed\n";
         screen_log(mark, sizeof(mark) - 1);
+        qus_screen_banner("kdp armed");
     }
     (void)qcom_usb_debug_kdp_start_owned();
     report_progress("QCOM USB ACTIVE (CDC-ACM started)", 0xff00ff88u);
@@ -1039,6 +1045,7 @@ int qcom_usb_debug_init(void)
     {
         static const char mark[] = "init done\n";
         screen_log(mark, sizeof(mark) - 1);
+        qus_screen_banner("init done");
     }
     ret = 1;
 out:
