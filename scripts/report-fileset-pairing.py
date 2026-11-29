@@ -69,7 +69,18 @@ def main():
     if kernelcache is None:
         sys.exit('no ipsw/*/kernelcache.decompressed above the tree')
     native = tree / OBJECTS / 'mach.development.bcm2837.unstripped.noctf'
-    reference = find(tree, 'build/xnu/fileset-reference/*/mach.release.bcm2837.unstripped.noctf')
+    # CI links the reference flat (build/xnu/fileset-reference/mach.release...), while a local LTO
+    # build keeps it under a per-input hash directory.
+    reference = None
+    for pattern in ('build/xnu/fileset-reference/*/mach.release.bcm2837.unstripped.noctf',
+                    'build/xnu/fileset-reference/mach.release.bcm2837.unstripped.noctf',
+                    'build/xnu/fileset-reference/**/mach.release*.noctf'):
+        matches = sorted(tree.glob(pattern))
+        if matches:
+            reference = matches[-1]
+            break
+    if reference is None:
+        sys.exit(f'no reference kernel under {tree}/build/xnu/fileset-reference')
     for path in (kernelcache, native, reference):
         if not Path(path).is_file():
             sys.exit(f'missing input: {path}')
