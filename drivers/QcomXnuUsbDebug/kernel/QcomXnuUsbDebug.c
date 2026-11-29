@@ -1033,12 +1033,31 @@ static int poll_owned(void)
 {
     int ret;
     static unsigned int poll_failures;
+    static unsigned int was_ready;
     if (native.status.phase != QCOM_USB_DEBUG_ACTIVE) return 0;
     backlog_drain_owned();
     loss_notice_owned();
     ret = dwc3_poll(native.core, 1);
     native.status.poll_calls++;
     native.status.last_poll_events = ret < 0 ? 0u : (uint32_t)ret;
+    /* The exact moment the host opens the port is the one event that decides whether this
+     * console can speak at all, and it used to leave no trace: announce it through the ring
+     * (not through console_write, which is what the caller is inside) so the host sees proof
+     * that its own open arrived. */
+    {
+        unsigned int ready = dwc3_ready(native.core) ? 1u : 0u;
+        if (ready && !was_ready) {
+            char line[96], *p = line;
+            p = append_text(p, "\nQCOM USB PORT OPEN polls=");
+            p = append_decimal(p, native.status.poll_calls);
+            p = append_text(p, "\n");
+            *p = 0;
+            if (DWC3_TX_BYTES - dwc3_queued(native.core) >= (size_t)(p - line))
+                (void)dwc3_queue(native.core, line, (size_t)(p - line));
+            screen_line(line, p);
+        }
+        was_ready = ready;
+    }
     if (native.status.counter_frequency &&
         counter() - screen_status_at >= native.status.counter_frequency) {
         screen_status_at = counter();
