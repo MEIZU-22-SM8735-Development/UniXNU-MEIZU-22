@@ -36,11 +36,18 @@ RECORD = Path('pexpert/DEVELOPMENT/pe_kprintf.o.json')
 MODULE = Path('drivers/QcomXnuUsbDebug')
 
 
-def tool(name):
-    found = shutil.which(name)
-    if not found:
-        sys.exit(f'{name} is missing; run sudo scripts/linux/setup-toolchain.py')
-    return found
+def tool(*names):
+    """First available name, in preference order.
+
+    macOS has no llvm-ar: Xcode's ar is the LLVM archiver under a different name, and the CI
+    toolchain step exposes llvm-nm/llvm-objcopy but not llvm-ar. Linux has both.
+    """
+    for name in names:
+        found = shutil.which(name)
+        if found:
+            return found
+    sys.exit('none of ' + ', '.join(names) + ' is installed; run sudo scripts/linux/setup-toolchain.py '
+             'on Linux, or install the Xcode command line tools')
 
 
 def main():
@@ -70,7 +77,7 @@ def main():
     staged.mkdir(parents=True, exist_ok=True)
     command = [sys.executable, '-B', str(module / 'scripts/build.py'),
                '--compile-record', str(record), '--soc', args.soc,
-               '--ar', tool('llvm-ar'), '--nm', tool('llvm-nm'),
+               '--ar', tool('llvm-ar', 'ar'), '--nm', tool('llvm-nm', 'nm'),
                '--output', str(scratch), '--replace']
     for define in args.define:
         command += ['--define', define]
@@ -84,6 +91,11 @@ def main():
         sys.exit(f"module report does not match this build: {report.get('soc')} {report.get('defines')}")
     shutil.copyfile(scratch / 'libQcomXnuUsbDebug.a', staged / 'libQcomXnuUsbDebug.a')
     shutil.copyfile(scratch / 'build-report.json', staged / 'build-report.json')
+    # An earlier layout staged the headers here; two copies of the same header is exactly the
+    # drift this recipe avoids, so a leftover copy is removed instead of being refreshed.
+    stale = staged / 'include'
+    if stale.exists():
+        shutil.rmtree(stale)
     headers_at = tree / 'scripts/qcom-xnu-usb-debug/include'
     if not headers_at.is_dir():
         sys.exit(f'{headers_at} is missing; run scripts/install-core-overlay.sh <UniXNU checkout> '
