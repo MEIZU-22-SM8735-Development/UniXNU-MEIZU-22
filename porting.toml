@@ -248,19 +248,24 @@ evidence = []
 id = "diagnostics"
 status = "in-progress"
 components = []
-paths = ["scripts/check-*", "scripts/probe-*", "docs/**"]
-inputs = ["No hardware UART confirmed; the only bring-up channels are the framebuffer, panic screen and Advanced Logger QR.", "The mainline kernel boots with an embedded initramfs and a USB ACM console, which is available only after the kernel runs."]
-configuration = ["CONFIG_XNU_DT_PANIC_REGION is enabled so panic text is rendered on the framebuffer."]
-procedure = ["Record each milestone with a reproducible command and a device observation (screenshot/serial capture); keep the porting record current."]
+paths = ["scripts/check-*", "scripts/probe-*", "drivers/QcomXnuUsbDebug/**", "docs/**"]
+inputs = ["The firmware now provides its own USB CDC ACM console, so firmware-stage logs no longer depend on the framebuffer or the Advanced Logger QR.", "Mainline Linux exposes a USB CDC ACM console on M2582; the firmware overlay drives the same DWC3 and PHY path."]
+configuration = ["The QcomXnuUsbDebug SM8735 profile passes 38/38 host checks. The iOS 27 kernel configuration still has no USB console enabled, so kernel logs remain unavailable."]
+procedure = ["Record each milestone with a reproducible command and a device observation (host USB log or serial capture); keep the porting record current."]
 findings = [
   "A mainline kernel probe measured the arm64e gate values on this board: PAC is functional (PACDA signs, AUTDA verifies, wrong modifier raises FPAC) while ID_AA64ISAR1_EL1 reports APA=API=0, i.e. Gunyah masks the ID view.",
   "PAC key registers are writable and FEAT_FPAC exists; ID_AA64MMFR0_EL1 reports 4 KiB granule support.",
   "The measurement loop that this whole project will rely on was exercised end to end: build -> pack -> flash boot_b -> capture.",
+  "Mainline source and device captures identify GCC USB clocks, QSCRATCH and apps SMMU stream 0x40. The firmware overlay exposes a separate manual USB snapshot of the inherited state.",
+  "A temporary iface branch vote restored MMIO access on hardware and was released after sampling. The inherited controller reports DWC_usb31 2.00a, device role and DEVCTRLHLT. SID 0x40 matches slot 3 and points to context bank 3 in the first 128 of 138 advertised groups.",
+  "Firmware readback found CB3 translation disabled and TTBR0 clear, with no enabled endpoints and no live event buffers. Host tests cover a private eight-page CB3 mapping using the inherited route, including restoration and conflict refusal.",
+  "M2582UsbSerialDxe completes the whole USB cold start in firmware and enumerates on hardware as 1209:316d (Meizu 22 XNU Debug, cdc_acm on the host); the banner and an echo were read back over /dev/ttyACM0. Three measured rules made it work: eUSB2 0x50 bit1 must be cleared, DCTL.CSFTRST must never be asserted, and eUSB2 plus QMP both need the RPMh LDOB3 rail.",
+  "The same usb/Dwc3.c now runs in XNU with DWC3_SKIP_CSFTRST, the EP0/EP1 force-end sweep and staged init failure codes. Host model checks pass 38/38; kernel link and enumeration have not been done.",
 ]
-completion = ["Each claimed milestone has a reproducible command, a matching source/image revision and an accessible result."]
-limits = ["Firmware-stage logging does not exist yet; the probing technique is kernel-side only so far."]
-next_action = ["Integrate the Advanced Logger and QR exporter in the firmware stage so S1 has logs."]
-evidence = ["docs/progress/2026-11-28-PAC探针.md"]
+completion = ["Capture XNU boot and panic text over the host ACM device with the matching image revision."]
+limits = ["The firmware console is verified; the kernel-side mapping, CB3 translation and enumeration are not.", "eUSB2, QMP and the controller cold start are firmware-owned on this board, so the kernel path fails instead of retrying cold start if the handoff regresses."]
+next_action = ["Add libQcomXnuUsbDebug.a, the console tee patch and -D DWC3_SKIP_CSFTRST to the m2582_defconfig build, then verify enumeration from XNU on hardware."]
+evidence = ["docs/progress/2026-11-28-PAC探针.md", "docs/progress/2026-11-29-USB冷启动打通.md"]
 
 [platform_seed]
 # The payload carries /chosen/unique-chip-id, read by the original Apple security components, so it
