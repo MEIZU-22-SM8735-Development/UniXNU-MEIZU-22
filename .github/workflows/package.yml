@@ -143,6 +143,22 @@ jobs:
           UNIXNU_UNIQUE_CHIP_ID: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
         run: scripts/package.sh --os "${{ inputs.os }}" --uefi ../uefi-sheng
 
+      - name: How did the prelink pair the panic addresses
+        # The prelink binds a kext call whose kernel function has no native pairing to
+        # unixnu_fileset_unmapped; the panic then names the caller. Naming the missing function is
+        # what a reviewed site binding needs, and only this host has the symbol-bearing reference
+        # kernel (the reference link needs Darwin headers). Read-only, and never fails the build.
+        continue-on-error: true
+        env:
+          OS_PROFILE: ${{ inputs.os }}
+        run: |
+          tree="UniXNU/out/m2582/$OS_PROFILE/m2582/tree"
+          python3 device/scripts/report-fileset-pairing.py --tree "$tree" \
+            --address 0xfffffe000b3eeea8 \
+            --address 0xfffffe000b4344e4 \
+            --address 0xfffffe000b43451c \
+            --output "$tree/pairing-report.txt"
+
       - name: Embed the payload for the m2582 bootloader
         env:
           OS_PROFILE: ${{ inputs.os }}
@@ -165,6 +181,7 @@ jobs:
             UniXNU/out/m2582/*/*/kernel/kernel.macho
             UniXNU/out/m2582/*/*/package.manifest.json
             UniXNU/out/m2582/*/*/kernel/kernel.json
+            UniXNU/out/m2582/*/*/tree/pairing-report.txt
             uefi-sheng/Build/m2582Pkg/*/FV/SILICIUM_UEFI.fd
 
       - name: Build logs
