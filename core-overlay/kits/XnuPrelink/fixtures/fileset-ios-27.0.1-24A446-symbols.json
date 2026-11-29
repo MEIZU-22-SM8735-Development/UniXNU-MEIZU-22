@@ -19,6 +19,13 @@
       "evidence": "AppleImage4 calls GOT slot 0xfffffe00080d4fe0 with a monitor-type output pointer in x0 and null configuration output in x1. AppleMobileFileIntegrity calls GOT slot 0xfffffe000812d5f8 with both outputs during startup. The Image4 kext also imports the same target at 0xfffffe0008410738. The original target returns each 32-bit output from the acquire-published state, matching code_signing_configuration in kern_codesigning.c. The M2582 panics returned to 0xfffffff008fc00b4 in AppleImage4 and later to 0xfffffff00922bc8c in AppleMobileFileIntegrity."
     },
     {
+      "original": "0xfffffe000b131688",
+      "original_size": 80,
+      "original_sha256": "a3f530d39af28ef4ea1cd11e4dc94ecf28d2737e5dc9c7125214308264b30e93",
+      "native_symbol": "_enable_developer_mode",
+      "evidence": "The M2582 panic returned to 0xfffffff00922c978 in AppleMobileFileIntegrity. The preceding BL reaches thunk 0xfffffe000924f1e8 and its authenticated GOT slot 0xfffffe000812d760. The original target is byte-identical to the reviewed _enable_developer_mode at 0xfffffe000b2a0334 in the iPadOS 24A446 fixture. The native kernel provides enable_developer_mode from bsd/kern/kern_codesigning.c."
+    },
+    {
       "original": "0xfffffe000abdd020",
       "original_size": 284,
       "original_sha256": "3056b577a497ffc5cb6020af683e8b41c3525404149df133cf86af3f1ce1cad6",
