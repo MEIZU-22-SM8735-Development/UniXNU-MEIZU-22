@@ -340,6 +340,8 @@ static void screen_status(void)
 {
     char line[192], *p = line;
     struct dwc3_snapshot snap;
+    /* The status line is drawn at 2x and therefore fits about 75 characters, so keep only the
+     * fields that decide whether the transport can speak; the trace words live in the log. */
     p = append_text(p, "ph="); p = append_decimal(p, native.status.phase);
     p = append_text(p, " poll="); p = append_decimal(p, native.status.poll_calls);
     p = append_text(p, " ev="); p = append_decimal(p, native.status.last_poll_events);
@@ -355,14 +357,10 @@ static void screen_status(void)
         p = append_text(p, " dtr="); p = append_decimal(p, snap.dtr);
         p = append_text(p, " q="); p = append_decimal(p, snap.queued);
         p = append_text(p, " act="); p = append_decimal(p, snap.active_endpoints);
-        p = append_text(p, " en="); p = append_decimal(p, snap.enabled_endpoints);
         p = append_text(p, " dsts="); p = append_hex(p, snap.dsts);
     }
     p = append_text(p, " buf="); p = append_decimal(p, native.status.buffer_pending);
     p = append_text(p, " drop="); p = append_decimal(p, native.status.dropped);
-    p = append_text(p, " tr="); p = append_decimal(p, native.status.traces);
-    p = append_text(p, " a="); p = append_hex(p, native.status.trace_a);
-    p = append_text(p, " b="); p = append_hex(p, native.status.trace_b);
     *p = 0;
     qus_screen_status(line);
 }

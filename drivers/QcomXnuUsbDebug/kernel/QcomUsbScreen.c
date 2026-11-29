@@ -36,6 +36,8 @@ static struct {
     uint32_t first_row;   /* first text row owned by this console */
     uint32_t text_rows;   /* rows available between first_row and the status line */
     uint32_t status_row;
+    uint32_t status_y;    /* pixel row where the 2x status line starts */
+    uint32_t status_cols;
     uint32_t x;
     uint32_t y;
     uint32_t attempts;
@@ -163,7 +165,11 @@ void qus_screen_init(void)
     qus.width = (uint32_t)width;
     qus.height = (uint32_t)height;
     qus.cols = qus.width / QUS_GLYPH_WIDTH;
-    qus.status_row = qus.height / QUS_GLYPH_HEIGHT - 1u;
+    /* The status line is the most diagnostic line on the panel, so it is drawn at 2x; that
+     * halves how many columns it has, and screen_status() trims its fields to match. */
+    qus.status_y = qus.height - 2u * QUS_GLYPH_HEIGHT;
+    qus.status_cols = qus.width / (2u * QUS_GLYPH_WIDTH);
+    qus.status_row = qus.status_y / QUS_GLYPH_HEIGHT;
     /* XNU's own video console keeps painting this same surface from the top-left even in
      * text mode (v_display only suppresses the Apple-logo progress, not the glyph output),
      * so this console owns the lower half of the panel and never touches the upper half.
@@ -174,8 +180,7 @@ void qus_screen_init(void)
     qus.y = 0;
     qus.ready = 1;
     qus_clear_text();
-    qus_fill(0, qus.status_row * QUS_GLYPH_HEIGHT, qus.width,
-             qus.height - qus.status_row * QUS_GLYPH_HEIGHT, QUS_BG_COLOR);
+    qus_fill(0, qus.status_y, qus.width, qus.height - qus.status_y, QUS_BG_COLOR);
 }
 
 int qus_screen_ready(void)
@@ -204,12 +209,10 @@ void qus_screen_log_row(uint32_t row)
 
 void qus_screen_status(const char *line)
 {
-    uint32_t y0;
     if (!qus.ready) return;
-    y0 = qus.status_row * QUS_GLYPH_HEIGHT;
-    qus_fill(0, y0, qus.width, qus.height - y0, QUS_BG_COLOR);
-    for (uint32_t col = 0; line[col] && col < qus.cols; col++)
-        qus_cell(col, qus.status_row, line[col], QUS_STATUS_COLOR);
+    qus_fill(0, qus.status_y, qus.width, qus.height - qus.status_y, QUS_BG_COLOR);
+    for (uint32_t col = 0; line[col] && col < qus.status_cols; col++)
+        qus_cell_at(col * 2u * QUS_GLYPH_WIDTH, qus.status_y, line[col], QUS_STATUS_COLOR, 2u);
 }
 
 void qus_screen_report(void)
