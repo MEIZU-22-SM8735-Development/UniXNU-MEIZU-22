@@ -70,6 +70,10 @@ size_t dwc3_queue(struct dwc3 *dev, const void *bytes, size_t count);
  * on the same CPU. A device reset/disconnect clears pending RX bytes and
  * advances rx_generation so a protocol parser can invalidate its state. */
 size_t dwc3_read(struct dwc3 *dev, void *bytes, size_t count);
+/* Whether an armed bulk-IN TRB may exist before the host asserts DTR. Default 1 (arm as soon as
+ * the device is configured). Setting 0 restores the old behaviour where the transfer waits for
+ * the host to open the port; the boot argument qcom-usb-arm=0 selects it for an A/B test. */
+void dwc3_set_arm_without_dtr(int enabled);
 int dwc3_ready(const struct dwc3 *dev);
 size_t dwc3_queued(const struct dwc3 *dev);
 uint64_t dwc3_dropped(const struct dwc3 *dev);

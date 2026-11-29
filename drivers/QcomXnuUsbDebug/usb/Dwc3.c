@@ -412,6 +412,11 @@ static int control_complete(struct dwc3 *d, unsigned ep, uint32_t residual)
     default: return stall(d);
     }
 }
+static int arm_without_dtr = 1;
+void dwc3_set_arm_without_dtr(int enabled)
+{
+    arm_without_dtr = enabled ? 1 : 0;
+}
 static int pump(struct dwc3 *d)
 {
     uint32_t n, i;
@@ -426,6 +431,7 @@ static int pump(struct dwc3 *d)
      * pending until the host submits an URB, which is exactly the behaviour wanted here; the
      * DTR state is still tracked and reported. A bus reset clears active[] and configured, so
      * this cannot leave a stale armed transfer behind. */
+    if (!arm_without_dtr && !d->dtr) return 0;
     if (d->active[EP_IN]) return 0;
     n = d->tx_used < EP_BUFFER_BYTES ? d->tx_used : EP_BUFFER_BYTES;
     if (!n && !d->zlp_pending) return 0;

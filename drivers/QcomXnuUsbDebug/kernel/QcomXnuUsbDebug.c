@@ -333,6 +333,13 @@ static void screen_trace(enum dwc3_trace event, uint32_t a, uint32_t b)
         p = append_text(p, "device event="); p = append_hex(p, a);
         p = append_text(p, " dsts="); p = append_hex(p, b);
         break;
+    case DWC3_TRACE_COMMAND:
+        /* A refused endpoint command is the difference between "the transport is dead" and "one
+         * command did not take": DWC3_TRACE_COMMAND carries (ep << 16) | command and the status. */
+        p = append_text(p, "cmd ep="); p = append_decimal(p, (a >> 16) & 0xffu);
+        p = append_text(p, " cmd="); p = append_hex(p, a & 0xffffu);
+        p = append_text(p, " status="); p = append_hex(p, b);
+        break;
     case DWC3_TRACE_UNSUPPORTED:
         p = append_text(p, "unsupported a="); p = append_hex(p, a);
         p = append_text(p, " b="); p = append_hex(p, b);
@@ -831,6 +838,13 @@ int qcom_usb_debug_init(void)
     if (!PE_parse_boot_argn("qcom-usb-debug", &enabled, sizeof(enabled)) || enabled != 1) {
         native.status.phase = QCOM_USB_DEBUG_DISABLED; goto out;
     }
+    {
+        /* qcom-usb-arm=0 restores the old "wait for DTR before arming bulk IN" behaviour, so the
+         * two arming orders can be compared without rebuilding the image. */
+        unsigned int arm = 1;
+        (void)PE_parse_boot_argn("qcom-usb-arm", &arm, sizeof(arm));
+        dwc3_set_arm_without_dtr(arm != 0);
+    }
     native.status.phase = QCOM_USB_DEBUG_PREPARING;
     diag_checkpoint(QCOM_USB_DEBUG_DIAG_AFTER_ACQUIRE);
     if (dwc3_context_bytes() > sizeof(usb_context)) {
@@ -1006,7 +1020,7 @@ int qcom_usb_debug_init(void)
     {
         uint64_t start = counter();
         uint64_t status_at = start;
-        unsigned int attempts = 50000u;
+        unsigned int attempts = 50000u, enum_failures = 0;
         while (attempts-- && counter() - start < frequency * 5u) {
             int events;
             backlog_drain_owned();
@@ -1014,6 +1028,15 @@ int qcom_usb_debug_init(void)
             native.status.poll_calls++;
             native.status.last_poll_events = events < 0 ? 0u : (uint32_t)events;
             if (events < 0 || native.status.io_failed) {
+                /* One refused command during enumeration is common right after an inherited
+                 * stop (measured: ENDTRANSFER on EP3..EP5 can be rejected) and used to abort the
+                 * whole bring-up. Record it, keep polling, and only give up on repeats; the
+                 * refused command itself is now drawn on the panel by screen_trace(). */
+                native.status.core_result = events;
+                if (!native.status.io_failed && ++enum_failures < 3u) {
+                    delay_us(0, 100);
+                    continue;
+                }
                 usb_diag_polling = 0;
                 fail(QCOM_USB_DEBUG_CORE_POLL_FAILED, events);
                 (void)restore_after_failure(); ret = 0; goto out;
