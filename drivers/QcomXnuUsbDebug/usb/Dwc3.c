@@ -305,7 +305,10 @@ static int set_configuration(struct dwc3 *d, unsigned value)
      * going instead of latching d->failed through the ENDTRANSFER refusal. */
     if (d->configured) end_noncontrol_forced(d);
     d->configured = (uint8_t)value;
-    d->dtr = 0;
+    /* DTR is a modem-control line, not a configuration property, and the host only re-asserts it
+     * when it reopens the port. Clearing it here made dwc3_ready() false after a bus reset or a
+     * second SET_CONFIGURATION, which silently dropped every KDP packet (kdp_send requires
+     * ready) while the console kept working. A real disconnect clears it in device_event(). */
     wr(d, DWC3_DALEPENA, 3u | (value ? ((1u << EP_NOTIFY) | (1u << EP_OUT) |
                                        (1u << EP_IN)) : 0u));
     return 0;

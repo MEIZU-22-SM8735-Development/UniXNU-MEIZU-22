@@ -1660,6 +1660,11 @@ void qcom_usb_debug_poll(void)
 }
 void qcom_usb_debug_panic_prepare(void)
 {
+    /* A panic can happen before qcom_usb_debug_init() ran (arm_init, pmap bootstrap, the
+     * platform handoff): then neither the transport nor the panel is set up and the panic is
+     * completely silent. qus_screen_init() is idempotent and refuses a surface it cannot map,
+     * so it is safe to try here; ml_io_map at this stage is the pre-VM steal path XNU supports. */
+    if (!qus_screen_ready()) qus_screen_init();
     /* An early panic can stall in platform/debugger handling before the final
      * spin hook. Diagnose PREPARING before entering those paths. */
     if (usb_diag_enabled && (native.status.phase == QCOM_USB_DEBUG_PREPARING ||
@@ -1678,9 +1683,28 @@ void qcom_usb_debug_panic_drain(void)
     if (usb_diag_enabled && (native.status.phase == QCOM_USB_DEBUG_PREPARING ||
         (native.status.phase == QCOM_USB_DEBUG_NOT_INITIALIZED && usb_diag_checkpoint)))
         diag_reset(100u + 2u * usb_diag_checkpoint);
-    /* A nested panic must not run a second drain: it would release the guard the outer call
-     * still owns and send a second end marker. */
-    if (__atomic_exchange_n(&draining, 1u, __ATOMIC_ACQ_REL)) return;
+    /* A nested panic must not run a second drain (it would release the guard the outer call
+     * still owns and send a second end marker) -- but it must not vanish either: the outer
+     * call is already spinning in panic_spin_forever() on this CPU, so its text never leaves
+     * the ring. Queue a marker and poll once without the guard, which is safe because every
+     * other CPU is halted by now. */
+    if (__atomic_exchange_n(&draining, 1u, __ATOMIC_ACQ_REL)) {
+        if (native.core_initialized) {
+            char nested[64], *np = nested;
+            np = append_text(np, "\nQCOM PANIC NESTED ph=");
+            np = append_decimal(np, native.status.phase);
+            np = append_text(np, " q="); np = append_decimal(np, dwc3_queued(native.core));
+            np = append_text(np, "\n");
+            *np = 0;
+            if (DWC3_TX_BYTES - dwc3_queued(native.core) >= (size_t)(np - nested))
+                (void)dwc3_queue(native.core, nested, (size_t)(np - nested));
+            for (unsigned int i = 0; i < 200u && dwc3_queued(native.core); i++) {
+                (void)dwc3_poll(native.core, 16);
+                delay_us(0, 1000);
+            }
+        }
+        return;
+    }
     /* Leave evidence before the guard: the guard itself is what usually blocks a panic report.
      * dwc3_queue() only touches the CPU-side ring, so it is safe even when the controller was
      * mid-transfer, and it survives to be sent by whoever polls next -- including the

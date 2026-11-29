@@ -18,6 +18,16 @@
 #include <machine/machine_routines.h>
 #include <pexpert/pexpert.h>
 
+/* initialize_screen() maps the same framebuffer with VM_WIMG_WCOMB on this platform (its
+ * machine_routines.h sets HAS_UCNORMAL_MEM), so a device-nGnRnE alias here would be two memory
+ * types for one physical page, which the architecture leaves UNPREDICTABLE. Match it, and put a
+ * barrier after each drawing burst because write-combining is buffered. */
+extern vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
+static void qus_barrier(void)
+{
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+
 #define QUS_TEXT_COLOR   0x00d6d6d6u
 #define QUS_STATUS_COLOR 0x00ffd24du
 #define QUS_BG_COLOR     0x00000000u
@@ -85,9 +95,10 @@ static void qus_draw_banner(void)
 {
     uint32_t y0, w = QUS_GLYPH_WIDTH * 3, h = QUS_GLYPH_HEIGHT * 3;
     y0 = qus.first_row * QUS_GLYPH_HEIGHT;
-    qus_fill(0, y0, qus.width, (QUS_LOG_FIRST_ROW + 1) * QUS_GLYPH_HEIGHT, QUS_BG_COLOR);
+    qus_fill(0, y0, qus.width, QUS_LOG_FIRST_ROW * QUS_GLYPH_HEIGHT, QUS_BG_COLOR);
     for (uint32_t i = 0; qus.banner[i] && (i + 1) * w <= qus.width; i++)
         qus_cell_at(i * w, y0, qus.banner[i], QUS_STATUS_COLOR, 3);
+    qus_barrier();
 }
 
 /* The stage banner is what a photograph has to survive: three glyph rows at 3x fills 57 px and
@@ -109,6 +120,7 @@ void qus_screen_banner(const char *text)
 
 static void qus_clear_text(void)
 {
+
     /* Rows above QUS_LOG_FIRST_ROW hold the stage banner and are never cleared here. */
     qus_fill(0, (qus.first_row + QUS_LOG_FIRST_ROW) * QUS_GLYPH_HEIGHT, qus.width,
              (qus.text_rows - QUS_LOG_FIRST_ROW) * QUS_GLYPH_HEIGHT, QUS_BG_COLOR);
@@ -176,7 +188,7 @@ void qus_screen_init(void)
     if ((base & 3u) || !row_bytes || width < QUS_GLYPH_WIDTH || width > 8192u ||
         height < 2u * QUS_GLYPH_HEIGHT || height > 8192u || row_bytes < width * 4u) return;
     if (row_bytes > 0x10000u || row_bytes * height > (uint64_t)0x4000000u) return;
-    mapped = ml_io_map((vm_offset_t)base, (vm_size_t)(row_bytes * height));
+    mapped = ml_io_map_wcomb((vm_offset_t)base, (vm_size_t)(row_bytes * height));
     if (!mapped) return;
     qus.pixels = (volatile uint32_t *)(uintptr_t)mapped;
     qus.stride = (uint32_t)(row_bytes / 4u);
@@ -216,6 +228,7 @@ void qus_screen_write(const void *bytes, size_t count)
      * point -- and faulting inside the console path is the silent death this console fixes. */
     if (!qus.ready) return;
     while (count--) qus_putc(*text++, QUS_TEXT_COLOR);
+    qus_barrier();
 }
 
 void qus_screen_log_row(uint32_t row)
@@ -232,6 +245,7 @@ void qus_screen_status(const char *line)
     qus_fill(0, qus.status_y, qus.width, qus.height - qus.status_y, QUS_BG_COLOR);
     for (uint32_t col = 0; line[col] && col < qus.status_cols; col++)
         qus_cell_at(col * 2u * QUS_GLYPH_WIDTH, qus.status_y, line[col], QUS_STATUS_COLOR, 2u);
+    qus_barrier();
 }
 
 void qus_screen_report(void)

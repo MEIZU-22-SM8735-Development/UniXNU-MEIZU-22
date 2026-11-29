@@ -173,7 +173,8 @@ def main():
         bare_external = bare_symbols('--undefined-only') - bare_symbols('--defined-only')
         allowed = {'_PE_halt_restart', '_PE_parse_boot_argn', '_cpu_number',
                    '_ml_get_cpu_count', '_ml_get_boot_cpu_number',
-                   '_ml_io_map', '_ml_static_vtop', '___stack_chk_guard', '___stack_chk_fail',
+                   '_ml_io_map', '_ml_io_map_wcomb', '_ml_static_vtop',
+                   '___stack_chk_guard', '___stack_chk_fail',
                    '_bzero', '_memcpy', '_memset', '_console_write_unbuffered',
                    '_boot_progress_persist',
                    # PE_state.video is the kernel's own copy of boot_args.Video: the screen

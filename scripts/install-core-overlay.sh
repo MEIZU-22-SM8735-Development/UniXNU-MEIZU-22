@@ -106,6 +106,18 @@ else
   git -C "$CORE" apply --reverse --check "$patch"
 fi
 
+# The ADT describes the hardware's DRAM bank while this loader hands XNU a window in another
+# one, so /chosen/dram-base and dram-size are rewritten to the window at handoff. Done as a
+# patch so the core checkout stays at its pinned revision.
+patch="$HERE/core-overlay/patches/darwinboot-chosen-dram.patch"
+loader="$CORE/drivers/DarwinBoot"
+if git -C "$loader" apply --check "$patch" 2>/dev/null; then
+  git -C "$loader" apply "$patch"
+  echo "darwinboot: /chosen DRAM range is rewritten to the window"
+else
+  git -C "$loader" apply --reverse --check "$patch"
+fi
+
 patch="$HERE/core-overlay/patches/darwinboot-text-console.patch"
 loader="$CORE/drivers/DarwinBoot"
 if git -C "$loader" apply --check "$patch" 2>/dev/null; then
