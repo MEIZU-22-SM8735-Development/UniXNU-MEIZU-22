@@ -172,6 +172,19 @@ jobs:
           python3 device/scripts/check-fileset-coverage.py \
             --report "$report" --baseline device/scripts/fileset-coverage-baseline.json
 
+      - name: Check the reviewed fixtures against these images
+        # Three silent failure modes: a fixture whose pinned kernelcache hash does not match the
+        # tree is skipped whole (every reviewed binding disappears and the build still passes);
+        # a native_symbol that resolves to zero or two addresses is skipped; a site that is not a
+        # chained-fixup slot binds nothing. Each looks like "the binding is there" in the report.
+        env:
+          OS_PROFILE: ${{ inputs.os }}
+        run: |
+          tree="UniXNU/out/m2582/$OS_PROFILE/m2582/tree"
+          python3 device/scripts/check-fixtures.py \
+            --tree "$tree" \
+            --kernel "UniXNU/out/m2582/$OS_PROFILE/m2582/kernel/kernel.macho"
+
       - name: Embed the payload for the m2582 bootloader
         env:
           OS_PROFILE: ${{ inputs.os }}
