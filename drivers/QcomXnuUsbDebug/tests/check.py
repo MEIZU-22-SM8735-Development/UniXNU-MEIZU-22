@@ -135,6 +135,25 @@ def main():
                           ('l_ml_io_map.ptrauth', '_ml_io_map')):
         assert build.undecorate(raw) == expected, (raw, build.undecorate(raw))
     checks['nm-decoration'] = 'ptrauth suffix and lazy prefix removed before the import audit'
+    # Exactly one layer may tee console bytes to USB. The device log had every character twice
+    # when consdebug_putc teed and then called console_write_char, which tees again.
+    tees = {}
+    for patch in sorted((ROOT / 'patches/darwin26').glob('*.patch')):
+        current = None
+        for line in patch.read_text().splitlines():
+            if line.startswith('--- a/'):
+                current = line[len('--- a/'):]
+                continue
+            if not line.startswith('+') or current is None:
+                continue
+            for call in ('qcom_usb_debug_putc(', 'qcom_usb_debug_write('):
+                if call in line:
+                    tees.setdefault(current, []).append(call)
+    assert not tees.get('osfmk/kern/printf.c'), (
+        'printf.c must not tee: console_write already does, and the same byte would go out twice')
+    assert sorted(tees.get('osfmk/console/serial_console.c', [])) == [
+        'qcom_usb_debug_putc(', 'qcom_usb_debug_write('], tees
+    checks['single-usb-tee'] = 'console_write/console_write_unbuffered tee once; printf.c only guards'
     report = {'hardware_verified': False, 'checks': checks,
               'source_sha256': {str(f.relative_to(ROOT)): hashlib.sha256(f.read_bytes()).hexdigest()
                                 for f in ROOT.rglob('*') if f.is_file() and f.suffix in ('.c', '.h')}}
