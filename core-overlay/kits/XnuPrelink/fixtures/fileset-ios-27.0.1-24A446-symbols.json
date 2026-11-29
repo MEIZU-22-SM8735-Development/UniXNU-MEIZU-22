@@ -143,6 +143,13 @@
       "original_sha256": "0c1008028891282d605d4c849d5df26b495a581d2026d819f28ccdf546388839",
       "native_symbol": "_upl_valid_page",
       "evidence": "The original and native both index an 8-byte upl_page_info_t, return false if its physical-page word is zero, and otherwise test that bit 1 of its second word is clear. Native upl_valid_page implements UPL_VALID_PAGE."
+    },
+    {
+      "original": "0xfffffe000b3eeea8",
+      "original_size": 400,
+      "original_sha256": "e2283e9245fbe8602b4ef52ab6071a5da9b3fc576cee98d6b98b712119b394f4",
+      "native_symbol": "_ml_set_interrupts_enabled_with_debug",
+      "evidence": "On hardware this is the first fileset panic: corecrypto's start routine called through slot 0xfffffe00084450d8 and unixnu_fileset_unmapped reported return address 0xfffffff00ab12dc0's caller 0xfffffff00ab038e0 with x1 0x0. The original function's own references name it: the strings machine_routines_common.c, ml_set_interrupts_enabled_with_debug and 'debug exceptions enabled in kernel mode', i.e. ml_set_interrupts_enabled_with_debug(boolean_t enable, boolean_t __unused debug), and the hardware x1 0x0 matches the unused second argument. The native kernel defines the same routine at 0xfffffff00ad80cf0 with the same shape (mov x22,x0 / mov x21,x1 / bl ml_get_interrupts_enabled / mrs daif / cbz w21 -> cold path). 57 chained-fixup slots across the collection target the original address, so a per-slot binding cannot cover them and the function has to be paired by identity."
     }
   ],
   "sites": [
