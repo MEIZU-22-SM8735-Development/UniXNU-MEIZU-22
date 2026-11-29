@@ -1,5 +1,5 @@
 diff --git a/DarwinBootPkg/Driver/DarwinBoot.c b/DarwinBootPkg/Driver/DarwinBoot.c
-index f0f7650..3d4b25c 100644
+index f0f7650..bb7b14a 100644
 --- a/DarwinBootPkg/Driver/DarwinBoot.c
 +++ b/DarwinBootPkg/Driver/DarwinBoot.c
 @@ -286,7 +286,7 @@ ParseKernel (CONST UINT8 *Data, UINTN Size, KERNEL *Kernel)
@@ -69,7 +69,16 @@ index f0f7650..3d4b25c 100644
    }
    return TRUE;
  }
-@@ -864,6 +890,8 @@ Boot (
+@@ -825,6 +851,8 @@ Boot (
+   UINTN                           OutsideCapacity;
+   UINTN                           OutsideCount;
+   UINT64                          OutsideBytes;
++  UINTN                           DramBaseOffset;
++  UINTN                           DramSizeOffset;
+   DARWIN_LOADER_INPUT             Inputs[DARWIN_INPUT_COUNT];
+ 
+   (VOID)This;
+@@ -864,6 +892,8 @@ Boot (
    Excluded = NULL;
    ExcludedCount = 0;
    Capacity = 0;
@@ -78,7 +87,7 @@ index f0f7650..3d4b25c 100644
    Status = gBS->HandleProtocol (Request->Volume, &gEfiSimpleFileSystemProtocolGuid, (VOID **)&Fs);
    if (EFI_ERROR (Status)) { return Status; }
    Status = Fs->OpenVolume (Fs, &Root);
-@@ -892,7 +920,7 @@ Boot (
+@@ -892,7 +922,7 @@ Boot (
    OutsideOffset = MAX_UINTN;
    OutsideCapacity = 0;
    if (!FindOutsideTable (Tree, TreeSize, &OutsideOffset, &OutsideCapacity)) { OutsideOffset = MAX_UINTN; }
@@ -87,7 +96,7 @@ index f0f7650..3d4b25c 100644
    if (KeepPacked && (!RamdiskPacked || (RamdiskOffset == MAX_UINTN))) { Status = EFI_COMPROMISED_DATA; goto Fail; }
    if (WindowSize == 0) { WindowSize = WINDOW_SIZE; }
    if (Kernel.Base > MAX_UINT64 - WindowSize) { Status = EFI_LOAD_ERROR; goto Fail; }
-@@ -956,6 +984,10 @@ Boot (
+@@ -956,6 +986,10 @@ Boot (
    }
    Status = ReadBootVideo (Video);
    if (EFI_ERROR (Status)) { goto Fail; }
@@ -98,7 +107,7 @@ index f0f7650..3d4b25c 100644
    RamdiskBytes = ALIGN_VALUE (KeepPacked ? Request->RamdiskSize : RamdiskExpandedSize, EFI_PAGE_SIZE);
    if (ExcludedOffset == MAX_UINTN) {
      Status = AllocateWindow (&Kernel, WindowSize, &Address);
-@@ -998,6 +1030,17 @@ Boot (
+@@ -998,6 +1032,17 @@ Boot (
    Args->DeviceTreeLength = (UINT32)TreeSize;
    CopyMem (Args->CommandLine, CommandLine, sizeof (CommandLine));
    CopyMem ((VOID *)(UINTN)TreeAddress, Tree, TreeSize);
