@@ -50,6 +50,22 @@ if [ -d "$HERE/scripts/policies" ]; then
   echo "policies: installed under scripts/policies"
 fi
 
+# The USB console patches include QcomXnuUsbDebug.h, and the kernel compiles them in the bootstrap
+# pass as well -- before any archive recipe has run. The tree's scripts/ directory is the only
+# pre-build location a defconfig can name, so the module's public headers are installed here and
+# configs/m2582_defconfig points -I at {tree}/scripts/qcom-xnu-usb-debug/include. Keeping the
+# module as the single copy avoids a stale duplicate drifting from the archive it describes.
+usb_module="$HERE/drivers/QcomXnuUsbDebug"
+if [ -d "$usb_module/include" ]; then
+  mkdir -p "$CORE/scripts/qcom-xnu-usb-debug"
+  rm -rf "$CORE/scripts/qcom-xnu-usb-debug/include"
+  cp -a "$usb_module/include" "$CORE/scripts/qcom-xnu-usb-debug/include"
+  echo "QcomXnuUsbDebug: public headers installed under scripts/qcom-xnu-usb-debug/include"
+else
+  echo "QcomXnuUsbDebug: drivers/QcomXnuUsbDebug/include is missing" >&2
+  exit 1
+fi
+
 for fixture in "$HERE"/core-overlay/kits/XnuPrelink/fixtures/fileset-*-symbols.json; do
   [ -f "$fixture" ] || continue
   cp -a "$fixture" "$CORE/kits/XnuPrelink/fixtures/"

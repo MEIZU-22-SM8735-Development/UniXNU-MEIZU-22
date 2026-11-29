@@ -11,8 +11,12 @@ this board, and the one documented build define (DWC3_SKIP_CSFTRST).
 Staging, because a defconfig may only name paths inside the build tree:
 
   build/qcom-xnu-usb-debug/libQcomXnuUsbDebug.a   force-loaded by XNU_EXTRA_LD_ARCHIVES
-  build/qcom-xnu-usb-debug/include/               -I target for the six patched XNU units
   build/qcom-xnu-usb-debug/build-report.json      the module's own evidence
+
+The public header the six patched units include cannot be staged here: the kernel's bootstrap
+pass compiles them before any archive recipe runs. scripts/install-core-overlay.sh installs it
+under the tree's scripts/qcom-xnu-usb-debug/include instead, and that absence is reported as an
+error here so a build that skipped the overlay fails with a clear message.
 
 The module refuses to write outside tmp/ or .cache/, so the archive is built in
 .cache/qud-module-build and copied here afterwards; nothing in the module tree is
@@ -80,13 +84,14 @@ def main():
         sys.exit(f"module report does not match this build: {report.get('soc')} {report.get('defines')}")
     shutil.copyfile(scratch / 'libQcomXnuUsbDebug.a', staged / 'libQcomXnuUsbDebug.a')
     shutil.copyfile(scratch / 'build-report.json', staged / 'build-report.json')
-    # The six patched XNU units include only the public header, which the kernel compile cannot
-    # reach at its own source location.
-    include = staged / 'include'
-    if include.exists():
-        shutil.rmtree(include)
-    shutil.copytree(module / 'include', include)
-    headers = sorted(path.name for path in include.iterdir())
+    headers_at = tree / 'scripts/qcom-xnu-usb-debug/include'
+    if not headers_at.is_dir():
+        sys.exit(f'{headers_at} is missing; run scripts/install-core-overlay.sh <UniXNU checkout> '
+                 'so the kernel bootstrap pass can include QcomXnuUsbDebug.h')
+    headers = sorted(path.name for path in headers_at.iterdir())
+    for name in sorted(path.name for path in (module / 'include').iterdir()):
+        if not (headers_at / name).is_file():
+            sys.exit(f'{headers_at / name} is missing; re-run scripts/install-core-overlay.sh')
     print(f'QcomXnuUsbDebug: {report["soc"]} defines={report["defines"]} '
           f'archive={report["archive_sha256"][:16]} headers={headers} - PASS')
 

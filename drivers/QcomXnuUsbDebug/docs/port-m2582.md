@@ -127,12 +127,27 @@ python3 -B "$MODULE/tests/check.py" --target-clang "$(command -v clang)" \
 `check-report.json`. The XNU integration check (`tests/check_xnu.py`) needs the pinned
 tree and its compile records, so it runs on the CI host that owns them.
 
-## 7. Remaining work before this is called supported
+## 7. Consumer integration on this board
 
-1. Add `libQcomXnuUsbDebug.a` to `configs/m2582_defconfig` and the `patches/xnu/series`
-   console tee, with `-D DWC3_SKIP_CSFTRST` in the archive's own flags.
-2. Run `tests/check_xnu.py` against the pinned iOS 27 tree on the CI host.
-3. Boot `boot_b` and confirm the XNU console enumerates as `1209:316d` before claiming
+Everything below is in `UniXNU-MEIZU-22` (board repository), not in this module:
+
+| piece | where |
+| --- | --- |
+| `darwin25` profile (`12377.121.6`, revision `ac9718fb…`) | `scripts/xnu_patches.py` |
+| `--define DWC3_SKIP_CSFTRST` | `scripts/build.py` (`--define`, repeatable) |
+| archive recipe | `core-overlay/scripts/build-qcom-xnu-usb-debug.py` |
+| archive force-load and `-DXNU_QCOM_USB_DEBUG=1` | `configs/m2582_defconfig` |
+| console tee and worker patches | `patches/xnu/series`, as `device:` references to `patches/darwin25/` |
+| public header the patched units include | installed by `scripts/install-core-overlay.sh` to the tree's `scripts/qcom-xnu-usb-debug/include` |
+
+The header cannot be staged by the archive recipe: the kernel's bootstrap pass compiles the six
+patched units before any archive step runs, and the tree's `scripts/` is the only directory that
+exists before the build.
+
+## 8. Remaining work before this is called supported
+
+1. Run `tests/check_xnu.py` against the pinned iOS 27 tree on the CI host.
+2. Boot `boot_b` and confirm the XNU console enumerates as `1209:316d` before claiming
    kernel-side enumeration.
-4. Only then move to normal worker operation, bulk throughput, control commands and
+3. Only then move to normal worker operation, bulk throughput, control commands and
    screenshots.

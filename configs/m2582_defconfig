@@ -67,10 +67,13 @@ CONFIG_XNU_EXTRA_LD_ARCHIVES="-Wl,-force_load,{tree}/build/m2582-source-storage/
 # the archive takes over DWC3 only, which is why it is built with DWC3_SKIP_CSFTRST -- on this
 # board DCTL.CSFTRST can never be asserted back to 0.
 #
-# scripts/build-qcom-xnu-usb-debug.py stages the archive and its public header into
-# build/qcom-xnu-usb-debug/, because a defconfig may only name paths inside the build tree.
+# scripts/build-qcom-xnu-usb-debug.py stages the archive into build/qcom-xnu-usb-debug/. The
+# public header the six patched units include is installed by scripts/install-core-overlay.sh
+# under scripts/qcom-xnu-usb-debug/include, because the kernel's bootstrap pass compiles those
+# units before any archive recipe has run and the tree's scripts/ is the only pre-build directory
+# a defconfig can name.
 #
 # XNU_EXTRA_CFLAGS REPLACES the kernel script's own default list (build-xnu-4k-baseline.sh
 # line 282), so the seven -Wno-* defaults are repeated verbatim before this board's additions.
 # Dropping one of them turns a warning into an error and stops the kernel build.
-CONFIG_XNU_EXTRA_CFLAGS="-Wno-reserved-identifier -Wno-pre-c11-compat -Wno-missing-designated-field-initializers -Wno-suggest-override -Wno-unnecessary-virtual-specifier -Wno-suggest-destructor-override -Wno-ms-bitfield-padding -DXNU_QCOM_USB_DEBUG=1 -I{tree}/build/qcom-xnu-usb-debug/include"
+CONFIG_XNU_EXTRA_CFLAGS="-Wno-reserved-identifier -Wno-pre-c11-compat -Wno-missing-designated-field-initializers -Wno-suggest-override -Wno-unnecessary-virtual-specifier -Wno-suggest-destructor-override -Wno-ms-bitfield-padding -DXNU_QCOM_USB_DEBUG=1 -I{tree}/scripts/qcom-xnu-usb-debug/include"
