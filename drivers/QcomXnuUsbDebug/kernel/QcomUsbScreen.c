@@ -151,10 +151,11 @@ int qus_screen_ready(void)
 void qus_screen_write(const void *bytes, size_t count)
 {
     const char *text = bytes;
-    if (!qus.ready) {
-        qus_screen_init();
-        if (!qus.ready) return;
-    }
+    /* Mapping happens only when qcom_usb_debug_init() asks for it, never lazily from a
+     * console write: PE_state.video is filled in PE_init_platform(), which runs before the
+     * startup phases, so a lazy map here could reach ml_io_map() earlier than any proven
+     * point -- and faulting inside the console path is the silent death this console fixes. */
+    if (!qus.ready) return;
     while (count--) qus_putc(*text++, QUS_TEXT_COLOR);
 }
 
@@ -172,7 +173,7 @@ void qus_screen_report(void)
 {
     char line[160];
     char *p = line;
-    if (!qus.ready) { qus_screen_init(); if (!qus.ready) return; }
+    if (!qus.ready) return;
     p = qus_text(p, "screen fb=");
     p = qus_hex(p, (uint64_t)(uintptr_t)PE_state.video.v_baseAddr);
     p = qus_text(p, " str=");
