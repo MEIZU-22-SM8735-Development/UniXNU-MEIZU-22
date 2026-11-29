@@ -18,6 +18,14 @@ on:
         # A bare "27" resolves inside the iPadOS family, so name the profile in full.
         options: ["ios-27.0.1-24A446"]
         default: "ios-27.0.1-24A446"
+      experimental:
+        # The emit still leaves 10 data bindings dangling (their fixup slots keep the original
+        # collection's address). A default build refuses to package that; an explicitly
+        # experimental build accepts it and drops a DANGLING-BINDINGS.txt marker into the
+        # artifact so the image can never be mistaken for a regular one.
+        description: "Package an image that still has dangling bindings"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -167,10 +175,16 @@ jobs:
         # scripts/fileset-coverage-baseline.json, so a binding regression cannot ship.
         env:
           OS_PROFILE: ${{ inputs.os }}
+          EXPERIMENTAL: ${{ inputs.experimental }}
         run: |
           report="UniXNU/out/m2582/$OS_PROFILE/m2582/kernel/kernel.json"
+          allow=""
+          if [ "$EXPERIMENTAL" = "true" ]; then
+            allow="--allow-dangling"
+            echo "::warning::packaging an experimental image with dangling bindings"
+          fi
           python3 device/scripts/check-fileset-coverage.py \
-            --report "$report" --baseline device/scripts/fileset-coverage-baseline.json
+            --report "$report" --baseline device/scripts/fileset-coverage-baseline.json $allow
 
       - name: Check the reviewed fixtures against these images
         # Three silent failure modes: a fixture whose pinned kernelcache hash does not match the
@@ -183,7 +197,8 @@ jobs:
           tree="UniXNU/out/m2582/$OS_PROFILE/m2582/tree"
           python3 device/scripts/check-fixtures.py \
             --tree "$tree" \
-            --kernel "UniXNU/out/m2582/$OS_PROFILE/m2582/kernel/kernel.macho"
+            --kernel "UniXNU/out/m2582/$OS_PROFILE/m2582/kernel/kernel.macho" \
+            --report "UniXNU/out/m2582/$OS_PROFILE/m2582/kernel/kernel.json"
 
       - name: Embed the payload for the m2582 bootloader
         env:

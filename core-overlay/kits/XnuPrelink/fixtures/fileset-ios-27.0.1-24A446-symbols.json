@@ -163,12 +163,14 @@
     {
       "site": "0xfffffe0008445150",
       "native_symbol": "_pmap_claim_reserved_ppl_page",
-      "evidence": "The only chained-fixup slot in the collection whose target is the original pmap_claim_reserved_ppl_page (0xfffffe000b4344e4), found by scanning cache.fixups(). The original is the SPTM 'function not supported in this environment' panic stub (osfmk/arm64/sptm/pmap/pmap.c:12848); the native build has the non-SPTM variant, an 8-byte stub returning NULL (osfmk/arm/pmap/pmap.c:13046). The callers test the result, and on Apple hardware the same call would panic, so this path is not expected to be taken: binding it keeps the slot off unixnu_fileset_unmapped instead of making the call equivalent."
+      "evidence": "The only chained-fixup slot in the collection whose target is the original pmap_claim_reserved_ppl_page (0xfffffe000b4344e4), found by scanning cache.fixups(). The original is the SPTM 'function not supported in this environment' panic stub (osfmk/arm64/sptm/pmap/pmap.c:12848); the native build has the non-SPTM variant, an 8-byte stub returning NULL (osfmk/arm/pmap/pmap.c:13046). The callers test the result, and on Apple hardware the same call would panic, so this path is not expected to be taken: binding it keeps the slot off unixnu_fileset_unmapped instead of making the call equivalent. The slot target is recorded as expected_original so the build can assert it: the site must still point at 0xfffffe000b4344e4 in the pinned collection, or the binding would name a different function.",
+      "expected_original": "0xfffffe000b4344e4"
     },
     {
       "site": "0xfffffe0008445158",
       "native_symbol": "_pmap_free_reserved_ppl_page",
-      "evidence": "Same scan: the only slot whose target is the original pmap_free_reserved_ppl_page (0xfffffe000b43451c), also the SPTM panic stub natively reduced to an empty stub (osfmk/arm/pmap/pmap.c:13054). Unpaired by the shape matcher because both sides are too small, so it needs the same reviewed site binding."
+      "evidence": "Same scan: the only slot whose target is the original pmap_free_reserved_ppl_page (0xfffffe000b43451c), also the SPTM panic stub natively reduced to an empty stub (osfmk/arm/pmap/pmap.c:13054). Unpaired by the shape matcher because both sides are too small, so it needs the same reviewed site binding. The slot target is recorded as expected_original so the build can assert it: the site must still point at 0xfffffe000b43451c in the pinned collection, or the binding would name a different function.",
+      "expected_original": "0xfffffe000b43451c"
     }
   ]
 }

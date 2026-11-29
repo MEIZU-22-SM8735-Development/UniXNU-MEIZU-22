@@ -54,6 +54,9 @@ def main():
     parser.add_argument('--baseline', required=True, type=Path)
     parser.add_argument('--update', action='store_true',
                         help='rewrite the baseline from this report instead of checking it')
+    parser.add_argument('--allow-dangling', action='store_true',
+                        help='accept the known dangling data targets and label the build instead '
+                             'of failing; only an explicitly experimental image may do this')
     args = parser.parse_args()
 
     report = json.loads(args.report.read_text())
@@ -79,8 +82,24 @@ def main():
         for address in gone:
             print(f'  gone {address} (bind it into the baseline by re-running with --update)')
         if section == 'missing' and current:
-            print(f'  note: {len(current)} dangling target(s) keep the original pointer; '
-                  'they point at whatever object now occupies that address', file=sys.stderr)
+            print(f'  {len(current)} dangling target(s) keep the original pointer; they point at '
+                  'whatever object now occupies that address', file=sys.stderr)
+            if not args.allow_dangling:
+                print('  refusing to package an image with dangling bindings; bind them, or '
+                      'produce an explicitly experimental image with --allow-dangling',
+                      file=sys.stderr)
+                failed = True
+            else:
+                # The image must say so itself: a marker inside the artifact tree travels with it.
+                marker = args.report.parent / 'DANGLING-BINDINGS.txt'
+                marker.write_text(
+                    'This image contains %d dangling data bindings. Their fixup slots still hold\n'
+                    'the original collection\'s address, so they point at whatever object now\n'
+                    'occupies that address in this kernel. It is an experimental image.\n\n'
+                    % len(current) +
+                    ''.join(f'{address}  used by {", ".join(sorted(current[address]))}\n'
+                            for address in sorted(current)))
+                print(f'  wrote {marker}')
     if report.get('matcher_signature') and baseline.get('matcher_signature') \
             and report['matcher_signature'] != baseline['matcher_signature']:
         print('note: the matcher signature changed; the baseline was recorded with a different '

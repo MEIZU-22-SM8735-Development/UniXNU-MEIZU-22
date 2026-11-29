@@ -65,6 +65,9 @@ def main():
     parser.add_argument('--tree', required=True, type=Path, help='resolved XNU build tree')
     parser.add_argument('--kernel', required=True, type=Path, help='built kernel.macho')
     parser.add_argument('--fixture', action='append', type=Path, default=None)
+    parser.add_argument('--report', type=Path,
+                        help='kernel.json of this build; only fixtures pinned to its inputs are '
+                             'checked (the core tree also carries fixtures for other OS builds)')
     args = parser.parse_args()
     tree = args.tree.resolve()
     Image, Side = load_kit(tree)
@@ -72,6 +75,12 @@ def main():
     fixtures = args.fixture or sorted((tree / KIT / 'fixtures').glob('fileset-*-symbols.json'))
     if not fixtures:
         sys.exit('no fixture found')
+    wanted = None
+    if args.report is not None:
+        report = json.loads(args.report.read_text())
+        wanted = (report.get('inputs') or {}).get('kernelcache_sha256')
+        if not wanted:
+            sys.exit(f'{args.report} has no inputs.kernelcache_sha256 to match against')
 
     native_names = {}
     for line in subprocess.run(['llvm-nm', '--defined-only', str(args.kernel)],
@@ -84,9 +93,15 @@ def main():
                 continue
 
     failures = 0
+    skipped = 0
     for fixture in fixtures:
         record = json.loads(fixture.read_text())
         inputs = record.get('inputs') or {}
+        if wanted is not None and inputs.get('kernelcache_sha256') != wanted:
+            # Another OS profile's fixture; it is not applied to this build at all.
+            print(f'{fixture.name}: skipped (pins {str(inputs.get("kernelcache_sha256"))[:16]})')
+            skipped += 1
+            continue
         print(f'\n{fixture.name}: entry {inputs.get("entry")} '
               f'kernelcache {str(inputs.get("kernelcache_sha256"))[:16]}')
         path, matches = kernel_cache(tree, inputs.get('kernelcache_sha256'), inputs.get('entry'))
@@ -136,6 +151,12 @@ def main():
                 print(f'  FAIL sites {entry["site"]} is not a chained-fixup slot',
                       file=sys.stderr)
                 failures += 1
+            elif 'expected_original' in entry:
+                target = fixups[site][0]
+                if target != int(entry['expected_original'], 16):
+                    print(f'  FAIL sites {entry["site"]} points at {target:#x}, '
+                          f'recorded {entry["expected_original"]}', file=sys.stderr)
+                    failures += 1
             found = native_names.get(entry['native_symbol'], [])
             if len(found) != 1:
                 print(f'  FAIL sites {entry["site"]} native {entry["native_symbol"]} '
