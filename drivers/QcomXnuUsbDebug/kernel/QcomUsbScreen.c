@@ -121,10 +121,11 @@ void qus_screen_init(void)
     row_bytes = (uint64_t)PE_state.video.v_rowBytes;
     width = (uint64_t)PE_state.video.v_width;
     height = (uint64_t)PE_state.video.v_height;
-    /* No handoff yet, or a surface the font cannot tile. */
-    if ((base & 3u) || !row_bytes || width < QUS_GLYPH_WIDTH ||
-        height < 2u * QUS_GLYPH_HEIGHT || row_bytes < width * 4u) return;
-    if (row_bytes > 0xffffffffu || row_bytes * height > (uint64_t)0x40000000u) return;
+    /* Refuse anything that is not a plausible 32-bit surface: mapping what a wrong
+     * boot_args entry points at would fault the kernel this console exists to observe. */
+    if ((base & 3u) || !row_bytes || width < QUS_GLYPH_WIDTH || width > 8192u ||
+        height < 2u * QUS_GLYPH_HEIGHT || height > 8192u || row_bytes < width * 4u) return;
+    if (row_bytes > 0x10000u || row_bytes * height > (uint64_t)0x4000000u) return;
     mapped = ml_io_map((vm_offset_t)base, (vm_size_t)(row_bytes * height));
     if (!mapped) return;
     qus.pixels = (volatile uint32_t *)(uintptr_t)mapped;

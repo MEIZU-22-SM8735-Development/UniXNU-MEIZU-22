@@ -203,6 +203,10 @@ kernel_args = [
   # The port's pe_kprintf tee is gated on `!disable_kprintf_output`, which is false on a
   # DEVELOPMENT kernel without this argument; without it only printf/_cnputs reaches the ring.
   "-enable_kprintf_spam",
+  # kernel_startup_initialize_upto() logs every subsystem and every startup function with
+  # startup_debug & STARTUP_DEBUG_VERBOSE. A hang between the USB bring-up and bsd_autoconf
+  # prints nothing at all otherwise, and the last line printed names the function it died in.
+  "startup_debug=1",
 ]
 
 # S4: the 544-byte signed headers travel in this bundle; the hash tables ride in the root image.
