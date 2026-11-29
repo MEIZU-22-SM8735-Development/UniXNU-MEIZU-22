@@ -5,6 +5,7 @@
 #include "QcomXnuUsbDebug.h"
 #include "QcomUsbBuffer.h"
 #include "QcomUsbControl.h"
+#include "QcomUsbKdp.h"
 #include "QcomUsbScreenshot.h"
 #include "../usb/Dwc3.h"
 #include "../soc/QcomUsbQualify.h"
@@ -38,6 +39,10 @@ static uint8_t usb_dma[DWC3_DMA_BYTES] __attribute__((aligned(DWC3_DMA_ALIGNMENT
 static uint8_t usb_tables[QUSB_DOMAIN_PT_BYTES] __attribute__((aligned(PAGE_BYTES)));
 static uint8_t usb_context[NATIVE_CONTEXT_BYTES] __attribute__((aligned(DWC3_CONTEXT_ALIGNMENT)));
 static volatile unsigned int usb_busy;
+static unsigned int usb_kdp_enabled;
+static uint32_t usb_kdp_rx_generation;
+static struct qud_kdp_reader usb_kdp_reader;
+static uint8_t usb_kdp_tx[QUD_KDP_HEADER_BYTES + QCOM_USB_KDP_MAX_PACKET];
 static volatile unsigned int usb_diag_enabled, usb_diag_checkpoint, usb_diag_resetting, usb_diag_target;
 static volatile unsigned int usb_diag_mode, usb_diag_polling;
 static uint8_t usb_log_bytes[SOC_USB_LOG_BUFFER_BYTES];
@@ -1280,6 +1285,79 @@ size_t qcom_usb_debug_write(const void *bytes, size_t count)
     release(flags); return accepted;
 }
 void qcom_usb_debug_putc(char c) { (void)qcom_usb_debug_write(&c, 1); }
+
+int qcom_usb_debug_kdp_start(void)
+{
+    unsigned int enabled = 0, control = 0;
+    uint64_t flags;
+
+    if (!PE_parse_boot_argn("qcom-usb-kdp", &enabled, sizeof(enabled)) || enabled != 1 ||
+        (PE_parse_boot_argn("qcom-usb-ctl", &control, sizeof(control)) && control != 0) ||
+        !acquire(&flags)) return 0;
+    if (native.status.phase == QCOM_USB_DEBUG_ACTIVE) {
+        usb_kdp_reader.used = 0;
+        usb_kdp_rx_generation = dwc3_rx_generation(native.core);
+        usb_kdp_enabled = 1;
+    }
+    release(flags);
+    return usb_kdp_enabled != 0;
+}
+
+void qcom_usb_debug_kdp_send(void *packet, unsigned int length)
+{
+    uint64_t flags;
+    if (!acquire(&flags)) return;
+    if (!usb_kdp_enabled || native.status.phase != QCOM_USB_DEBUG_ACTIVE) goto out;
+
+    if (packet && length >= 14u && length <= QCOM_USB_KDP_MAX_PACKET &&
+        dwc3_poll(native.core, 8) >= 0 && dwc3_ready(native.core) &&
+        DWC3_TX_BYTES - dwc3_queued(native.core) >= QUD_KDP_HEADER_BYTES + length) {
+        qud_kdp_write_header(usb_kdp_tx, packet, length);
+        bytes_copy(usb_kdp_tx + QUD_KDP_HEADER_BYTES, packet, length);
+        (void)dwc3_queue(native.core, usb_kdp_tx, QUD_KDP_HEADER_BYTES + length);
+        (void)dwc3_poll(native.core, 8);
+    } else {
+        native.status.kdp_tx_dropped++;
+    }
+out:
+    release(flags);
+}
+
+void qcom_usb_debug_kdp_receive(void *packet, unsigned int *length, unsigned int timeout_ms)
+{
+    uint64_t flags;
+    if (!length) return;
+    *length = 0;
+    if (!packet || !acquire(&flags)) return;
+    if (!usb_kdp_enabled || native.status.phase != QCOM_USB_DEBUG_ACTIVE) goto out;
+
+    uint64_t ticks = (uint64_t)timeout_ms * native.status.counter_frequency / 1000u;
+    uint64_t start = counter();
+    do {
+        uint8_t byte;
+        if (dwc3_poll(native.core, 8) < 0) break;
+        uint32_t generation = dwc3_rx_generation(native.core);
+        if (generation != usb_kdp_rx_generation) {
+            usb_kdp_reader.used = 0;
+            usb_kdp_rx_generation = generation;
+        }
+        for (unsigned int budget = sizeof(usb_kdp_reader.bytes); budget; --budget) {
+            if (!dwc3_read(native.core, &byte, 1)) break;
+            int result = qud_kdp_read_byte(&usb_kdp_reader, byte);
+            if (result < 0) native.status.kdp_rx_dropped++;
+            if (result > 0) {
+                bytes_copy(packet, usb_kdp_reader.bytes + QUD_KDP_HEADER_BYTES, (size_t)result);
+                *length = (unsigned int)result;
+                goto out;
+            }
+        }
+        if (counter() - start >= ticks) break;
+        if (!dwc3_rx_pending(native.core)) delay_us(0, 50);
+    } while (counter() - start < ticks);
+out:
+    release(flags);
+}
+
 void qcom_usb_debug_poll(void)
 {
     uint64_t flags;

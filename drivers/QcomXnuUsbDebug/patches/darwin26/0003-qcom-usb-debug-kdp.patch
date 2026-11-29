@@ -1,0 +1,34 @@
+diff --git a/osfmk/kdp/kdp_udp.c b/osfmk/kdp/kdp_udp.c
+index e6de3f9..1f3fcde 100644
+--- a/osfmk/kdp/kdp_udp.c
++++ b/osfmk/kdp/kdp_udp.c
+@@ -54,6 +54,11 @@
+ #include <kdp/kdp_serial.h>
+ #endif
+ 
++#if XNU_QCOM_USB_DEBUG && MACH_KDP && CONFIG_KDP_INTERACTIVE_DEBUGGING
++/* A board transport (M2582: CDC-ACM over USB) may register itself below. */
++#include <QcomXnuUsbDebug.h>
++#endif
++
+ #include <kdp/sk_core.h>
+ 
+ #include <vm/vm_map.h>
+@@ -2274,6 +2279,17 @@ kdp_init(void)
+ 	boolean_t kdp_match_name_found = PE_parse_boot_argn("kdp_match_name", kdpname, sizeof(kdpname));
+ 	boolean_t kdp_not_serial = kdp_match_name_found ? (strncmp(kdpname, "serial", sizeof(kdpname))) : TRUE;
+ 
++#if XNU_QCOM_USB_DEBUG && MACH_KDP && CONFIG_KDP_INTERACTIVE_DEBUGGING
++	/* A board transport has to claim the link before the serial fallback below, which would
++	 * otherwise register itself and overwrite the callbacks. kdp_match_name=usb selects it. */
++	if (kdp_match_name_found && !strncmp(kdpname, "usb", sizeof(kdpname)) &&
++	    qcom_usb_debug_kdp_start()) {
++		kdp_register_send_receive(qcom_usb_debug_kdp_send, qcom_usb_debug_kdp_receive);
++		kprintf("KDP over QCOM USB transport\n");
++		return;
++	}
++#endif
++
+ #if defined(__arm64__)
+ 	//respect any custom debugger boot-args
+ 	if (kdp_match_name_found && kdp_not_serial) {

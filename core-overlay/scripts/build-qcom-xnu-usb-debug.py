@@ -105,9 +105,16 @@ def main():
         sys.exit(f'{headers_at} is missing; run scripts/install-core-overlay.sh <UniXNU checkout> '
                  'so the kernel bootstrap pass can include QcomXnuUsbDebug.h')
     headers = sorted(path.name for path in headers_at.iterdir())
-    for name in sorted(path.name for path in (module / 'include').iterdir()):
-        if not (headers_at / name).is_file():
-            sys.exit(f'{headers_at / name} is missing; re-run scripts/install-core-overlay.sh')
+    # The kernel compiles against the tree's copy, so a stale copy is a compile error much later
+    # and somewhere else. Compare content, not names.
+    for source in sorted((module / 'include').iterdir()):
+        installed = headers_at / source.name
+        if not installed.is_file():
+            sys.exit(f'{installed} is missing; re-run scripts/install-core-overlay.sh and '
+                     'unixnu tree')
+        if installed.read_bytes() != source.read_bytes():
+            sys.exit(f'{installed} is stale; the module header changed after the overlay was '
+                     'installed. Re-run scripts/install-core-overlay.sh and unixnu tree.')
     print(f'QcomXnuUsbDebug: {report["soc"]} defines={report["defines"]} '
           f'archive={report["archive_sha256"][:16]} headers={headers} - PASS')
 

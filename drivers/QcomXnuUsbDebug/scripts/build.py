@@ -179,6 +179,7 @@ def main():
             raise RuntimeError('unexpected XNU imports: ' + str(sorted(bare_external - allowed)))
         required = {'_qcom_usb_debug_' + s for s in
                     ('init', 'write', 'putc', 'poll', 'panic_prepare', 'panic_drain', 'stop', 'get_status',
+                     'kdp_start', 'kdp_send', 'kdp_receive',
                      'control_start', 'control_take_reboot', 'control_arm_reboot',
                      'control_reboot_failed', 'wait_drained', 'register_screenshot', 'register_framebuffer')}
         if not required <= bare_symbols('--defined-only'):

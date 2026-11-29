@@ -38,6 +38,11 @@ def main():
     exe = out / 'generic-dwc3'
     run([host, *base, ROOT / 'tests/test_dwc3.c', ROOT / 'usb/Dwc3.c', '-o', exe])
     checks['generic-dwc3'] = run([exe])
+    # KDP rides the same CDC-ACM link, so its frame codec is checked without any SoC profile:
+    # one whole Ethernet frame per frame, and a malformed one never reaches kdp_poll().
+    exe = out / 'generic-kdp'
+    run([host, *base, ROOT / 'tests/test_usb_kdp.c', '-o', exe])
+    checks['kdp-frames'] = run([exe])
     for triple in ('aarch64-none-elf', 'aarch64-unknown-windows-msvc'):
         obj = out / ('generic-' + triple + '-Dwc3.o')
         run([target, '--target=' + triple, '-ffreestanding', '-fno-builtin',

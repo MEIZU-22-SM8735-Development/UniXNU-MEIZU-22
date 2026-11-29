@@ -29,3 +29,8 @@ source-storage-runtime.patch
 # gone (the boot CPU is ml_get_boot_cpu_number()). Two hunks changed; nothing else.
 device:drivers/QcomXnuUsbDebug/patches/darwin26/0001-qcom-usb-debug-console.patch
 device:drivers/QcomXnuUsbDebug/patches/darwin26/0002-qcom-usb-debug-worker.patch
+# 0003 lets a board transport claim KDP before the serial fallback: with kdp_match_name=usb and
+# qcom-usb-kdp=1, kdp_init() registers the module's whole-frame send/receive instead. Compiled and
+# checked with osfmk/kdp/kdp_udp.o's own record; both flags stay opt-in in kernel_args, so the
+# default console image is unchanged.
+device:drivers/QcomXnuUsbDebug/patches/darwin26/0003-qcom-usb-debug-kdp.patch

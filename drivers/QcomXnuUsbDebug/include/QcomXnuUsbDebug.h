@@ -5,6 +5,8 @@
 #include <stdint.h>
 #include "QcomUsbScreenshot.h"
 
+#define QCOM_USB_KDP_MAX_PACKET 1518u
+
 enum qcom_usb_debug_phase {
     QCOM_USB_DEBUG_NOT_INITIALIZED,
     QCOM_USB_DEBUG_DISABLED,
@@ -88,6 +90,7 @@ typedef struct qcom_usb_debug_status {
     uint64_t rx_overflow, control_replies;
     uint32_t rx_pending, rx_generation;
     uint32_t control_enabled, control_hook_owned, control_reboot_state, control_rejected;
+    uint64_t kdp_tx_dropped, kdp_rx_dropped;
 } qcom_usb_debug_status;
 
 #ifdef __cplusplus
@@ -108,6 +111,11 @@ void qcom_usb_debug_putc(char c);
 size_t qcom_usb_debug_write(const void *bytes, size_t count);
 /* At most one USB event and a bounded pump; schedule externally if needed. */
 void qcom_usb_debug_poll(void);
+/* KDP uses whole Ethernet frames. Callbacks poll on the boot CPU with a
+ * nonblocking guard and can run with interrupts masked. */
+int qcom_usb_debug_kdp_start(void);
+void qcom_usb_debug_kdp_send(void *packet, unsigned int length);
+void qcom_usb_debug_kdp_receive(void *packet, unsigned int *length, unsigned int timeout_ms);
 /* Worker-only opt-in. A qualified SoC profile may install the final PSCI
  * restart callback once, only when PE_halt_restart is NULL. No command runs. */
 int qcom_usb_debug_control_start(void);
