@@ -28,6 +28,8 @@
 #define QUS_LOG_FIRST_ROW 4u
 
 static struct {
+    char banner[48];
+    int have_banner;
     volatile uint32_t *pixels;
     uint32_t stride;
     uint32_t width;
@@ -79,14 +81,30 @@ static void qus_cell(uint32_t col, uint32_t row, char ch, uint32_t color)
 }
 /* The stage banner is what a photograph has to survive: three glyph rows at 3x fills 57 px and
  * carries about 50 characters, so the last bring-up stage stays legible from arm's length. */
-void qus_screen_banner(const char *text)
+static void qus_draw_banner(void)
 {
-    uint32_t y0, scale = 3, w = QUS_GLYPH_WIDTH * 3, h = QUS_GLYPH_HEIGHT * 3;
-    if (!qus.ready) return;
+    uint32_t y0, w = QUS_GLYPH_WIDTH * 3, h = QUS_GLYPH_HEIGHT * 3;
     y0 = qus.first_row * QUS_GLYPH_HEIGHT;
     qus_fill(0, y0, qus.width, (QUS_LOG_FIRST_ROW + 1) * QUS_GLYPH_HEIGHT, QUS_BG_COLOR);
-    for (uint32_t i = 0; text[i] && (i + 1) * w <= qus.width; i++)
-        qus_cell_at(i * w, y0, text[i], QUS_STATUS_COLOR, scale);
+    for (uint32_t i = 0; qus.banner[i] && (i + 1) * w <= qus.width; i++)
+        qus_cell_at(i * w, y0, qus.banner[i], QUS_STATUS_COLOR, 3);
+}
+
+/* The stage banner is what a photograph has to survive: three glyph rows at 3x fills 57 px and
+ * carries about 50 characters, so the last bring-up stage stays legible from arm's length. The
+ * text is remembered because XNU's own video console scrolls the whole panel once it starts
+ * printing, and a stale banner is worse than none: every status refresh redraws it. */
+void qus_screen_banner(const char *text)
+{
+    uint32_t i = 0;
+    if (!qus.ready || !text) return;
+    while (text[i] && i + 1 < sizeof(qus.banner)) {
+        qus.banner[i] = text[i];
+        i++;
+    }
+    qus.banner[i] = 0;
+    qus.have_banner = 1;
+    qus_draw_banner();
 }
 
 static void qus_clear_text(void)
@@ -210,6 +228,7 @@ void qus_screen_log_row(uint32_t row)
 void qus_screen_status(const char *line)
 {
     if (!qus.ready) return;
+    if (qus.have_banner) qus_draw_banner();
     qus_fill(0, qus.status_y, qus.width, qus.height - qus.status_y, QUS_BG_COLOR);
     for (uint32_t col = 0; line[col] && col < qus.status_cols; col++)
         qus_cell_at(col * 2u * QUS_GLYPH_WIDTH, qus.status_y, line[col], QUS_STATUS_COLOR, 2u);
