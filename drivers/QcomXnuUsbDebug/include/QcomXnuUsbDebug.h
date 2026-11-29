@@ -90,7 +90,7 @@ typedef struct qcom_usb_debug_status {
     uint64_t rx_overflow, control_replies;
     uint32_t rx_pending, rx_generation;
     uint32_t control_enabled, control_hook_owned, control_reboot_state, control_rejected;
-    uint64_t kdp_tx_dropped, kdp_rx_dropped;
+    uint64_t kdp_tx_dropped, kdp_rx_dropped, kdp_guard_refused;
 } qcom_usb_debug_status;
 
 #ifdef __cplusplus

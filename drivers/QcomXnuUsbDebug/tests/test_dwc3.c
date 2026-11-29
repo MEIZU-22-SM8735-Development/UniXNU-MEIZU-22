@@ -217,15 +217,28 @@ int main(void)
         assert(dwc3_rx_overflow(dev) == 0);
     }
     {
-        uint8_t overflow[600];
+        /* A whole KDP frame (10-byte header plus a 1518-byte datagram) must fit untouched: the
+         * kernel transport advertises that size, so a smaller ring silently truncates every
+         * large inbound datagram and the next frame is consumed as the missing tail. */
+        uint8_t kdp_frame[1528];
         uint8_t drained[DWC3_RX_BYTES + 1];
-        memset(overflow, 'R', sizeof(overflow));
-        memcpy(dma + 8192 + 4 * 4096, overflow, sizeof(overflow));
-        complete(4, 4096u - sizeof(overflow));
+        memset(kdp_frame, 'K', sizeof(kdp_frame));
+        memcpy(dma + 8192 + 4 * 4096, kdp_frame, sizeof(kdp_frame));
+        complete(4, 4096u - sizeof(kdp_frame));
+        assert(dwc3_rx_overflow(dev) == 0);
+        assert(dwc3_rx_pending(dev) == sizeof(kdp_frame));
+        assert(dwc3_read(dev, drained, sizeof(kdp_frame)) == sizeof(kdp_frame));
+        assert(drained[0] == 'K' && drained[sizeof(kdp_frame) - 1] == 'K');
+        assert(dwc3_rx_pending(dev) == 0);
+    }
+    {
+        /* A transfer larger than the ring is truncated and counted, never silently accepted. */
+        uint8_t drained[DWC3_RX_BYTES + 1];
+        assert(DWC3_RX_BYTES < 4096u);
+        complete(4, 0);                  /* residual 0: the whole 4096-byte transfer arrived */
         assert(dwc3_rx_pending(dev) == DWC3_RX_BYTES);
-        assert(dwc3_rx_overflow(dev) == sizeof(overflow) - DWC3_RX_BYTES);
+        assert(dwc3_rx_overflow(dev) == 4096u - DWC3_RX_BYTES);
         assert(dwc3_read(dev, drained, sizeof(drained)) == DWC3_RX_BYTES);
-        assert(drained[0] == 'R' && drained[DWC3_RX_BYTES - 1] == 'R');
         assert(dwc3_rx_pending(dev) == 0);
     }
     assert(eptrb(5)->size == 10 && !memcmp(dma + 8192 + 5 * 4096, "early log\n", 10));

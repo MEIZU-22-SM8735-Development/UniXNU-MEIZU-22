@@ -1,5 +1,5 @@
 diff --git a/osfmk/console/serial_console.c b/osfmk/console/serial_console.c
-index 7784e72..b895558 100644
+index 7784e72..171e8f4 100644
 --- a/osfmk/console/serial_console.c
 +++ b/osfmk/console/serial_console.c
 @@ -46,6 +46,9 @@
@@ -12,12 +12,14 @@ index 7784e72..b895558 100644
  
  #if __arm64__
  #include <machine/machine_routines.h>
-@@ -523,6 +526,17 @@ console_resume()
+@@ -523,6 +526,19 @@ console_resume()
  void
  console_write(char *str, int size)
  {
 +#if XNU_QCOM_USB_DEBUG
-+	if (str != NULL && size > 0) {
++	/* The PPL runs in its own translation regime and the controller may be gated during suspend,
++	 * so neither may reach the USB transport. */
++	if (str != NULL && size > 0 && !pmap_in_ppl() && !console_suspended) {
 +		for (int offset = 0; offset < size;) {
 +			int bytes = size - offset;
 +			if (bytes > 16384) bytes = 16384;
@@ -30,12 +32,12 @@ index 7784e72..b895558 100644
  	if (disableConsoleOutput) {
  		return;
  	}
-@@ -608,6 +622,10 @@ console_write(char *str, int size)
+@@ -608,6 +624,10 @@ console_write(char *str, int size)
  void
  console_write_unbuffered(char c)
  {
 +#if XNU_QCOM_USB_DEBUG
-+	qcom_usb_debug_putc(c);
++	if (!pmap_in_ppl() && !console_suspended) qcom_usb_debug_putc(c);
 +#endif
 +
  	if (disableConsoleOutput) {
@@ -94,7 +96,7 @@ index 48f9405..46246be 100644
  #if defined(__arm__) || defined(__arm64__)
  		/* On arm32, which doesn't have a WFE timeout, this may not return.  But that should be OK on this path. */
 diff --git a/osfmk/kern/printf.c b/osfmk/kern/printf.c
-index 2fc6931..51e1b2a 100644
+index 2fc6931..273dacc 100644
 --- a/osfmk/kern/printf.c
 +++ b/osfmk/kern/printf.c
 @@ -922,15 +922,24 @@ vprintf(const char *fmt, va_list ap)
@@ -117,7 +119,7 @@ index 2fc6931..51e1b2a 100644
  	/* Ignore `disable_serial_output` for early panic serial output from `sptm_serial_putc()`. */
  	if (!console_is_serial() && !disable_serial_output && (PE_kputc != NULL)) {
 +#if XNU_QCOM_USB_DEBUG
-+		if (PE_kputc != qcom_usb_debug_putc)
++		if (PE_kputc != qcom_usb_debug_putc && PE_kputc != console_write_unbuffered)
 +#endif
  		PE_kputc(c);
  	} else if (!console_is_serial() && (PE_kputc == NULL)) {
@@ -135,7 +137,7 @@ index 2fc6931..51e1b2a 100644
  	/* Ignore `disable_serial_output` for early panic serial output from `sptm_serial_putc()`. */
  	if (!console_is_serial() && !disable_serial_output && (PE_kputc != NULL)) {
 +#if XNU_QCOM_USB_DEBUG
-+		if (PE_kputc != qcom_usb_debug_putc)
++		if (PE_kputc != qcom_usb_debug_putc && PE_kputc != console_write_unbuffered)
 +#endif
  		PE_kputc(c);
  	} else if (!console_is_serial() && (PE_kputc == NULL)) {

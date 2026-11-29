@@ -1,5 +1,5 @@
 diff --git a/osfmk/kdp/kdp_udp.c b/osfmk/kdp/kdp_udp.c
-index e6de3f9..1f3fcde 100644
+index e6de3f9..8c48150 100644
 --- a/osfmk/kdp/kdp_udp.c
 +++ b/osfmk/kdp/kdp_udp.c
 @@ -54,6 +54,11 @@
@@ -14,21 +14,28 @@ index e6de3f9..1f3fcde 100644
  #include <kdp/sk_core.h>
  
  #include <vm/vm_map.h>
-@@ -2274,6 +2279,17 @@ kdp_init(void)
- 	boolean_t kdp_match_name_found = PE_parse_boot_argn("kdp_match_name", kdpname, sizeof(kdpname));
- 	boolean_t kdp_not_serial = kdp_match_name_found ? (strncmp(kdpname, "serial", sizeof(kdpname))) : TRUE;
+@@ -2266,6 +2271,24 @@ kdp_init(void)
+ 	sk_core_init();
+ #endif /* EXCLAVES_COREDUMP */
  
 +#if XNU_QCOM_USB_DEBUG && MACH_KDP && CONFIG_KDP_INTERACTIVE_DEBUGGING
-+	/* A board transport has to claim the link before the serial fallback below, which would
-+	 * otherwise register itself and overwrite the callbacks. kdp_match_name=usb selects it. */
-+	if (kdp_match_name_found && !strncmp(kdpname, "usb", sizeof(kdpname)) &&
-+	    qcom_usb_debug_kdp_start()) {
++	/* The board transport is independent of serial KDP: M2582 has no UART, so gating it on
++	 * CONFIG_SERIAL_KDP would remove the only transport this board can use. The module's
++	 * callbacks return nothing until its own transport is up, and KDP retransmits, so
++	 * registering here does not depend on init ordering. */
++	char usb_name[32];
++	if (PE_parse_boot_argn("kdp_match_name", usb_name, sizeof(usb_name)) &&
++	    !strncmp(usb_name, "usb", sizeof(usb_name))) {
 +		kdp_register_send_receive(qcom_usb_debug_kdp_send, qcom_usb_debug_kdp_receive);
-+		kprintf("KDP over QCOM USB transport\n");
-+		return;
++		if (kdp_flag & KDP_READY) {
++			kprintf("KDP over QCOM USB transport\n");
++			return;                 /* the serial fallback below would replace the callbacks */
++		}
++		/* Refused: debug_boot_arg absent or debugging restricted. Say so and let serial try. */
++		kprintf("KDP USB transport refused (debug boot-arg or debugging restriction)\n");
 +	}
 +#endif
 +
- #if defined(__arm64__)
- 	//respect any custom debugger boot-args
- 	if (kdp_match_name_found && kdp_not_serial) {
+ #if CONFIG_SERIAL_KDP
+ 	char kdpname[80];
+ 	struct kdp_in_addr ipaddr;

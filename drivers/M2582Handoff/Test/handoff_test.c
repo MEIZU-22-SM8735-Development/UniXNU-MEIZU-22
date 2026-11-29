@@ -16,8 +16,11 @@
 static void
 seal(struct m2582_handoff_page *page)
 {
+	m2582_handoff_begin(page);
+	assert(!m2582_handoff_validate(page));      /* odd while the producer writes */
 	m2582_handoff_seal(page);
 	assert(m2582_handoff_validate(page));
+	assert(!(page->seq & 1u));
 }
 
 static void
@@ -76,7 +79,7 @@ main(void)
 	fill(page);
 	seal(page);
 	const size_t first = offsetof(struct m2582_handoff_page, touch_head);
-	for (size_t at = first; at < sizeof(*page); at += 97) {
+	for (size_t at = first; at < first + m2582_handoff_crc_bytes(); at++) {
 		unsigned char saved = ((unsigned char *)page)[at];
 		((unsigned char *)page)[at] ^= 0x01;
 		assert(!m2582_handoff_validate(page));
@@ -91,16 +94,42 @@ main(void)
 	fill(page); seal(page); page->touch_head = M2582_TOUCH_RING; assert(!m2582_handoff_validate(page));
 	puts("PASS: magic, version and ring bounds are enforced");
 
+	/* Bytes after the covered range are padding: changing them must not matter. */
+	fill(page); seal(page);
+	for (size_t at = offsetof(struct m2582_handoff_page, touch_head) + m2582_handoff_crc_bytes();
+	     at < sizeof(*page); at++) {
+		((unsigned char *)page)[at] ^= 0xa5;
+		assert(m2582_handoff_validate(page));
+	}
+	puts("PASS: alignment padding sits outside the covered range");
+
+	/* A producer that begins (odd seq) invalidates the page until it seals again. */
+	fill(page); seal(page);
+	m2582_handoff_begin(page);
+	assert(!m2582_handoff_validate(page));
+	m2582_handoff_seal(page);
+	assert(m2582_handoff_validate(page));
+	puts("PASS: begin marks the page in flight and seal closes it");
+
+	/* A sample claiming more points than the array holds is refused, not read. */
+	fill(page); seal(page);
+	page->touch[7].points = M2582_TOUCH_POINTS + 1;
+	m2582_handoff_begin(page);
+	m2582_handoff_seal(page);                    /* CRC is correct, the count is not */
+	assert(!m2582_handoff_validate(page));
+	puts("PASS: a sample count above the ring capacity is refused");
+
 	/* A null page is refused rather than dereferenced. */
 	assert(!m2582_handoff_validate(NULL));
 	puts("PASS: a missing page is refused");
 
 	/* Sealing normalises the sequence and the firmware may seal repeatedly (ring wrap). */
 	fill(page);
-	page->seq = 7;                    /* leave the odd value a producer would write */
+	m2582_handoff_begin(page);
 	m2582_handoff_seal(page);
 	assert(!(page->seq & 1u) && m2582_handoff_validate(page));
 	page->touch_head = 0;             /* wrapped to the start of the ring */
+	m2582_handoff_begin(page);
 	m2582_handoff_seal(page);
 	assert(m2582_handoff_validate(page));
 	puts("PASS: sealing after a wrap keeps the page valid");
@@ -115,6 +144,7 @@ main(void)
 	       battery_end - offsetof(struct m2582_handoff_page, touch_head));
 	page->battery.soc_pct = 12;
 	assert(!m2582_handoff_validate(page));   /* changed without re-sealing */
+	m2582_handoff_begin(page);
 	m2582_handoff_seal(page);
 	assert(m2582_handoff_validate(page) && page->battery.soc_pct == 12);
 	puts("PASS: the battery block is inside the covered range");

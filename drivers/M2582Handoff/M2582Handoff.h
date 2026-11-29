@@ -92,16 +92,44 @@ static inline size_t m2582_handoff_crc_bytes(void)
            offsetof(struct m2582_handoff_page, touch_head);
 }
 
+_Static_assert(sizeof(struct m2582_handoff_page) <= M2582_HANDOFF_PAGE_BYTES,
+               "handoff page must fit one firmware allocation");
+
+static inline void m2582_handoff_barrier(void)
+{
+#if defined(__aarch64__) || defined(__arm64__)
+    __asm__ volatile("dmb ish" ::: "memory");
+#else
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+#endif
+}
+
+/* 生产者开始写：seq 变奇数，消费者据此丢弃整页。写完内容后必须调用 seal。 */
+static inline void m2582_handoff_begin(struct m2582_handoff_page *page)
+{
+    m2582_handoff_barrier();
+    page->seq += 1u;                 /* 偶数 -> 奇数 */
+    m2582_handoff_barrier();
+}
+
 /* 消费者侧校验：返回 1 表示整页可用。任何一项不对都返回 0，调用方必须丢弃整页。 */
 static inline int m2582_handoff_validate(const struct m2582_handoff_page *page)
 {
     if (!page) return 0;
     if (page->magic != M2582_HANDOFF_MAGIC) return 0;
     if (page->version != M2582_HANDOFF_VERSION) return 0;
-    if (page->seq & 1u) return 0;
+    const uint32_t seq = page->seq;   /* seqlock：取摘要前先记住序号…… */
+    if (seq & 1u) return 0;
     if (page->touch_head >= M2582_TOUCH_RING) return 0;
-    return m2582_handoff_crc32((const uint8_t *)page + offsetof(struct m2582_handoff_page, touch_head),
-                               m2582_handoff_crc_bytes()) == page->crc32;
+    for (unsigned i = 0; i < M2582_TOUCH_RING; i++) {
+        if (page->touch[i].points > M2582_TOUCH_POINTS) return 0;
+    }
+    const uint32_t crc = m2582_handoff_crc32(
+        (const uint8_t *)page + offsetof(struct m2582_handoff_page, touch_head),
+        m2582_handoff_crc_bytes());
+    m2582_handoff_barrier();
+    if (page->seq != seq) return 0;   /* ……写完摘要后再比一次：期间被改写就整页作废 */
+    return crc == page->crc32;
 }
 
 /* 生产者侧收尾：填完内容后调用，写入稳定的 seq 与 crc。 */
@@ -109,10 +137,12 @@ static inline void m2582_handoff_seal(struct m2582_handoff_page *page)
 {
     page->magic = M2582_HANDOFF_MAGIC;
     page->version = M2582_HANDOFF_VERSION;
-    page->seq &= ~1u;
     page->crc32 = m2582_handoff_crc32(
         (const uint8_t *)page + offsetof(struct m2582_handoff_page, touch_head),
         m2582_handoff_crc_bytes());
+    m2582_handoff_barrier();
+    page->seq += 1u;                 /* 奇数 -> 偶数：这一页从此稳定 */
+    m2582_handoff_barrier();
 }
 
 #endif

@@ -10,7 +10,10 @@
 #define DWC3_CONTEXT_ALIGNMENT 8u
 #define DWC3_CONTEXT_BYTES 20480u
 #define DWC3_TX_BYTES 16384u
-#define DWC3_RX_BYTES 512u
+/* One bulk OUT transfer can carry EP_BUFFER_BYTES (4096); the ring has to hold a whole KDP
+ * frame (10-byte header + 1518-byte datagram) or the tail of a large inbound frame is
+ * silently dropped and the next frame is consumed as the missing remainder. */
+#define DWC3_RX_BYTES 2048u
 
 /* Copied at init; no SoC configuration, OS headers or platform IDs here.
  * Each string must contain 1..31 printable ASCII characters. */

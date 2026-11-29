@@ -15,6 +15,11 @@
 #include <pexpert/pexpert.h>
 
 #define NATIVE_CONTEXT_BYTES DWC3_CONTEXT_BYTES
+
+/* The KDP transport advertises QCOM_USB_KDP_MAX_PACKET, and dwc3_read() is fed by a ring that
+ * drops whatever does not fit: keep the two in step or a large inbound datagram is truncated. */
+_Static_assert(DWC3_RX_BYTES >= QUD_KDP_HEADER_BYTES + QCOM_USB_KDP_MAX_PACKET,
+               "DWC3 RX ring must hold one whole KDP frame");
 #define GCC_BYTES QUD_GCC_BYTES
 #define USB_BYTES QUD_DWC3_BYTES
 #define PAGE_BYTES 4096u
@@ -39,6 +44,7 @@ static uint8_t usb_dma[DWC3_DMA_BYTES] __attribute__((aligned(DWC3_DMA_ALIGNMENT
 static uint8_t usb_tables[QUSB_DOMAIN_PT_BYTES] __attribute__((aligned(PAGE_BYTES)));
 static uint8_t usb_context[NATIVE_CONTEXT_BYTES] __attribute__((aligned(DWC3_CONTEXT_ALIGNMENT)));
 static volatile unsigned int usb_busy;
+static volatile unsigned int usb_busy_owner;
 static unsigned int usb_kdp_enabled;
 static uint32_t usb_kdp_rx_generation;
 static struct qud_kdp_reader usb_kdp_reader;
@@ -163,8 +169,38 @@ static int acquire(uint64_t *saved_daif)
         __asm__ volatile("msr daif, %0" :: "r"(*saved_daif) : "memory");
         return 0;
     }
+    usb_busy_owner = (unsigned int)cpu_number();
     return 1;
 }
+/*
+ * KDP runs on the CPU that trapped, with every other CPU stopped, so it must not inherit the
+ * boot-CPU restriction above; and a trap inside a guarded region leaves the guard held by this very
+ * CPU, which must be taken over or the whole debugging session is wedged. Returns 1 when the caller
+ * owns the guard and must release it through kdp_release().
+ */
+static int kdp_acquire(uint64_t *saved_daif, unsigned int *stolen)
+{
+    if (!ml_get_cpu_count()) return 0;
+    __asm__ volatile("mrs %0, daif\nmsr daifset, #3" : "=r"(*saved_daif) :: "memory");
+    *stolen = 0;
+    if (__atomic_exchange_n(&usb_busy, 1u, __ATOMIC_ACQUIRE)) {
+        if (usb_busy_owner != (unsigned int)cpu_number()) {
+            /* Another CPU is in the middle of a transfer; with the machine halted that cannot
+             * resolve, and the caller only records the refusal. */
+            __asm__ volatile("msr daif, %0" :: "r"(*saved_daif) : "memory");
+            return 0;
+        }
+        *stolen = 1;                 /* we interrupted the owner: the guard is ours now */
+    }
+    usb_busy_owner = (unsigned int)cpu_number();
+    return 1;
+}
+static void kdp_release(uint64_t saved_daif)
+{
+    __atomic_store_n(&usb_busy, 0u, __ATOMIC_RELEASE);
+    __asm__ volatile("msr daif, %0" :: "r"(saved_daif) : "memory");
+}
+static int qcom_usb_debug_kdp_start_owned(void);
 static void release(uint64_t saved_daif)
 {
     __atomic_store_n(&usb_busy, 0u, __ATOMIC_RELEASE);
@@ -859,6 +895,9 @@ int qcom_usb_debug_init(void)
     if (usb_diag_mode >= 201u && usb_diag_mode <= 203u) diag_reset(12);
     diag_checkpoint(QCOM_USB_DEBUG_DIAG_ENUM_DONE);
     native.status.phase = QCOM_USB_DEBUG_ACTIVE;
+    /* KDP is armed here rather than by a caller: the callers (PE_init_kprintf, bsd_init) can be
+     * skipped by boot-progress or by an early return, and a lost KDP registration is invisible. */
+    (void)qcom_usb_debug_kdp_start_owned();
     report_progress("QCOM USB ACTIVE (CDC-ACM started)", 0xff00ff88u);
     ret = 1;
 out:
@@ -1286,27 +1325,39 @@ size_t qcom_usb_debug_write(const void *bytes, size_t count)
 }
 void qcom_usb_debug_putc(char c) { (void)qcom_usb_debug_write(&c, 1); }
 
-int qcom_usb_debug_kdp_start(void)
+static int qcom_usb_debug_kdp_start_owned(void)
 {
     unsigned int enabled = 0, control = 0;
-    uint64_t flags;
 
     if (!PE_parse_boot_argn("qcom-usb-kdp", &enabled, sizeof(enabled)) || enabled != 1 ||
-        (PE_parse_boot_argn("qcom-usb-ctl", &control, sizeof(control)) && control != 0) ||
-        !acquire(&flags)) return 0;
-    if (native.status.phase == QCOM_USB_DEBUG_ACTIVE) {
-        usb_kdp_reader.used = 0;
-        usb_kdp_rx_generation = dwc3_rx_generation(native.core);
-        usb_kdp_enabled = 1;
-    }
+        (PE_parse_boot_argn("qcom-usb-ctl", &control, sizeof(control)) && control != 0)) return 0;
+    if (usb_kdp_enabled) return 1;
+    if (native.status.phase != QCOM_USB_DEBUG_ACTIVE) return 0;
+    usb_kdp_reader.used = 0;
+    usb_kdp_rx_generation = dwc3_rx_generation(native.core);
+    usb_kdp_enabled = 1;
+    return 1;
+}
+
+int qcom_usb_debug_kdp_start(void)
+{
+    uint64_t flags;
+    int started;
+
+    if (!acquire(&flags)) return 0;
+    started = qcom_usb_debug_kdp_start_owned();
     release(flags);
-    return usb_kdp_enabled != 0;
+    return started;
 }
 
 void qcom_usb_debug_kdp_send(void *packet, unsigned int length)
 {
     uint64_t flags;
-    if (!acquire(&flags)) return;
+    unsigned int stolen;
+    if (!kdp_acquire(&flags, &stolen)) {
+        native.status.kdp_guard_refused++;
+        return;
+    }
     if (!usb_kdp_enabled || native.status.phase != QCOM_USB_DEBUG_ACTIVE) goto out;
 
     if (packet && length >= 14u && length <= QCOM_USB_KDP_MAX_PACKET &&
@@ -1320,15 +1371,20 @@ void qcom_usb_debug_kdp_send(void *packet, unsigned int length)
         native.status.kdp_tx_dropped++;
     }
 out:
-    release(flags);
+    kdp_release(flags);
 }
 
 void qcom_usb_debug_kdp_receive(void *packet, unsigned int *length, unsigned int timeout_ms)
 {
     uint64_t flags;
+    unsigned int stolen;
     if (!length) return;
     *length = 0;
-    if (!packet || !acquire(&flags)) return;
+    if (!packet) return;
+    if (!kdp_acquire(&flags, &stolen)) {
+        native.status.kdp_guard_refused++;
+        return;
+    }
     if (!usb_kdp_enabled || native.status.phase != QCOM_USB_DEBUG_ACTIVE) goto out;
 
     uint64_t ticks = (uint64_t)timeout_ms * native.status.counter_frequency / 1000u;
@@ -1355,7 +1411,7 @@ void qcom_usb_debug_kdp_receive(void *packet, unsigned int *length, unsigned int
         if (!dwc3_rx_pending(native.core)) delay_us(0, 50);
     } while (counter() - start < ticks);
 out:
-    release(flags);
+    kdp_release(flags);
 }
 
 void qcom_usb_debug_poll(void)
