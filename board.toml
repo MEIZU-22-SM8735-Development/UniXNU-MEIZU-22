@@ -207,6 +207,13 @@ kernel_args = [
   # startup_debug & STARTUP_DEBUG_VERBOSE. A hang between the USB bring-up and bsd_autoconf
   # prints nothing at all otherwise, and the last line printed names the function it died in.
   "startup_debug=1",
+  # KDP over the same CDC-ACM device. Nothing is armed unless both names are present: the
+  # kdp_udp.c patch registers the module's send/receive only when kdp_match_name=usb, and the
+  # module only enables its transport when qcom-usb-kdp=1. Without them a panic just spins in
+  # SavePanicInfo (there is no pram node, so panic_info stays NULL) and the debugger is
+  # unreachable -- with them the panic can be halted and inspected over USB.
+  "kdp_match_name=usb",
+  "qcom-usb-kdp=1",
 ]
 
 # S4: the 544-byte signed headers travel in this bundle; the hash tables ride in the root image.

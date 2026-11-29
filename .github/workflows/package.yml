@@ -159,6 +159,19 @@ jobs:
             --address 0xfffffe000b43451c \
             --output "$tree/pairing-report.txt"
 
+      - name: Gate the fileset coverage
+        # An unbound kext-facing kernel function panics when it is called, and a "missing" data
+        # target keeps the *original* pointer, so it points at whatever object now occupies that
+        # address. Both are silent at build time: mapping_complete only counts missing, and
+        # nothing counts stubbed at all. Fail when either grows past the reviewed inventory in
+        # scripts/fileset-coverage-baseline.json, so a binding regression cannot ship.
+        env:
+          OS_PROFILE: ${{ inputs.os }}
+        run: |
+          report="UniXNU/out/m2582/$OS_PROFILE/m2582/kernel/kernel.json"
+          python3 device/scripts/check-fileset-coverage.py \
+            --report "$report" --baseline device/scripts/fileset-coverage-baseline.json
+
       - name: Embed the payload for the m2582 bootloader
         env:
           OS_PROFILE: ${{ inputs.os }}
