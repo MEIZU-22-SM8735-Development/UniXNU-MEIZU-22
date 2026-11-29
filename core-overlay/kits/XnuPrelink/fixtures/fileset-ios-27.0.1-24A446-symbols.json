@@ -153,10 +153,10 @@
     },
     {
       "original": "0xfffffe000b43f330",
-      "original_size": 3280,
-      "original_sha256": "c3d253b0aca96391ea0d42249e08e5e9e72246d6026863498c16ddeeb6926c57",
+      "original_size": 168,
+      "original_sha256": "39b88939af73a485c4cbee95f92c93bcf1d2e97e27d3cca6704c52a25b76f9a1",
       "native_symbol": "_memset",
-      "evidence": "Disassembly identity rather than a string or shape pair: the original and the native _memset open with the same byte-broadcast sequence (and x1,x1,#0xff; mov x3,#0x101010101010101; mul x1,x1,x3; mov x3,x0; cmp x2,#0x40; stp x1,x1,[x0]; align to 16) and then run the same 64-byte-store loop, in 3280 bytes of hand-written copy code that the shape matcher cannot pair. The stubbed-site report lists a corecrypto slot whose target is this function, so without the binding corecrypto start reaches unixnu_fileset_unmapped. Size and hash are the range up to the next LC_FUNCTION_STARTS entry in the pinned kernelcache."
+      "evidence": "Disassembly identity rather than a string or shape pair: the original and the native _memset open with the same byte-broadcast sequence (and x1,x1,#0xff; mov x3,#0x101010101010101; mul x1,x1,x3; mov x3,x0; cmp x2,#0x40; stp x1,x1,[x0]; align to 16) and then run the same 64-byte-store loop. The stubbed-site report lists a corecrypto slot whose target is this function, so without the binding corecrypto start reaches unixnu_fileset_unmapped. The extent is 168 bytes because the next LC_FUNCTION_STARTS entry inside __TEXT_EXEC is at 0xfffffe000b43f3d8, and the hash is over exactly that range (the same computation the matcher uses, which reproduces the ml_set entry as 400 bytes / e2283e92...)."
     }
   ],
   "sites": [
