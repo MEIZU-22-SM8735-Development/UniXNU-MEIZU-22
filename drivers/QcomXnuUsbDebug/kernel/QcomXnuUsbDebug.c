@@ -1027,6 +1027,7 @@ out:
 static int poll_owned(void)
 {
     int ret;
+    static unsigned int poll_failures;
     if (native.status.phase != QCOM_USB_DEBUG_ACTIVE) return 0;
     backlog_drain_owned();
     loss_notice_owned();
@@ -1040,12 +1041,18 @@ static int poll_owned(void)
     }
     buffer_status_owned();
     if (ret < 0 || native.status.io_failed) {
+        /* A single failed poll is usually transient (a stale event word, or a command that
+         * timed out once). Latching IO_FAILED here silences the console for the rest of the
+         * boot and disables the panic drain as well, so require repeats -- but latch at once
+         * when an MMIO access already went out of range, which is not transient. */
+        if (!native.status.io_failed && ++poll_failures < 3u) return 1;
         native.status.core_result = ret;
         native.status.error = native.deadline_active && native.deadline_expired ? QCOM_USB_DEBUG_DEADLINE_EXPIRED :
                                                       QCOM_USB_DEBUG_CORE_POLL_FAILED;
         native.status.phase = QCOM_USB_DEBUG_IO_FAILED;
         return 0;
     }
+    poll_failures = 0;
     return 1;
 }
 static uint64_t control_mix(uint64_t value)
@@ -1582,12 +1589,41 @@ void qcom_usb_debug_panic_drain(void)
         diag_reset(100u + 2u * usb_diag_checkpoint);
     /* panic_spin_forever can precede CPU-data initialization. Inactive USB
      * must not call cpu_number(), touch MMIO or acquire a guard in that case. */
+    /* Leave evidence before any gate below: the guards themselves are what usually block a
+     * panic report. dwc3_queue() only touches the CPU-side ring, so it is safe even when the
+     * controller was in the middle of a transfer, and it survives to be sent by whoever polls
+     * next -- including a later best-effort pass in this function. */
+    if (native.core_initialized && native.status.phase != QCOM_USB_DEBUG_DISABLED) {
+        char text[192], *p = text;
+        p = append_text(p, "\nQCOM PANIC ph="); p = append_decimal(p, native.status.phase);
+        p = append_text(p, " ready="); p = append_decimal(p, dwc3_ready(native.core) ? 1u : 0u);
+        p = append_text(p, " q="); p = append_decimal(p, dwc3_queued(native.core));
+        p = append_text(p, " drop="); p = append_decimal(p, dwc3_dropped(native.core));
+        p = append_text(p, " polls="); p = append_decimal(p, native.status.poll_calls);
+        p = append_text(p, "\n");
+        if (DWC3_TX_BYTES - dwc3_queued(native.core) >= (size_t)(p - text))
+            (void)dwc3_queue(native.core, text, (size_t)(p - text));
+        /* The panel is the only channel left when the transport cannot speak. */
+        screen_status();
+    }
+    if (native.status.phase != QCOM_USB_DEBUG_ACTIVE) {
+        /* PREPARING and IO_FAILED still have a live controller: push whatever is queued with a
+         * short bounded loop instead of returning silently. */
+        if (native.core_initialized && native.status.counter_frequency) {
+            uint64_t until = counter() + native.status.counter_frequency / 2u;
+            while (dwc3_queued(native.core) && counter() < until) {
+                (void)dwc3_poll(native.core, 16);
+                delay_us(0, 50);
+            }
+        }
+        return;
+    }
     /* Steal the guard when the panic interrupted this same CPU inside a guarded transport region.
      * A plain acquire() refuses there, and the panic text has already been written to the backlog
      * ring by qcom_usb_debug_write(), so it would stay there unsent -- indistinguishable from a
      * kernel that never printed. Every other CPU is halted by now, so taking the guard over is
      * safe for the same reason it is in kdp_acquire(). */
-    if (native.status.phase != QCOM_USB_DEBUG_ACTIVE || !kdp_acquire(&flags, &stolen)) return;
+    if (!kdp_acquire(&flags, &stolen)) return;
     if (native.status.phase != QCOM_USB_DEBUG_ACTIVE) goto out;
     {
         char *p = append_text(announcement, "\nQCOM USB PANIC pending_at_start=");
@@ -1655,7 +1691,14 @@ out:
 void qcom_usb_debug_get_status(struct qcom_usb_debug_status *status)
 {
     uint64_t flags;
-    if (!status || !acquire(&flags)) return;
+    if (!status) return;
+    if (!acquire(&flags)) {
+        /* A caller that gets nothing back concludes the console is gone: the bsd_init worker
+         * stops for good on a zeroed phase. Return the live snapshot instead; a torn read only
+         * affects diagnostics, while an empty one shuts the worker down. */
+        bytes_copy(status, &native.status, sizeof(*status));
+        return;
+    }
     buffer_status_owned();
     bytes_copy(status, &native.status, sizeof(*status)); release(flags);
 }

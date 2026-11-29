@@ -12,14 +12,17 @@ index 7784e72..171e8f4 100644
  
  #if __arm64__
  #include <machine/machine_routines.h>
-@@ -523,6 +526,19 @@ console_resume()
+@@ -523,6 +526,22 @@ console_resume()
  void
  console_write(char *str, int size)
  {
 +#if XNU_QCOM_USB_DEBUG
-+	/* The PPL runs in its own translation regime and the controller may be gated during suspend,
-+	 * so neither may reach the USB transport. */
-+	if (str != NULL && size > 0 && !pmap_in_ppl() && !console_suspended) {
++	/* The PPL runs in its own translation regime, so it must not reach the UART-less USB
++	 * transport. console_suspended is set both when the system sleeps (controller gated) and
++	 * at debugger entry, where the panic text is printed: only the former may skip USB, or
++	 * the panic itself is when this console stops being able to report anything. */
++	if (str != NULL && size > 0 && !pmap_in_ppl() &&
++	    (!console_suspended || kernel_debugger_entry_count > 0)) {
 +		for (int offset = 0; offset < size;) {
 +			int bytes = size - offset;
 +			if (bytes > 16384) bytes = 16384;
@@ -37,7 +40,7 @@ index 7784e72..171e8f4 100644
  console_write_unbuffered(char c)
  {
 +#if XNU_QCOM_USB_DEBUG
-+	if (!pmap_in_ppl() && !console_suspended) qcom_usb_debug_putc(c);
++	if (!pmap_in_ppl() && (!console_suspended || kernel_debugger_entry_count > 0)) qcom_usb_debug_putc(c);
 +#endif
 +
  	if (disableConsoleOutput) {

@@ -2,12 +2,17 @@
  * Framebuffer text console for the boot phase that has no display driver.
  *
  * The surface is the firmware's boot framebuffer: boot_args.Video carries it, and XNU
- * copies that into PE_state.video during PE_init_platform(). The board boots with
- * Video.v_display == 0, so XNU picks its text console and never writes to the panel
- * itself; drawing here therefore cannot collide with a kernel console. The mapping is
- * uncached (ml_io_map), which is what makes the log survive a hang: no flush is needed
- * for the scanning display to show it.
- */
+ * copies that into PE_state.video during PE_init_platform().
+ *
+ * Video.v_display == 0 selects XNU's *text* console, but that is not the same as "XNU does
+ * not draw": initialize_screen() still maps the framebuffer and vcputc paints glyphs, only
+ * the Apple-logo progress is suppressed. So the upper half of the panel belongs to XNU's
+ * video console and this console owns the lower half plus one status line; that keeps the
+ * kprintf stream (which reaches this hook, not the video console) readable next to it.
+ *
+ * The mapping is uncached (ml_io_map), which is what makes the log survive a hang: the
+ * scanning display shows every write without a flush.
+*/
 #include "QcomUsbScreen.h"
 #include "QcomUsbScreenFont.h"
 #include <machine/machine_routines.h>
@@ -26,7 +31,8 @@ static struct {
     uint32_t width;
     uint32_t height;
     uint32_t cols;
-    uint32_t text_rows;   /* rows above the status line */
+    uint32_t first_row;   /* first text row owned by this console */
+    uint32_t text_rows;   /* rows available between first_row and the status line */
     uint32_t status_row;
     uint32_t x;
     uint32_t y;
@@ -49,7 +55,7 @@ static void qus_cell(uint32_t col, uint32_t row, char ch, uint32_t color)
 {
     const uint8_t *glyph = 0;
     uint32_t x0 = col * QUS_GLYPH_WIDTH;
-    uint32_t y0 = row * QUS_GLYPH_HEIGHT;
+    uint32_t y0 = (qus.first_row + row) * QUS_GLYPH_HEIGHT;
     if (x0 + QUS_GLYPH_WIDTH > qus.width || y0 + QUS_GLYPH_HEIGHT > qus.height) return;
     if (ch >= 0x20 && ch <= 0x7e) glyph = qus_font_glyphs[ch - 0x20];
     for (uint32_t r = 0; r < QUS_GLYPH_HEIGHT; r++) {
@@ -61,7 +67,8 @@ static void qus_cell(uint32_t col, uint32_t row, char ch, uint32_t color)
 }
 static void qus_clear_text(void)
 {
-    qus_fill(0, 0, qus.width, qus.text_rows * QUS_GLYPH_HEIGHT, QUS_BG_COLOR);
+    qus_fill(0, qus.first_row * QUS_GLYPH_HEIGHT, qus.width,
+             qus.text_rows * QUS_GLYPH_HEIGHT, QUS_BG_COLOR);
     qus.x = 0;
     qus.y = 0;
 }
@@ -134,7 +141,12 @@ void qus_screen_init(void)
     qus.height = (uint32_t)height;
     qus.cols = qus.width / QUS_GLYPH_WIDTH;
     qus.status_row = qus.height / QUS_GLYPH_HEIGHT - 1u;
-    qus.text_rows = qus.status_row;
+    /* XNU's own video console keeps painting this same surface from the top-left even in
+     * text mode (v_display only suppresses the Apple-logo progress, not the glyph output),
+     * so this console owns the lower half of the panel and never touches the upper half.
+     * Both logs then stay readable instead of erasing each other. */
+    qus.first_row = qus.status_row / 2u;
+    qus.text_rows = qus.status_row - qus.first_row;
     qus.x = 0;
     qus.y = 0;
     qus.ready = 1;
@@ -186,6 +198,10 @@ void qus_screen_report(void)
     p = qus_dec(p, qus.cols);
     p = qus_text(p, "x");
     p = qus_dec(p, qus.text_rows);
+    p = qus_text(p, " rows=");
+    p = qus_dec(p, qus.first_row);
+    p = qus_text(p, "-");
+    p = qus_dec(p, qus.status_row);
     *p = 0;
     qus_puts(line, QUS_TEXT_COLOR);
     qus_puts("\n", QUS_TEXT_COLOR);

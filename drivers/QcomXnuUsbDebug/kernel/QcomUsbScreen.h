@@ -9,11 +9,12 @@
 
 /* Draws on the boot framebuffer handed over in boot_args.Video (PE_state.video).
  *
- * This exists because the USB console cannot report anything until the host has opened
- * the port, and because XNU selects its own video console only when Video.v_display is
- * set: the board boots with the text console selected, so without this nothing reaches
- * the panel. Writes go through an uncached ml_io_map() window, so the scanning display
- * sees each character immediately and a hang or panic leaves the log visible on screen.
+ * This exists because the USB console cannot report anything until the host has opened the
+ * port, and because everything printed before the kernel's own console comes up has nowhere
+ * to go. XNU's video console still paints this surface from the top-left even in text mode,
+ * so this console owns the lower half of the panel and one status line at the bottom; both
+ * streams stay readable. Writes go through an uncached ml_io_map() window, so the scanning
+ * display sees each character immediately and a hang or panic leaves the log visible.
  *
  * Safe from any context that may print: no locks, no allocation, no scheduler use.
  * Every entry point is a no-op until qus_screen_init() has mapped a usable surface. */

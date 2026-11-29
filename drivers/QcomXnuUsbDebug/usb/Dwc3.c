@@ -406,7 +406,14 @@ static int pump(struct dwc3 *d)
     /* Keep one bulk-OUT transfer armed. Completed bytes are copied into the
      * finite RX ring by handle_event before this function rearms it. */
     if (!d->active[EP_OUT] && transfer(d, EP_OUT, DWC3_TRBCTL_NORMAL, EP_BUFFER_BYTES)) return -4;
-    if (!d->dtr || d->active[EP_IN]) return 0;
+    /* Do not gate bulk IN on DTR. DTR is a modem-control line the host raises when it opens
+     * the port, and waiting for it made "the host had not opened the port yet" a permanent
+     * reason never to arm a transfer: unless a poll happened after the host opened, a console
+     * that was already holding bytes stayed silent forever. An armed bulk-IN TRB simply stays
+     * pending until the host submits an URB, which is exactly the behaviour wanted here; the
+     * DTR state is still tracked and reported. A bus reset clears active[] and configured, so
+     * this cannot leave a stale armed transfer behind. */
+    if (d->active[EP_IN]) return 0;
     n = d->tx_used < EP_BUFFER_BYTES ? d->tx_used : EP_BUFFER_BYTES;
     if (!n && !d->zlp_pending) return 0;
     for (i = 0; i < n; i++) buffer(d, EP_IN)[i] = d->tx[(d->tx_tail + i) % TX_BYTES];
