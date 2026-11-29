@@ -150,6 +150,13 @@
       "original_sha256": "e2283e9245fbe8602b4ef52ab6071a5da9b3fc576cee98d6b98b712119b394f4",
       "native_symbol": "_ml_set_interrupts_enabled_with_debug",
       "evidence": "On hardware this is the first fileset panic: corecrypto's start routine called through slot 0xfffffe00084450d8 and unixnu_fileset_unmapped reported return address 0xfffffff00ab12dc0's caller 0xfffffff00ab038e0 with x1 0x0. The original function's own references name it: the strings machine_routines_common.c, ml_set_interrupts_enabled_with_debug and 'debug exceptions enabled in kernel mode', i.e. ml_set_interrupts_enabled_with_debug(boolean_t enable, boolean_t __unused debug), and the hardware x1 0x0 matches the unused second argument. The native kernel defines the same routine at 0xfffffff00ad80cf0 with the same shape (mov x22,x0 / mov x21,x1 / bl ml_get_interrupts_enabled / mrs daif / cbz w21 -> cold path). 57 chained-fixup slots across the collection target the original address, so a per-slot binding cannot cover them and the function has to be paired by identity."
+    },
+    {
+      "original": "0xfffffe000b43f330",
+      "original_size": 3280,
+      "original_sha256": "c3d253b0aca96391ea0d42249e08e5e9e72246d6026863498c16ddeeb6926c57",
+      "native_symbol": "_memset",
+      "evidence": "Disassembly identity rather than a string or shape pair: the original and the native _memset open with the same byte-broadcast sequence (and x1,x1,#0xff; mov x3,#0x101010101010101; mul x1,x1,x3; mov x3,x0; cmp x2,#0x40; stp x1,x1,[x0]; align to 16) and then run the same 64-byte-store loop, in 3280 bytes of hand-written copy code that the shape matcher cannot pair. The stubbed-site report lists a corecrypto slot whose target is this function, so without the binding corecrypto start reaches unixnu_fileset_unmapped. Size and hash are the range up to the next LC_FUNCTION_STARTS entry in the pinned kernelcache."
     }
   ],
   "sites": [
