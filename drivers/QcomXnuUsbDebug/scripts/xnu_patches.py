@@ -38,7 +38,12 @@ XNU_PROFILES = {
             'bsd/kern/bsd_init.c',
         ),
     },
-    'darwin25': {
+    # iOS 27 / XNU 12377.121.6. The darwin25 patch set applies here with offsets but is not
+    # source-compatible: printf.c gained the console byte before `disableConsoleOutput` existed as
+    # a declared symbol, and the worker patch's `master_cpu` global is gone (the boot CPU is
+    # ml_get_boot_cpu_number() now). patches/darwin26/ carries those two adaptations and nothing
+    # else; both hunks stay inside `#if XNU_QCOM_USB_DEBUG`.
+    'darwin26': {
         'xnu_version': '12377.121.6',
         'xnu_revision': 'ac9718fb1af618d5ce8678d0dc6e8a58f252216f',
         'translation_units': (

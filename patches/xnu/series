@@ -16,12 +16,16 @@ kernel-stack-shift.patch
 source-storage-runtime.patch
 # USB console, from drivers/QcomXnuUsbDebug (counterpart of the SM8735 profile and of
 # libQcomXnuUsbDebug.a). The patches stay in the module: it is an independent repository whose
-# patch set is pinned per XNU revision (scripts/xnu_patches.py), and darwin25 is the profile that
+# patch set is pinned per XNU revision (scripts/xnu_patches.py), and darwin26 is the profile that
 # matches this board's xnu-12377.121.6. Every hunk is behind `#if XNU_QCOM_USB_DEBUG`, which
 # configs/m2582_defconfig sets, so a kernel built without the archive still links.
 #
 # 0001 tees pe_kprintf/printf/debug and the serial console into the module's ring buffer; 0002
 # starts the polling thread after kminit, which is what actually flushes it to the host -- without
 # a worker the ring buffer fills and nothing is ever transmitted.
-device:drivers/QcomXnuUsbDebug/patches/darwin25/0001-qcom-usb-debug-console.patch
-device:drivers/QcomXnuUsbDebug/patches/darwin25/0002-qcom-usb-debug-worker.patch
+#
+# darwin26 exists because darwin25 (iOS 26) only applies to 12377 with offsets: it reads a
+# `disableConsoleOutput` that this XNU declares in no header, and a `master_cpu` global that is
+# gone (the boot CPU is ml_get_boot_cpu_number()). Two hunks changed; nothing else.
+device:drivers/QcomXnuUsbDebug/patches/darwin26/0001-qcom-usb-debug-console.patch
+device:drivers/QcomXnuUsbDebug/patches/darwin26/0002-qcom-usb-debug-worker.patch

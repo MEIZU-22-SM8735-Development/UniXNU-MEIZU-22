@@ -83,6 +83,16 @@ covered by a model test.
 `tests/test_dwc3.c` pins all three: the reset path now has to account for four
 `ENDTRANSFER` commands (2 × 1 ms settle each), and the stuck-command case expects `-41`.
 
+The patch set has the same property: `darwin25` *applies* to xnu-12377.121.6 with offsets and
+still does not compile there, so the consumer uses `patches/darwin26/` (see §7) — the two
+adaptations were found by compiling all six patched units with their own compile records and the
+board's flags, which is now the check to rerun whenever the patch set or the XNU revision moves:
+
+```sh
+# per unit: the record's own arguments, plus the board's extra flags
+clang @record-args -DXNU_QCOM_USB_DEBUG=1 -I<tree>/scripts/qcom-xnu-usb-debug/include -c <unit>
+```
+
 ## 4. What is not covered by the host checks
 
 - `tests/test_qualify.c` pins SM8550 SID/offset fixtures only. The SM8735 qualifier is
@@ -133,16 +143,29 @@ Everything below is in `UniXNU-MEIZU-22` (board repository), not in this module:
 
 | piece | where |
 | --- | --- |
-| `darwin25` profile (`12377.121.6`, revision `ac9718fb…`) | `scripts/xnu_patches.py` |
+| `darwin26` profile (`12377.121.6`, revision `ac9718fb…`) | `scripts/xnu_patches.py` |
 | `--define DWC3_SKIP_CSFTRST` | `scripts/build.py` (`--define`, repeatable) |
 | archive recipe | `core-overlay/scripts/build-qcom-xnu-usb-debug.py` |
 | archive force-load and `-DXNU_QCOM_USB_DEBUG=1` | `configs/m2582_defconfig` |
-| console tee and worker patches | `patches/xnu/series`, as `device:` references to `patches/darwin25/` |
+| console tee and worker patches | `patches/xnu/series`, as `device:` references to `patches/darwin26/` |
 | public header the patched units include | installed by `scripts/install-core-overlay.sh` to the tree's `scripts/qcom-xnu-usb-debug/include` |
 
 The header cannot be staged by the archive recipe: the kernel's bootstrap pass compiles the six
 patched units before any archive step runs, and the tree's `scripts/` is the only directory that
 exists before the build.
+
+`darwin26` is `darwin25` with two source adaptations, because darwin25 (iOS 26) *applies* to
+12377 with offsets while not being source-compatible:
+
+- `osfmk/kern/printf.c` gained its console byte before `disableConsoleOutput` was a declared
+  symbol — in 12377 the variable is defined in `osfmk/console/serial_console.c` and declared in no
+  header, so the added line now tests `!usb_via_pe_console` alone (the tee semantics the module
+  documents: every console byte reaches USB exactly once).
+- the worker patch's `master_cpu` global no longer exists; the boot CPU comes from
+  `ml_get_boot_cpu_number()`, which the archive already imports.
+
+Evidence for the adaptation: all six patched units compile with their own compile records, the
+board's `XNU_EXTRA_CFLAGS` and `-DXNU_QCOM_USB_DEBUG=1` (see §4).
 
 ## 8. Remaining work before this is called supported
 
