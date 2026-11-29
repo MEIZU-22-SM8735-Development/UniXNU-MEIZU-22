@@ -164,6 +164,7 @@ jobs:
             UniXNU/out/m2582/*/*/payload/payload.img
             UniXNU/out/m2582/*/*/kernel/kernel.macho
             UniXNU/out/m2582/*/*/package.manifest.json
+            UniXNU/out/m2582/*/*/kernel/kernel.json
             uefi-sheng/Build/m2582Pkg/*/FV/SILICIUM_UEFI.fd
 
       - name: Build logs
