@@ -139,6 +139,19 @@ else
     tail -5 "$WORK/flash.log"
 fi
 
+echo '== 5. firmware -> kernel handoff page (touch + battery, both disabled) =='
+# The page is the only contract between the firmware that owns SPI4/PMIC GLINK and the kernel
+# that consumes it, so its layout, CRC range and fail-closed rules are checked here.
+if cc -std=c11 -Wall -Wextra -Werror -I "$DEVICE/drivers/M2582Handoff" \
+      -fsanitize=address,undefined -fno-sanitize-recover=all \
+      "$DEVICE/drivers/M2582Handoff/Test/handoff_test.c" -o "$WORK/handoff_test" 2>"$WORK/handoff.log" \
+   && "$WORK/handoff_test" >> "$WORK/handoff.log" 2>&1; then
+    ok "$(grep -c '^PASS' "$WORK/handoff.log") handoff checks: layout, CRC range, fail-closed"
+else
+    no 'handoff page test failed'
+    tail -5 "$WORK/handoff.log"
+fi
+
 echo
 printf '== summary: %d passed, %d failed ==\n' "$pass" "$fail"
 [ "$fail" = 0 ] || exit 1
