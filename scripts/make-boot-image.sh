@@ -11,7 +11,30 @@
 set -eu
 
 WORKSPACE=$(cd "$(dirname "$0")/.." && pwd)
-STOCK="$WORKSPACE/../Meizu_22_Linux/extracted_20261120_183757/boot.img"
+# The post-processing tools live in the workspace, one level above this repository.
+TOOLS=$WORKSPACE/tools
+if [ ! -f "$TOOLS/fix-text-offset.py" ]; then
+    TOOLS=$(cd "$WORKSPACE/.." && pwd)/tools
+fi
+# The stock image supplies the AVB tail and os_version. It lives in the mainline Linux workspace,
+# which is a sibling of this repository's parent; keep both layouts searchable and allow an
+# explicit override for the day the tree moves.
+STOCK=${STOCK_BOOT:-}
+if [ -z "$STOCK" ]; then
+    # Walk up from this repository until the mainline Linux workspace is a sibling or a parent
+    # level entry; the two checkouts are siblings of this repository, not of its parent only.
+    search=$WORKSPACE
+    while [ -n "$search" ] && [ "$search" != "/" ]; do
+        for candidate in "$search/Meizu_22_Linux" "$search/../Meizu_22_Linux"; do
+            if [ -f "$candidate/extracted_20261120_183757/boot.img" ]; then
+                STOCK="$candidate/extracted_20261120_183757/boot.img"
+                break
+            fi
+        done
+        [ -n "$STOCK" ] && break
+        search=$(dirname "$search")
+    done
+fi
 
 if [ $# -ne 2 ]; then
     printf 'usage: %s <artifact-dir> <output.img>\n' "$0" >&2
@@ -34,8 +57,8 @@ fi
 tmp=$(dirname "$output")/$(basename "$output" .img).to0.img
 mkdir -p "$(dirname "$output")"
 cp "$embedded" "$tmp"
-python3 "$WORKSPACE/tools/fix-text-offset.py" --image "$tmp"
-python3 "$WORKSPACE/tools/graft-avb.py" --stock "$STOCK" --image "$tmp" --output "$output"
+python3 "$TOOLS/fix-text-offset.py" --image "$tmp"
+python3 "$TOOLS/graft-avb.py" --stock "$STOCK" --image "$tmp" --output "$output"
 
 printf '\n%s\n' "ready to flash (boot_b only; boot_a keeps mainline Linux):"
 ls -l "$output"
