@@ -250,7 +250,7 @@ status = "in-progress"
 components = []
 paths = ["scripts/check-*", "scripts/probe-*", "drivers/QcomXnuUsbDebug/**", "docs/**"]
 inputs = ["The firmware now provides its own USB CDC ACM console, so firmware-stage logs no longer depend on the framebuffer or the Advanced Logger QR.", "Mainline Linux exposes a USB CDC ACM console on M2582; the firmware overlay drives the same DWC3 and PHY path."]
-configuration = ["The QcomXnuUsbDebug SM8735 profile passes 38/38 host checks. The iOS 27 kernel configuration still has no USB console enabled, so kernel logs remain unavailable."]
+configuration = ["The QcomXnuUsbDebug SM8735 profile passes 39/39 host checks. The iOS 27 kernel now builds the console tee and the polling worker behind XNU_QCOM_USB_DEBUG, so kernel logs travel over the same CDC ACM link."]
 procedure = ["Record each milestone with a reproducible command and a device observation (host USB log or serial capture); keep the porting record current."]
 findings = [
   "A mainline kernel probe measured the arm64e gate values on this board: PAC is functional (PACDA signs, AUTDA verifies, wrong modifier raises FPAC) while ID_AA64ISAR1_EL1 reports APA=API=0, i.e. Gunyah masks the ID view.",
@@ -260,12 +260,13 @@ findings = [
   "A temporary iface branch vote restored MMIO access on hardware and was released after sampling. The inherited controller reports DWC_usb31 2.00a, device role and DEVCTRLHLT. SID 0x40 matches slot 3 and points to context bank 3 in the first 128 of 138 advertised groups.",
   "Firmware readback found CB3 translation disabled and TTBR0 clear, with no enabled endpoints and no live event buffers. Host tests cover a private eight-page CB3 mapping using the inherited route, including restoration and conflict refusal.",
   "M2582UsbSerialDxe completes the whole USB cold start in firmware and enumerates on hardware as 1209:316d (Meizu 22 XNU Debug, cdc_acm on the host); the banner and an echo were read back over /dev/ttyACM0. Three measured rules made it work: eUSB2 0x50 bit1 must be cleared, DCTL.CSFTRST must never be asserted, and eUSB2 plus QMP both need the RPMh LDOB3 rail.",
-  "The same usb/Dwc3.c now runs in XNU with DWC3_SKIP_CSFTRST, the EP0/EP1 force-end sweep and staged init failure codes. Host model checks pass 38/38; kernel link and enumeration have not been done.",
+  "The same usb/Dwc3.c now runs in XNU with DWC3_SKIP_CSFTRST, the EP0/EP1 force-end sweep and staged init failure codes. The tee and the polling worker are patched into the kernel behind XNU_QCOM_USB_DEBUG; 39/39 host checks pass and the six patched units compile against xnu-12377.121.6. Kernel link and enumeration are still unverified.",
+  "KDP is compiled into this kernel (mach_kdp, kdp_serial, kdp_udp, CONFIG_SERIAL_KDP=1) but has no transport on M2582: the serial path needs gPESF, which only Apple UART drivers fill, and the UDP path needs a NIC driver that calls kdp_register_send_receive. The plan is a USB transport in this module plus a UDP 41139 to /dev/ttyACM0 bridge, sequenced after the console is verified on hardware.",
 ]
-completion = ["Capture XNU boot and panic text over the host ACM device with the matching image revision."]
-limits = ["The firmware console is verified; the kernel-side mapping, CB3 translation and enumeration are not.", "eUSB2, QMP and the controller cold start are firmware-owned on this board, so the kernel path fails instead of retrying cold start if the handoff regresses."]
-next_action = ["Add libQcomXnuUsbDebug.a, the console tee patch and -D DWC3_SKIP_CSFTRST to the m2582_defconfig build, then verify enumeration from XNU on hardware."]
-evidence = ["docs/progress/2026-11-28-PAC探针.md", "docs/progress/2026-11-29-USB冷启动打通.md"]
+completion = ["Capture XNU boot and panic text over the host ACM device with the matching image revision, then bring up KDP on the same link and use it to locate the S4 unmapped call."]
+limits = ["The firmware console is verified; the kernel-side mapping, CB3 translation and enumeration are not.", "eUSB2, QMP and the controller cold start are firmware-owned on this board, so the kernel path fails instead of retrying cold start if the handoff regresses.", "KDP shares the CDC ACM bulk endpoints with the console, so it is opt-in per boot and debugging excludes a concurrent console reader."]
+next_action = ["Flash the CI image to boot_b and confirm XNU enumerates as 1209:316d, then implement the KDP USB transport (module send/receive plus a host UDP bridge)."]
+evidence = ["docs/progress/2026-11-28-PAC探针.md", "docs/progress/2026-11-29-USB冷启动打通.md", "docs/progress/2026-11-29-USB控制台接入XNU与KDP计划交接.md"]
 
 [platform_seed]
 # The payload carries /chosen/unique-chip-id, read by the original Apple security components, so it
