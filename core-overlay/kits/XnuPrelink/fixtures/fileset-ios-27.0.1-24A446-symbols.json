@@ -152,16 +152,16 @@
       "evidence": "On hardware this is the first fileset panic: corecrypto's start routine called through slot 0xfffffe00084450d8 and unixnu_fileset_unmapped reported return address 0xfffffff00ab12dc0's caller 0xfffffff00ab038e0 with x1 0x0. The original function's own references name it: the strings machine_routines_common.c, ml_set_interrupts_enabled_with_debug and 'debug exceptions enabled in kernel mode', i.e. ml_set_interrupts_enabled_with_debug(boolean_t enable, boolean_t __unused debug), and the hardware x1 0x0 matches the unused second argument. The native kernel defines the same routine at 0xfffffff00ad80cf0 with the same shape (mov x22,x0 / mov x21,x1 / bl ml_get_interrupts_enabled / mrs daif / cbz w21 -> cold path). 57 chained-fixup slots across the collection target the original address, so a per-slot binding cannot cover them and the function has to be paired by identity."
     }
   ],
-  "data": [
+  "sites": [
     {
-      "original": "0xfffffe0008445150",
+      "site": "0xfffffe0008445150",
       "native_symbol": "_pmap_claim_reserved_ppl_page",
-      "evidence": "The only chained-fixup slot in the collection whose target is the original pmap_claim_reserved_ppl_page (0xfffffe000b4344e4), found by scanning cache.fixups(). The original function is a panic stub (osfmk/arm/pmap/pmap.c: the unsupported platform variant), and the native kernel defines the same function as an 8/12-byte stub returning NULL; the shape matcher cannot pair two stubs that small, so without this binding the call reaches unixnu_fileset_unmapped. Both sides are 'PPL unsupported', so binding keeps the call on equivalent semantics."
+      "evidence": "The only chained-fixup slot in the collection whose target is the original pmap_claim_reserved_ppl_page (0xfffffe000b4344e4), found by scanning cache.fixups(). The original is the SPTM 'function not supported in this environment' panic stub (osfmk/arm64/sptm/pmap/pmap.c:12848); the native build has the non-SPTM variant, an 8-byte stub returning NULL (osfmk/arm/pmap/pmap.c:13046). The callers test the result, and on Apple hardware the same call would panic, so this path is not expected to be taken: binding it keeps the slot off unixnu_fileset_unmapped instead of making the call equivalent."
     },
     {
-      "original": "0xfffffe0008445158",
+      "site": "0xfffffe0008445158",
       "native_symbol": "_pmap_free_reserved_ppl_page",
-      "evidence": "Same scan: the single slot whose target is the original pmap_free_reserved_ppl_page (0xfffffe000b43451c), also a panic stub natively reduced to an empty stub. Unpaired for the same reason as the claim function, so it needs the same reviewed binding; ignoring a page that no PPL ever reserved is what the stub does on both sides."
+      "evidence": "Same scan: the only slot whose target is the original pmap_free_reserved_ppl_page (0xfffffe000b43451c), also the SPTM panic stub natively reduced to an empty stub (osfmk/arm/pmap/pmap.c:13054). Unpaired by the shape matcher because both sides are too small, so it needs the same reviewed site binding."
     }
   ]
 }

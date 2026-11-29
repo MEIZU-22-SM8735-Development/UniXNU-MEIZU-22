@@ -68,6 +68,33 @@ fi
 
 for fixture in "$HERE"/core-overlay/kits/XnuPrelink/fixtures/fileset-*-symbols.json; do
   [ -f "$fixture" ] || continue
+  # A fixture entry stored under a key the matcher does not read is silently ignored: the
+  # binding never happens, the address still panics at runtime, and nothing in the build says
+  # so. That happened with the pmap PPL stubs, which sat under "sites" while an editor changed
+  # them to "data" (reviewed_data() keys by target, rebind() looks up the site). Check the
+  # shape of every entry before installing it.
+  python3 - "$fixture" <<'PY' || exit 1
+import json, sys
+path = sys.argv[1]
+record = json.load(open(path))
+allowed = {'inputs', 'functions', 'sites', 'data'}
+unknown = set(record) - allowed
+if unknown:
+    sys.exit(f'{path}: unsupported fixture keys {sorted(unknown)}; the matcher only reads {sorted(allowed)}')
+inputs = record.get('inputs') or {}
+for field in ('kernelcache_sha256', 'entry'):
+    if not inputs.get(field):
+        sys.exit(f'{path}: inputs.{field} is missing')
+for section, fields in (('functions', ('original', 'original_size', 'original_sha256', 'native_symbol', 'evidence')),
+                        ('sites', ('site', 'native_symbol', 'evidence')),
+                        ('data', ('original', 'native_symbol', 'evidence'))):
+    for index, entry in enumerate(record.get(section, [])):
+        for field in fields:
+            if not entry.get(field):
+                sys.exit(f'{path}: {section}[{index}] has no {field} (it would be skipped silently)')
+print(f'{path}: {len(record.get("functions", []))} functions, '
+      f'{len(record.get("sites", []))} sites, {len(record.get("data", []))} data')
+PY
   cp -a "$fixture" "$CORE/kits/XnuPrelink/fixtures/"
   echo "fixture $(basename "$fixture"): installed"
 done
