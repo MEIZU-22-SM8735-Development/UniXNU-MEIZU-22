@@ -53,5 +53,7 @@
 #define QUD_QSCRATCH_VBUS_MASK ((1u << 20) | (1u << 28))
 
 #define QUD_PSCI_SMC_RESET 0
+/* The M2582 kernel has no board-specific boot_progress_persist hook. */
+#define QUD_CONSOLE_PROGRESS 1
 
 #endif
