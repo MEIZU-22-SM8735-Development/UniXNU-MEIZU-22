@@ -6,6 +6,7 @@
 #include "QcomUsbBuffer.h"
 #include "QcomUsbControl.h"
 #include "QcomUsbKdp.h"
+#include "QcomUsbScreen.h"
 #include "QcomUsbScreenshot.h"
 #include "../usb/Dwc3.h"
 #include "../soc/QcomUsbQualify.h"
@@ -275,6 +276,91 @@ static char *append_hex(char *to, uint64_t value)
     for (; shift >= 0; shift -= 4) *to++ = digits[(value >> shift) & 0xfu];
     return to;
 }
+/* The screen console exists because the transport can only speak once the host has opened
+ * the port, and a hang before that leaves nothing to read. Everything printed here is also
+ * the record a photo captures after the board stops. */
+static uint32_t screen_events;
+static uint64_t screen_status_at;
+static void screen_log(const char *text, size_t bytes)
+{
+    qus_screen_write(text, bytes);
+}
+static void screen_line(char *text, char *end)
+{
+    *end = 0;
+    screen_log(text, (size_t)(end - text));
+}
+static void screen_trace(enum dwc3_trace event, uint32_t a, uint32_t b)
+{
+    char line[112], *p = line;
+    /* Enumeration is a few dozen requests; a driver that keeps issuing them must not
+     * flood the panel afterwards. */
+    if (screen_events >= 256u) return;
+    screen_events++;
+    switch (event) {
+    case DWC3_TRACE_SETUP:
+        p = append_text(p, "setup rt="); p = append_hex(p, (a >> 24) & 0xffu);
+        p = append_text(p, " rq="); p = append_hex(p, (a >> 16) & 0xffu);
+        p = append_text(p, " v="); p = append_hex(p, a & 0xffffu);
+        p = append_text(p, " i="); p = append_hex(p, (b >> 16) & 0xffffu);
+        p = append_text(p, " l="); p = append_hex(p, b & 0xffffu);
+        break;
+    case DWC3_TRACE_READY:
+        p = append_text(p, "ready cfg="); p = append_decimal(p, a);
+        p = append_text(p, " dtr="); p = append_decimal(p, b);
+        break;
+    case DWC3_TRACE_DEVICE_EVENT:
+        p = append_text(p, "device event="); p = append_hex(p, a);
+        p = append_text(p, " dsts="); p = append_hex(p, b);
+        break;
+    case DWC3_TRACE_UNSUPPORTED:
+        p = append_text(p, "unsupported a="); p = append_hex(p, a);
+        p = append_text(p, " b="); p = append_hex(p, b);
+        break;
+    case DWC3_TRACE_BAD_EVENT:
+    case DWC3_TRACE_TIMEOUT:
+        p = append_text(p, "fault trace="); p = append_decimal(p, (uint64_t)event);
+        p = append_text(p, " a="); p = append_hex(p, a);
+        p = append_text(p, " b="); p = append_hex(p, b);
+        break;
+    default:
+        return;
+    }
+    p = append_text(p, "\n");
+    screen_line(line, p);
+}
+/* One line that answers "did the transport ever become able to speak", drawn in place at
+ * the bottom of the panel. Only call while DWC3 is owned: it reads registers. */
+static void screen_status(void)
+{
+    char line[192], *p = line;
+    struct dwc3_snapshot snap;
+    p = append_text(p, "ph="); p = append_decimal(p, native.status.phase);
+    p = append_text(p, " poll="); p = append_decimal(p, native.status.poll_calls);
+    p = append_text(p, " ev="); p = append_decimal(p, native.status.last_poll_events);
+    if (native.core_initialized) {
+        snap.events = snap.commands = snap.last_event = snap.event_offset = 0;
+        snap.snpsid = snap.gctl = snap.dcfg = snap.dctl = snap.dsts = 0;
+        snap.event_count = snap.enabled_endpoints = snap.configured = snap.dtr = 0;
+        snap.queued = snap.active_endpoints = snap.rx_pending = snap.rx_generation = 0;
+        snap.rx_overflow = 0;
+        snap.failed = 0;
+        dwc3_snapshot(native.core, &snap);
+        p = append_text(p, " cfg="); p = append_decimal(p, snap.configured);
+        p = append_text(p, " dtr="); p = append_decimal(p, snap.dtr);
+        p = append_text(p, " q="); p = append_decimal(p, snap.queued);
+        p = append_text(p, " act="); p = append_decimal(p, snap.active_endpoints);
+        p = append_text(p, " en="); p = append_decimal(p, snap.enabled_endpoints);
+        p = append_text(p, " dsts="); p = append_hex(p, snap.dsts);
+    }
+    p = append_text(p, " buf="); p = append_decimal(p, native.status.buffer_pending);
+    p = append_text(p, " drop="); p = append_decimal(p, native.status.dropped);
+    p = append_text(p, " tr="); p = append_decimal(p, native.status.traces);
+    p = append_text(p, " a="); p = append_hex(p, native.status.trace_a);
+    p = append_text(p, " b="); p = append_hex(p, native.status.trace_b);
+    *p = 0;
+    qus_screen_status(line);
+}
 /* Small in-band accounting records use no printf/console recursion. */
 static size_t loss_record(char *text, int final)
 {
@@ -522,6 +608,7 @@ static void core_trace(void *cookie, enum dwc3_trace event, uint32_t a, uint32_t
     native.status.last_trace = (uint32_t)event;
     native.status.trace_a = a; native.status.trace_b = b;
     native.status.traces++;
+    screen_trace(event, a, b);
 }
 static int halt_inherited(void)
 {
@@ -682,6 +769,15 @@ int qcom_usb_debug_init(void)
         QUD_USB_VID, QUD_USB_PID, "UniXNU", QUD_USB_PRODUCT, QUD_USB_SERIAL
     };
     if (native.status.phase == QCOM_USB_DEBUG_NOT_INITIALIZED) {
+        /* The panel comes up before the transport on purpose: everything below can fail in
+         * a way that leaves USB unable to speak, and this is the only channel that reports
+         * that failure without a cooperating host. */
+        qus_screen_init();
+        if (qus_screen_ready()) {
+            static const char header[] = "\nM2582 XNU screen console\n";
+            qus_screen_write(header, sizeof(header) - 1);
+            qus_screen_report();
+        }
         int diagnostic = 0;
         if (QUD_PSCI_SMC_RESET &&
             PE_parse_boot_argn("qcom-usb-diag", &diagnostic, sizeof(diagnostic)) &&
@@ -874,6 +970,7 @@ int qcom_usb_debug_init(void)
      * This is bounded without installing an asynchronous worker or IRQ. */
     {
         uint64_t start = counter();
+        uint64_t status_at = start;
         unsigned int attempts = 50000u;
         while (attempts-- && counter() - start < frequency * 5u) {
             int events;
@@ -887,11 +984,25 @@ int qcom_usb_debug_init(void)
                 (void)restore_after_failure(); ret = 0; goto out;
             }
             if (native.status.poll_calls == 1u) diag_checkpoint(QCOM_USB_DEBUG_DIAG_FIRST_POLL);
+            /* Live proof that the loop is still running, and what the host has done to the
+             * device so far: a frozen line and a still-updating one mean different things. */
+            if (counter() - status_at >= frequency / 4u) {
+                status_at = counter();
+                screen_status();
+            }
             if (dwc3_ready(native.core)) break;
             delay_us(0, 100);
         }
     }
     usb_diag_polling = 0;
+    {
+        char line[96], *p = line;
+        p = append_text(p, "enum done ready=");
+        p = append_decimal(p, dwc3_ready(native.core) ? 1u : 0u);
+        p = append_text(p, " polls="); p = append_decimal(p, native.status.poll_calls);
+        p = append_text(p, "\n");
+        screen_line(line, p);
+    }
     if (usb_diag_mode >= 201u && usb_diag_mode <= 203u) diag_reset(12);
     diag_checkpoint(QCOM_USB_DEBUG_DIAG_ENUM_DONE);
     native.status.phase = QCOM_USB_DEBUG_ACTIVE;
@@ -899,6 +1010,11 @@ int qcom_usb_debug_init(void)
      * skipped by boot-progress or by an early return, and a lost KDP registration is invisible. */
     (void)qcom_usb_debug_kdp_start_owned();
     report_progress("QCOM USB ACTIVE (CDC-ACM started)", 0xff00ff88u);
+    {
+        static const char active[] = "QCOM USB ACTIVE (CDC-ACM started)\n";
+        screen_log(active, sizeof(active) - 1);
+        screen_status();
+    }
     ret = 1;
 out:
     buffer_status_owned();
@@ -917,6 +1033,11 @@ static int poll_owned(void)
     ret = dwc3_poll(native.core, 1);
     native.status.poll_calls++;
     native.status.last_poll_events = ret < 0 ? 0u : (uint32_t)ret;
+    if (native.status.counter_frequency &&
+        counter() - screen_status_at >= native.status.counter_frequency) {
+        screen_status_at = counter();
+        screen_status();
+    }
     buffer_status_owned();
     if (ret < 0 || native.status.io_failed) {
         native.status.core_result = ret;
@@ -1301,6 +1422,9 @@ size_t qcom_usb_debug_write(const void *bytes, size_t count)
 {
     uint64_t flags;
     size_t accepted = 0;
+    /* Draw first: this is the kernel console for the whole boot, whether or not the
+     * transport below ever becomes usable. */
+    qus_screen_write(bytes, count);
     if (!bytes || !count || native.status.phase == QCOM_USB_DEBUG_DISABLED ||
         native.status.phase == QCOM_USB_DEBUG_STOPPED) return 0;
     accepted = backlog_write(bytes, count);

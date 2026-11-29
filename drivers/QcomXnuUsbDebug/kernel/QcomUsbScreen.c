@@ -1,0 +1,190 @@
+/* SPDX-License-Identifier: MIT
+ * Framebuffer text console for the boot phase that has no display driver.
+ *
+ * The surface is the firmware's boot framebuffer: boot_args.Video carries it, and XNU
+ * copies that into PE_state.video during PE_init_platform(). The board boots with
+ * Video.v_display == 0, so XNU picks its text console and never writes to the panel
+ * itself; drawing here therefore cannot collide with a kernel console. The mapping is
+ * uncached (ml_io_map), which is what makes the log survive a hang: no flush is needed
+ * for the scanning display to show it.
+ */
+#include "QcomUsbScreen.h"
+#include "QcomUsbScreenFont.h"
+#include <machine/machine_routines.h>
+#include <pexpert/pexpert.h>
+
+#define QUS_TEXT_COLOR   0x00d6d6d6u
+#define QUS_STATUS_COLOR 0x00ffd24du
+#define QUS_BG_COLOR     0x00000000u
+/* A failed map means boot_args.Video was not populated yet; the handoff can land after
+ * the first console writes, so retry a few times instead of giving up for good. */
+#define QUS_INIT_ATTEMPTS 64
+
+static struct {
+    volatile uint32_t *pixels;
+    uint32_t stride;
+    uint32_t width;
+    uint32_t height;
+    uint32_t cols;
+    uint32_t text_rows;   /* rows above the status line */
+    uint32_t status_row;
+    uint32_t x;
+    uint32_t y;
+    uint32_t attempts;
+    int ready;
+} qus;
+
+static void qus_fill(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t color)
+{
+    uint32_t row;
+    if (!qus.ready || x >= qus.width || y >= qus.height) return;
+    for (row = 0; row < h && y + row < qus.height; row++) {
+        volatile uint32_t *line = qus.pixels + (size_t)(y + row) * qus.stride + x;
+        uint32_t limit = qus.width - x;
+        uint32_t count = w < limit ? w : limit;
+        for (uint32_t i = 0; i < count; i++) line[i] = color;
+    }
+}
+static void qus_cell(uint32_t col, uint32_t row, char ch, uint32_t color)
+{
+    const uint8_t *glyph = 0;
+    uint32_t x0 = col * QUS_GLYPH_WIDTH;
+    uint32_t y0 = row * QUS_GLYPH_HEIGHT;
+    if (x0 + QUS_GLYPH_WIDTH > qus.width || y0 + QUS_GLYPH_HEIGHT > qus.height) return;
+    if (ch >= 0x20 && ch <= 0x7e) glyph = qus_font_glyphs[ch - 0x20];
+    for (uint32_t r = 0; r < QUS_GLYPH_HEIGHT; r++) {
+        volatile uint32_t *line = qus.pixels + (size_t)(y0 + r) * qus.stride + x0;
+        uint8_t bits = glyph ? glyph[r] : 0;
+        for (uint32_t c = 0; c < QUS_GLYPH_WIDTH; c++)
+            line[c] = (bits & (0x80u >> c)) ? color : QUS_BG_COLOR;
+    }
+}
+static void qus_clear_text(void)
+{
+    qus_fill(0, 0, qus.width, qus.text_rows * QUS_GLYPH_HEIGHT, QUS_BG_COLOR);
+    qus.x = 0;
+    qus.y = 0;
+}
+static void qus_newline(void)
+{
+    qus.x = 0;
+    if (++qus.y >= qus.text_rows) qus_clear_text();
+}
+/* No scroll: the panel is 140 text rows tall and copying the surface is far more
+ * expensive than clearing it on the rare wrap. Recent output is what matters. */
+static void qus_putc(char ch, uint32_t color)
+{
+    if (ch == '\n') { qus_newline(); return; }
+    if (ch == '\r') { qus.x = 0; return; }
+    if (ch < 0x20 || ch > 0x7e) return;
+    qus_cell(qus.x, qus.y, ch, color);
+    if (++qus.x >= qus.cols) qus_newline();
+}
+static void qus_puts(const char *text, uint32_t color)
+{
+    while (*text) qus_putc(*text++, color);
+}
+static char *qus_text(char *to, const char *text)
+{
+    while (*text) *to++ = *text++;
+    return to;
+}
+static char *qus_dec(char *to, uint64_t value)
+{
+    char digits[24];
+    uint32_t n = 0;
+    do { digits[n++] = (char)('0' + (uint32_t)(value % 10u)); value /= 10u; } while (value);
+    while (n) *to++ = digits[--n];
+    return to;
+}
+static char *qus_hex(char *to, uint64_t value)
+{
+    static const char digits[16] = "0123456789abcdef";
+    int shift;
+    for (shift = 60; shift > 0 && !((value >> shift) & 0xfu); shift -= 4) { }
+    for (; shift >= 0; shift -= 4) *to++ = digits[(value >> shift) & 0xfu];
+    return to;
+}
+
+void qus_screen_init(void)
+{
+    uint64_t base = 0, row_bytes = 0, width = 0, height = 0;
+    vm_offset_t mapped;
+    if (qus.ready) return;
+    base = (uint64_t)PE_state.video.v_baseAddr;
+    /* The handoff fills PE_state.video from boot_args during PE_init_platform(), which can
+     * land after the first console writes. Waiting without consuming an attempt is what lets
+     * a later write take the surface instead of the panel staying dark for the whole boot. */
+    if (!base) return;
+    if (qus.attempts >= QUS_INIT_ATTEMPTS) return;
+    qus.attempts++;
+    row_bytes = (uint64_t)PE_state.video.v_rowBytes;
+    width = (uint64_t)PE_state.video.v_width;
+    height = (uint64_t)PE_state.video.v_height;
+    /* No handoff yet, or a surface the font cannot tile. */
+    if ((base & 3u) || !row_bytes || width < QUS_GLYPH_WIDTH ||
+        height < 2u * QUS_GLYPH_HEIGHT || row_bytes < width * 4u) return;
+    if (row_bytes > 0xffffffffu || row_bytes * height > (uint64_t)0x40000000u) return;
+    mapped = ml_io_map((vm_offset_t)base, (vm_size_t)(row_bytes * height));
+    if (!mapped) return;
+    qus.pixels = (volatile uint32_t *)(uintptr_t)mapped;
+    qus.stride = (uint32_t)(row_bytes / 4u);
+    qus.width = (uint32_t)width;
+    qus.height = (uint32_t)height;
+    qus.cols = qus.width / QUS_GLYPH_WIDTH;
+    qus.status_row = qus.height / QUS_GLYPH_HEIGHT - 1u;
+    qus.text_rows = qus.status_row;
+    qus.x = 0;
+    qus.y = 0;
+    qus.ready = 1;
+    qus_clear_text();
+    qus_fill(0, qus.status_row * QUS_GLYPH_HEIGHT, qus.width,
+             qus.height - qus.status_row * QUS_GLYPH_HEIGHT, QUS_BG_COLOR);
+}
+
+int qus_screen_ready(void)
+{
+    return qus.ready;
+}
+
+void qus_screen_write(const void *bytes, size_t count)
+{
+    const char *text = bytes;
+    if (!qus.ready) {
+        qus_screen_init();
+        if (!qus.ready) return;
+    }
+    while (count--) qus_putc(*text++, QUS_TEXT_COLOR);
+}
+
+void qus_screen_status(const char *line)
+{
+    uint32_t y0;
+    if (!qus.ready) return;
+    y0 = qus.status_row * QUS_GLYPH_HEIGHT;
+    qus_fill(0, y0, qus.width, qus.height - y0, QUS_BG_COLOR);
+    for (uint32_t col = 0; line[col] && col < qus.cols; col++)
+        qus_cell(col, qus.status_row, line[col], QUS_STATUS_COLOR);
+}
+
+void qus_screen_report(void)
+{
+    char line[160];
+    char *p = line;
+    if (!qus.ready) { qus_screen_init(); if (!qus.ready) return; }
+    p = qus_text(p, "screen fb=");
+    p = qus_hex(p, (uint64_t)(uintptr_t)PE_state.video.v_baseAddr);
+    p = qus_text(p, " str=");
+    p = qus_dec(p, qus.stride);
+    p = qus_text(p, " px=");
+    p = qus_dec(p, qus.width);
+    p = qus_text(p, "x");
+    p = qus_dec(p, qus.height);
+    p = qus_text(p, " cell=");
+    p = qus_dec(p, qus.cols);
+    p = qus_text(p, "x");
+    p = qus_dec(p, qus.text_rows);
+    *p = 0;
+    qus_puts(line, QUS_TEXT_COLOR);
+    qus_puts("\n", QUS_TEXT_COLOR);
+}

@@ -12,6 +12,7 @@ import subprocess
 
 ROOT = Path(__file__).resolve().parents[1]
 UNITS = ('kernel/QcomXnuUsbDebug.c', 'kernel/QcomUsbScreenshot.c',
+         'kernel/QcomUsbScreen.c',
          'usb/Dwc3.c', 'soc/QcomUsbQualify.c',
          'soc/QcomUsbDmaDomain.c')
 
@@ -174,7 +175,11 @@ def main():
                    '_ml_get_cpu_count', '_ml_get_boot_cpu_number',
                    '_ml_io_map', '_ml_static_vtop', '___stack_chk_guard', '___stack_chk_fail',
                    '_bzero', '_memcpy', '_memset', '_console_write_unbuffered',
-                   '_boot_progress_persist'}
+                   '_boot_progress_persist',
+                   # PE_state.video is the kernel's own copy of boot_args.Video: the screen
+                   # console draws on the surface the firmware handed over, so it must read the
+                   # geometry XNU recorded instead of duplicating board constants.
+                   '_PE_state'}
         if bare_external - allowed:
             raise RuntimeError('unexpected XNU imports: ' + str(sorted(bare_external - allowed)))
         required = {'_qcom_usb_debug_' + s for s in
