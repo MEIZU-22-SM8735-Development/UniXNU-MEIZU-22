@@ -6,7 +6,7 @@ The module is an independent repository vendored at drivers/QcomXnuUsbDebug. Its
 scripts/build.py already performs the build, the import/export audit and the
 evidence report; this recipe only supplies the three things the kernel build knows
 and the module cannot: the compile record of the selected XNU, the SoC profile of
-this board, and the one documented build define (DWC3_SKIP_CSFTRST).
+this board, and the board's build defines.
 
 Staging, because a defconfig may only name paths inside the build tree:
 
@@ -34,6 +34,10 @@ ROOT = Path(__file__).resolve().parents[1]
 OBJECTS = Path('build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837')
 RECORD = Path('pexpert/DEVELOPMENT/pe_kprintf.o.json')
 MODULE = Path('drivers/QcomXnuUsbDebug')
+# The iOS 27 fileset has 256 KiB of __DATA headroom after the S4 kernel.
+# Keep the early log and DMA buffers in that window and defer screenshot storage.
+BOARD_DEFINES = ['DWC3_SKIP_CSFTRST', 'SOC_USB_LOG_BUFFER_BYTES=131072',
+                 'QUD_SCREENSHOT_MAX_BYTES=0']
 
 
 def tool(*names):
@@ -56,8 +60,8 @@ def main():
     parser.add_argument('--device', type=Path)
     parser.add_argument('--soc', default='soc/Sm8735.h',
                         help='SoC profile, relative to the module; this board uses Sm8735.h')
-    parser.add_argument('--define', action='append', default=['DWC3_SKIP_CSFTRST'],
-                        help='build define for every unit; default is the M2582 controller fix')
+    parser.add_argument('--define', action='append', default=BOARD_DEFINES,
+                        help='extra build define for every unit (repeatable)')
     args = parser.parse_args()
     tree = args.tree.resolve()
     # The archive steps run with the build tree as cwd; this repository is not assembled

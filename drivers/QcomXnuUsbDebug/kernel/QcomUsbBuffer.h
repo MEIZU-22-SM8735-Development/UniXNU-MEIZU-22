@@ -9,7 +9,9 @@
  * A recursive/competing producer returns immediately and counts lost bytes.
  * Preserve oldest bytes: an unavailable host must not overwrite early panic
  * or startup evidence. Finite capacity is reported, never called lossless. */
+#ifndef SOC_USB_LOG_BUFFER_BYTES
 #define SOC_USB_LOG_BUFFER_BYTES (4u * 1024u * 1024u)
+#endif
 #define SOC_USB_LOG_WRITE_BUDGET 16384u
 #define SOC_USB_LOG_DRAIN_BUDGET 4096u
 struct soc_usb_buffer {

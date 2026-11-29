@@ -3,6 +3,7 @@
 #define QCOM_USB_SCREENSHOT_H
 #include <stddef.h>
 #include <stdint.h>
+/* Set to zero to disable screenshot capture. */
 #ifndef QUD_SCREENSHOT_MAX_BYTES
 #define QUD_SCREENSHOT_MAX_BYTES (16u * 1024u * 1024u)
 #endif

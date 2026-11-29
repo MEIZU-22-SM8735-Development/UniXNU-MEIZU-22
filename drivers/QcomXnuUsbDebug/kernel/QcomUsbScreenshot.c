@@ -2,7 +2,7 @@
 #include "QcomUsbScreenshot.h"
 #include "QcomUsbControl.h"
 
-static uint8_t pixels[QUD_SCREENSHOT_MAX_BYTES];
+static uint8_t pixels[QUD_SCREENSHOT_MAX_BYTES ? QUD_SCREENSHOT_MAX_BYTES : 1u];
 static unsigned provider_state;
 static qcom_usb_screenshot_capture provider;
 static void *provider_cookie;
@@ -20,7 +20,7 @@ static int dimensions(uint32_t w, uint32_t h)
 int qcom_usb_debug_register_screenshot(qcom_usb_screenshot_capture capture, void *cookie)
 {
     unsigned expected = 0;
-    if (!capture || !__atomic_compare_exchange_n(&provider_state, &expected, 1u,
+    if (!QUD_SCREENSHOT_MAX_BYTES || !capture || !__atomic_compare_exchange_n(&provider_state, &expected, 1u,
         0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return 0;
     provider = capture; provider_cookie = cookie;
     __atomic_store_n(&provider_state, 2u, __ATOMIC_RELEASE);
@@ -74,7 +74,8 @@ int qcom_usb_shot_capture(uint32_t frame)
 {
     uint32_t w = 0, h = 0, at = 0, encoded = 0;
     qcom_usb_shot_cancel();
-    if (__atomic_load_n(&provider_state, __ATOMIC_ACQUIRE) != 2u) return -1;
+    if (!QUD_SCREENSHOT_MAX_BYTES ||
+        __atomic_load_n(&provider_state, __ATOMIC_ACQUIRE) != 2u) return -1;
     if (!provider(provider_cookie, pixels, sizeof(pixels), &w, &h) || !dimensions(w, h)) return -2;
     image.width = w; image.height = h; image.bytes = w * h * 3;
     image.frame = frame; image.crc32 = sxnu_control_crc32(pixels, image.bytes);
