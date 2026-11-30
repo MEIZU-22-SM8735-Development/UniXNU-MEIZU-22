@@ -149,6 +149,7 @@ def main():
         if entries > (end - start - 24) // 24 or end - start != 24 + entries * 24:
             raise SystemExit(f'bundle module {index} has inconsistent entry count')
 
+    args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_bytes(bundle)
     print(f'bundle: {len(bundle)} bytes, sha256 {hashlib.sha256(bundle).hexdigest()}')
 
