@@ -26,6 +26,7 @@ from unixnu.util import tool
 import shutil
 import struct
 import subprocess
+import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -294,6 +295,11 @@ OSDefineOperatorMethods(IOBlockStorageDevice)
         record = (bsd if source.name in bsd_sources else c) if source.suffix == '.c' else cpp
         output = out / (source.stem + '.o')
         command = build.compile_command(record, source, output, includes, flags)
+        if sys.platform == 'linux':
+            # Linux's XNU toolchain injects its own Darwin deployment target.
+            # Drop the OS-profile minimum copied from the compile record.
+            command = [arg for arg in command
+                       if not arg.startswith(('-mios-version-min=', '-miphoneos-version-min='))]
         if source == base:
             command.append('-Wno-error')
         result = subprocess.run(command, cwd=record['directory'], text=True,

@@ -1236,8 +1236,13 @@ static IOBufferMemoryDescriptor *hostContiguous (uint32_t bytes, IOOptionBits ca
     dma->release ();
     return nullptr;
   }
-  bzero (*virt, bytes);
-  cacheCivac (*virt, bytes);
+  if (cache == 0) {
+    bzero (*virt, bytes);
+    cacheCivac (*virt, bytes);
+  } else {
+    zero32 (*virt, bytes);
+    __asm__ volatile ("dsb sy" ::: "memory");
+  }
   return dma;
 }
 
