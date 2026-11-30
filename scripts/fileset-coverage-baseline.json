@@ -1,398 +1,70 @@
 {
   "stubbed": {
-    "0xfffffe000ab84518": [
-      "AppleARMWatchdogTimer",
-      "AppleM2ScalerCSCDriver",
-      "ApplePMGR",
-      "IODARTFamily",
-      "IOHIDFamily",
-      "IOMobileGraphicsFamily",
-      "apfs"
-    ],
-    "0xfffffe000ab8c41c": [
-      "AppleARMPlatform"
-    ],
-    "0xfffffe000abdb83c": [
-      "apfs"
-    ],
     "0xfffffe000abe3ffc": [
-      "AppleARMWatchdogTimer"
+      "com.apple.driver.AppleARMWatchdogTimer"
     ],
     "0xfffffe000abfc1b8": [
-      "AppleARMPlatform",
-      "IODARTFamily"
+      "com.apple.driver.AppleARMPlatform",
+      "com.apple.driver.IODARTFamily"
     ],
     "0xfffffe000abfdf74": [
-      "ApplePMGR"
+      "com.apple.driver.ApplePMGR"
     ],
     "0xfffffe000abfe260": [
-      "ApplePMGR"
-    ],
-    "0xfffffe000ac04b74": [
-      "apfs"
-    ],
-    "0xfffffe000ac10874": [
-      "sandbox"
-    ],
-    "0xfffffe000ac1f668": [
-      "CoreAnalyticsFamily",
-      "IOGPUFamily",
-      "IOHIDFamily",
-      "IOReportFamily",
-      "IOSurface"
-    ],
-    "0xfffffe000ac24168": [
-      "AppleM2ScalerCSCDriver",
-      "IOAVFamily",
-      "IOHDCPFamily",
-      "apfs",
-      "sandbox"
+      "com.apple.driver.ApplePMGR"
     ],
     "0xfffffe000ac24ef4": [
-      "IOGPUFamily"
-    ],
-    "0xfffffe000ac4bd40": [
-      "IOHIDFamily"
-    ],
-    "0xfffffe000ac4d0fc": [
-      "apfs"
+      "com.apple.iokit.IOGPUFamily"
     ],
     "0xfffffe000ac914d8": [
-      "IOGPUFamily",
-      "IOSurface"
-    ],
-    "0xfffffe000ac944cc": [
-      "AppleMobileFileIntegrity"
-    ],
-    "0xfffffe000aca0374": [
-      "AppleMobileFileIntegrity"
-    ],
-    "0xfffffe000aca4eb0": [
-      "IOGPUFamily"
+      "com.apple.iokit.IOGPUFamily",
+      "com.apple.iokit.IOSurface"
     ],
     "0xfffffe000ad4daf8": [
-      "AppleARMPlatform"
+      "com.apple.driver.AppleARMPlatform"
     ],
     "0xfffffe000ad4dff4": [
-      "ApplePMGR"
-    ],
-    "0xfffffe000ad4ed54": [
-      "AppleARMWatchdogTimer"
-    ],
-    "0xfffffe000ad4eda8": [
-      "AppleARMPlatform",
-      "AppleARMWatchdogTimer"
+      "com.apple.driver.ApplePMGR"
     ],
     "0xfffffe000ad4edb8": [
-      "AppleARMPlatform"
+      "com.apple.driver.AppleARMPlatform"
     ],
     "0xfffffe000ad56bd4": [
-      "AppleARMPlatform",
-      "AppleARMWatchdogTimer",
-      "ApplePMGR"
+      "com.apple.driver.AppleARMPlatform",
+      "com.apple.driver.AppleARMWatchdogTimer",
+      "com.apple.driver.ApplePMGR"
     ],
     "0xfffffe000ad56ea0": [
-      "ApplePMGR"
-    ],
-    "0xfffffe000ad56edc": [
-      "IOCryptoAcceleratorFamily"
-    ],
-    "0xfffffe000ad57598": [
-      "AppleARMPlatform"
-    ],
-    "0xfffffe000ad577ec": [
-      "IOAVFamily",
-      "IOGPUFamily",
-      "IOSurface"
-    ],
-    "0xfffffe000ad58e2c": [
-      "ApplePMGR"
-    ],
-    "0xfffffe000ad58e88": [
-      "ApplePMGR"
-    ],
-    "0xfffffe000ad84a74": [
-      "AppleEffaceableStorage",
-      "IOStorageFamily"
-    ],
-    "0xfffffe000ad84aac": [
-      "AppleM2ScalerCSCDriver",
-      "IOAVFamily",
-      "apfs"
-    ],
-    "0xfffffe000ad9a8d4": [
-      "apfs"
-    ],
-    "0xfffffe000adb5834": [
-      "apfs",
-      "sandbox"
-    ],
-    "0xfffffe000adbd294": [
-      "apfs",
-      "sandbox"
-    ],
-    "0xfffffe000adc4e50": [
-      "apfs",
-      "sandbox"
-    ],
-    "0xfffffe000ade6a14": [
-      "sandbox"
-    ],
-    "0xfffffe000ade775c": [
-      "apfs"
-    ],
-    "0xfffffe000ade89dc": [
-      "apfs"
-    ],
-    "0xfffffe000ade8aa0": [
-      "apfs"
-    ],
-    "0xfffffe000adea9d0": [
-      "apfs"
-    ],
-    "0xfffffe000adec5a8": [
-      "AppleFSCompressionTypeZlib"
-    ],
-    "0xfffffe000adec6b0": [
-      "apfs"
-    ],
-    "0xfffffe000adecbb0": [
-      "apfs"
-    ],
-    "0xfffffe000adf25e0": [
-      "apfs"
-    ],
-    "0xfffffe000b0a7794": [
-      "apfs"
-    ],
-    "0xfffffe000b0b23ec": [
-      "IOStorageFamily"
-    ],
-    "0xfffffe000b0b7ed0": [
-      "AppleMobileFileIntegrity",
-      "sandbox"
-    ],
-    "0xfffffe000b0b810c": [
-      "AppleMobileFileIntegrity"
-    ],
-    "0xfffffe000b0b8118": [
-      "AppleMobileFileIntegrity"
-    ],
-    "0xfffffe000b0b8144": [
-      "AppleMobileFileIntegrity"
-    ],
-    "0xfffffe000b0b81bc": [
-      "AppleMobileFileIntegrity"
-    ],
-    "0xfffffe000b0b8228": [
-      "AppleMobileFileIntegrity"
-    ],
-    "0xfffffe000b0b82a0": [
-      "AppleMobileFileIntegrity"
-    ],
-    "0xfffffe000b0b8544": [
-      "AppleMobileFileIntegrity",
-      "sandbox"
-    ],
-    "0xfffffe000b0b8bb4": [
-      "AppleMobileFileIntegrity"
-    ],
-    "0xfffffe000b0b8fac": [
-      "AppleMobileFileIntegrity"
-    ],
-    "0xfffffe000b0b9460": [
-      "AppleMobileFileIntegrity"
-    ],
-    "0xfffffe000b0f4da0": [
-      "AppleMobileFileIntegrity"
-    ],
-    "0xfffffe000b0f546c": [
-      "AppleMobileFileIntegrity"
-    ],
-    "0xfffffe000b0f558c": [
-      "sandbox"
-    ],
-    "0xfffffe000b0faeb4": [
-      "sandbox"
-    ],
-    "0xfffffe000b0fb468": [
-      "sandbox"
-    ],
-    "0xfffffe000b130598": [
-      "AppleMobileFileIntegrity"
-    ],
-    "0xfffffe000b130ca4": [
-      "AppleMobileFileIntegrity"
-    ],
-    "0xfffffe000b130e18": [
-      "AppleMobileFileIntegrity"
-    ],
-    "0xfffffe000b1316d8": [
-      "AppleMobileFileIntegrity"
-    ],
-    "0xfffffe000b131744": [
-      "sandbox"
-    ],
-    "0xfffffe000b131788": [
-      "AppleMobileFileIntegrity",
-      "sandbox"
-    ],
-    "0xfffffe000b1317cc": [
-      "AppleMobileFileIntegrity"
-    ],
-    "0xfffffe000b13180c": [
-      "AppleMobileFileIntegrity",
-      "sandbox"
-    ],
-    "0xfffffe000b131838": [
-      "AppleMobileFileIntegrity"
-    ],
-    "0xfffffe000b131880": [
-      "AppleMobileFileIntegrity"
-    ],
-    "0xfffffe000b1318e4": [
-      "AppleMobileFileIntegrity"
-    ],
-    "0xfffffe000b13200c": [
-      "AppleMobileFileIntegrity"
-    ],
-    "0xfffffe000b13208c": [
-      "AppleMobileFileIntegrity"
-    ],
-    "0xfffffe000b132098": [
-      "AppleMobileFileIntegrity"
-    ],
-    "0xfffffe000b1320e4": [
-      "AppleMobileFileIntegrity"
-    ],
-    "0xfffffe000b132138": [
-      "AppleMobileFileIntegrity"
-    ],
-    "0xfffffe000b132220": [
-      "AppleMobileFileIntegrity"
+      "com.apple.driver.ApplePMGR"
     ],
     "0xfffffe000b1329e8": [
-      "Image4"
+      "com.apple.security.Image4"
     ],
     "0xfffffe000b132a60": [
-      "Image4"
+      "com.apple.security.Image4"
     ],
     "0xfffffe000b132acc": [
-      "Image4"
+      "com.apple.security.Image4"
     ],
     "0xfffffe000b132aec": [
-      "Image4"
-    ],
-    "0xfffffe000b153d00": [
-      "AppleMobileFileIntegrity"
-    ],
-    "0xfffffe000b191b6c": [
-      "sandbox"
-    ],
-    "0xfffffe000b2721c8": [
-      "IOAVFamily",
-      "IOHIDFamily",
-      "IOSurface",
-      "sandbox"
-    ],
-    "0xfffffe000b2a9d9c": [
-      "IOHIDFamily"
-    ],
-    "0xfffffe000b2c331c": [
-      "IOHIDFamily",
-      "IOStorageFamily"
-    ],
-    "0xfffffe000b2c3438": [
-      "IOHIDFamily",
-      "IOStorageFamily"
+      "com.apple.security.Image4"
     ],
     "0xfffffe000b2c66cc": [
-      "AppleARMPlatform"
-    ],
-    "0xfffffe000b339b18": [
-      "AppleARMPlatform",
-      "AppleIISController",
-      "IOAVFamily"
-    ],
-    "0xfffffe000b33cc64": [
-      "IOStorageFamily"
+      "com.apple.driver.AppleARMPlatform"
     ],
     "0xfffffe000b3490e8": [
-      "IOSurface"
-    ],
-    "0xfffffe000b34e64c": [
-      "IOSurface"
-    ],
-    "0xfffffe000b34e660": [
-      "IOGPUFamily",
-      "IOSurface"
+      "com.apple.iokit.IOSurface"
     ],
     "0xfffffe000b35cc34": [
-      "AppleARMPlatform"
+      "com.apple.driver.AppleARMPlatform"
     ],
     "0xfffffe000b35ccbc": [
-      "AppleARMPlatform"
-    ],
-    "0xfffffe000b3873b4": [
-      "IOHIDFamily"
-    ],
-    "0xfffffe000b387778": [
-      "IOHIDFamily"
-    ],
-    "0xfffffe000b38b148": [
-      "AppleARMPlatform",
-      "AppleIISController",
-      "ApplePMGR",
-      "CoreAnalyticsFamily",
-      "IOAudio2Family",
-      "IOGPUFamily",
-      "IOHIDFamily"
-    ],
-    "0xfffffe000b38b3dc": [
-      "AppleARMPlatform"
+      "com.apple.driver.AppleARMPlatform"
     ],
     "0xfffffe000b43664c": [
-      "AppleImage4"
+      "com.apple.security.AppleImage4"
     ]
   },
-  "missing": {
-    "0xfffffe00070446b8": [
-      "AppleARMWatchdogTimer"
-    ],
-    "0xfffffe0007ec7ed0": [
-      "IOSurface"
-    ],
-    "0xfffffe0007ec7ed8": [
-      "IOHIDFamily",
-      "IOSurface"
-    ],
-    "0xfffffe0007ec7f60": [
-      "AppleARMPlatform"
-    ],
-    "0xfffffe0007ef54d8": [
-      "IOHIDFamily",
-      "IOReportFamily",
-      "IOStorageFamily",
-      "IOSurface"
-    ],
-    "0xfffffe000b718680": [
-      "apfs"
-    ],
-    "0xfffffe000b73bce8": [
-      "IOHIDFamily"
-    ],
-    "0xfffffe000b745538": [
-      "sandbox"
-    ],
-    "0xfffffe000b7b0fc0": [
-      "ApplePMGR",
-      "IOAVFamily",
-      "IOHDCPFamily"
-    ],
-    "0xfffffe000b7b3000": [
-      "AppleARMPlatform",
-      "AppleARMWatchdogTimer"
-    ]
-  },
-  "matcher_signature": "4506040ef19bdca6605909f34e86f33ce2b54743ff289a12c7baff72dcd7aca9"
+  "missing": {},
+  "matcher_signature": "946df15296a2253d318604d50a88206a6827d3e8448ed0bffd257b2538190d2a"
 }

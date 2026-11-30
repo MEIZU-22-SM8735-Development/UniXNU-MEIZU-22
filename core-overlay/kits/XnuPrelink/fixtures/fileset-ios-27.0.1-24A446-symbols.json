@@ -738,6 +738,13 @@
       "original_sha256": "5fb51dd740f43c93bdf2a80fe754b033423025c869862799b89c4b5b92f72325",
       "native_symbol": "_vm_map_page_size",
       "evidence": "32B pure getter returning 1 << (map ? map->hdr.page_shift [+0x2c] : 14); source osfmk/vm/vm_map.c:20763."
+    },
+    {
+      "original": "0xfffffe000abdbc04",
+      "original_size": 284,
+      "original_sha256": "ce4cc6230d93630d9fe652a78880f84f65f6fb5fd43605017d9cf10a3e115028",
+      "native_symbol": "_lck_rw_gate_close",
+      "evidence": "apfs reaches GOT slot 0xfffffe0008437fc0 from bl 0xfffffe000aa79f44 and passes (lck_rw_t *lock, gate_t *gate) in x0/x1. The auto-matcher bound that slot to the static internal helper _gate_close(gate_t *gate), so x0 (the lock, flags 0x65746e49 'Internal') was dereferenced as gate_t and panicked at locks.c:2409. The reviewed 284B RELEASE body compiles out lck_rw_assert(lock) and dereferences only x1; native _lck_rw_gate_close is the unique S symbol 0xfffffff00ab8c570. Ported from reviewed 24A446 _lck_rw_gate_close; sibling slots (lck_rw_gate_try_close 0xfffffe000abdbad0, lck_mtx_gate_try_close 0xfffffe000abdceec) stay on their own reviewed entries."
     }
   ],
   "sites": [
@@ -799,6 +806,11 @@
       "original": "0xfffffe00070446b8",
       "native_symbol": "_PE_arm_debug_panic_hook",
       "evidence": "__TEXT,__const pointer zero-initialized 40B before @(#)VERSION: and registered with OSCompareAndSwapPtr under pacia discriminator 0x2abe in AppleARMWatchdogTimer."
+    },
+    {
+      "original": "0xfffffe000b73bce8",
+      "native_symbol": "_DebugContextCount",
+      "evidence": "Read-only int switch in kernel __DATA: AppleT8150CLPC, ExclaveKextClient and IOHIDFamily all load the slot and branch on its first word (`ldr x8,[ptr]; ldr w8,[x8]; cbz/cbnz`). The original bytes are all zero and a scan of every __TEXT/__TEXT_EXEC segment in the 24A446 kernelcache finds no str/stur into it, so the shipped value is 0 (these kexts take the normal path). The auto-matcher cannot pair a zero-initialised object by shape, so the slot stayed dangling and would land inside native _zone_array; binding it to the zero-initialised _DebugContextCount keeps the observed value 0 and therefore the branch direction identical to the original. Re-identify by name if a future build writes this object."
     }
   ]
 }

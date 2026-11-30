@@ -39,7 +39,7 @@ def find_by_id(serial, any_serial):
     return [(link, path) for _exact, link, path in candidates]
 
 
-def holders(tty):
+def holders(tty_path):
     """Processes that already hold this tty; a reader that ignores this reports silence."""
     found = []
     for pid in os.listdir('/proc'):
@@ -48,7 +48,7 @@ def holders(tty):
         try:
             for fd in os.listdir('/proc/%s/fd' % pid):
                 try:
-                    if os.readlink('/proc/%s/fd/%s' % (pid, fd)) == tty:
+                    if os.readlink('/proc/%s/fd/%s' % (pid, fd)) == tty_path:
                         cmd = open('/proc/%s/comm' % pid).read().strip()
                         found.append('%s(%s)' % (cmd, pid))
                         break
@@ -80,28 +80,66 @@ def main():
                 announced = 'absent'
             time.sleep(0.2)
             continue
-        link, tty = devices[0]
-        busy = holders(tty)
+        link, tty_path = devices[0]
+        busy = holders(tty_path)
         try:
-            fd = os.open(tty, os.O_RDWR | os.O_NOCTTY)
+            # O_NONBLOCK so a wedged device (kernel panicked, controller stopped answering
+            # control transfers) makes this fail fast instead of hanging the whole reader.
+            fd = os.open(tty_path, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
         except OSError as error:
             if announced != ('busy', error.errno):
                 hint = errno.errorcode.get(error.errno, str(error.errno))
                 out.write(b'\n=== %s open %s failed: %s%s ===\n' % (
-                    time.strftime('%H:%M:%S').encode(), tty.encode(), hint.encode(),
+                    time.strftime('%H:%M:%S').encode(), tty_path.encode(), hint.encode(),
                     (' (held by ' + ', '.join(busy) + ')').encode() if busy else b''))
                 announced = ('busy', error.errno)
             time.sleep(0.05)
             continue
         try:
-            tty.setraw(fd)
+            # A stopped controller can block the line discipline's termios ioctls forever;
+            # say where we are so "no output" is never mistaken for "nothing happened".
+            out.write(b'\n=== %s opened %s, configuring ===\n' % (
+                time.strftime('%H:%M:%S').encode(), tty_path.encode()))
+            try:
+                # tty.setraw() defaults to TCSAFLUSH, which drains the output queue. A cdc_acm
+                # port whose device side (XNU) has not armed its IN endpoint yet never finishes
+                # that drain, and the reader hangs in set_termios forever -- exactly the
+                # "kernel printed nothing" illusion this tool exists to kill. TCSANOW only
+                # changes local line discipline flags and cannot wait on the device.
+                attrs = termios.tcgetattr(fd)
+                attrs[0] &= ~(termios.BRKINT | termios.ICRNL | termios.INPCK |
+                              termios.ISTRIP | termios.IXON)
+                attrs[1] &= ~termios.OPOST
+                attrs[2] &= ~(termios.CSIZE | termios.PARENB)
+                attrs[2] |= termios.CS8
+                attrs[3] &= ~(termios.ECHO | termios.ICANON | termios.IEXTEN | termios.ISIG)
+                attrs[6][termios.VMIN] = 1
+                attrs[6][termios.VTIME] = 0
+                termios.tcsetattr(fd, termios.TCSANOW, attrs)
+            except OSError as error:
+                out.write(b'\n=== %s setraw failed: %s (device likely wedged) ===\n' % (
+                    time.strftime('%H:%M:%S').encode(),
+                    errno.errorcode.get(error.errno, str(error.errno)).encode()))
+                os.close(fd)
+                announced = None
+                time.sleep(0.5)
+                continue
             # cdc_acm sends SET_CONTROL_LINE_STATE when the port is activated; raise DTR/RTS
             # explicitly so the kernel's dwc3_ready() cannot stay false because of this reader.
-            fcntl.ioctl(fd, termios.TIOCMBIS, struct.pack('I', termios.TIOCM_DTR | termios.TIOCM_RTS))
+            try:
+                fcntl.ioctl(fd, termios.TIOCMBIS, struct.pack('I', termios.TIOCM_DTR | termios.TIOCM_RTS))
+            except OSError as error:
+                out.write(b'\n=== %s DTR raise failed: %s ===\n' % (
+                    time.strftime('%H:%M:%S').encode(),
+                    errno.errorcode.get(error.errno, str(error.errno)).encode()))
             out.write(b'\n=== %s attached %s (%s)%s ===\n' % (
-                time.strftime('%H:%M:%S').encode(), os.path.basename(link).encode(), tty.encode(),
+                time.strftime('%H:%M:%S').encode(), os.path.basename(link).encode(), tty_path.encode(),
                 (' holders: ' + ', '.join(busy)).encode() if busy else b''))
             announced = 'attached'
+            try:
+                os.set_blocking(fd, True)
+            except (AttributeError, OSError):
+                pass
             while time.time() < deadline:
                 ready, _, _ = select.select([fd], [], [], 0.05)
                 if not ready:
