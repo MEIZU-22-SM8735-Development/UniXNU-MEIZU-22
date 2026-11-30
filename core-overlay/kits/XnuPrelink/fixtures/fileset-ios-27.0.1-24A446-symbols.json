@@ -157,6 +157,587 @@
       "original_sha256": "39b88939af73a485c4cbee95f92c93bcf1d2e97e27d3cca6704c52a25b76f9a1",
       "native_symbol": "_memset",
       "evidence": "Disassembly identity rather than a string or shape pair: the original and the native _memset open with the same byte-broadcast sequence (and x1,x1,#0xff; mov x3,#0x101010101010101; mul x1,x1,x3; mov x3,x0; cmp x2,#0x40; stp x1,x1,[x0]; align to 16) and then run the same 64-byte-store loop. The stubbed-site report lists a corecrypto slot whose target is this function, so without the binding corecrypto start reaches unixnu_fileset_unmapped. The extent is 168 bytes because the next LC_FUNCTION_STARTS entry inside __TEXT_EXEC is at 0xfffffe000b43f3d8, and the hash is over exactly that range (the same computation the matcher uses, which reproduces the ml_set entry as 400 bytes / e2283e92...)."
+    },
+    {
+      "original": "0xfffffe000ab84518",
+      "original_size": 12,
+      "original_sha256": "d81a6809f44fa6dc4b5926986d74ff6c7aeec7cd278ab31bae93d2b5b4d2a2da",
+      "native_symbol": "_mach_continuous_time",
+      "evidence": "Normalized instruction shape matches reviewed 24A446 entry 0xfffffe000acf4500 (12B); verified unique symbol in native kernel.macho."
+    },
+    {
+      "original": "0xfffffe000ab8c41c",
+      "original_size": 100,
+      "original_sha256": "2896b78e66f45b5630a47fc10764ed02e4b041fd2d9c96ad7b25dcd7e924e483",
+      "native_symbol": "_kdp_register_callout",
+      "evidence": "Normalized instruction shape matches reviewed 24A446 entry 0xfffffe000acfc3a4 (100B); verified unique symbol in native kernel.macho."
+    },
+    {
+      "original": "0xfffffe000abdb83c",
+      "original_size": 312,
+      "original_sha256": "fe95b7bb5593ba6024e9db31bb46e67fb8c346ade8618d8073b455960abdf5b3",
+      "native_symbol": "_lck_rw_gate_destroy",
+      "evidence": "Normalized instruction shape matches reviewed 24A446 entry 0xfffffe000ad4b790 (312B); verified unique symbol in native kernel.macho."
+    },
+    {
+      "original": "0xfffffe000ac04b74",
+      "original_size": 80,
+      "original_sha256": "65ae181f5010879d65e445e658e53042197154e3b5ff16f70cf6a4dd6e8c5c24",
+      "native_symbol": "_smr_leave",
+      "evidence": "Normalized instruction shape matches reviewed 24A446 entry 0xfffffe000ad74b24 (80B); verified unique symbol in native kernel.macho."
+    },
+    {
+      "original": "0xfffffe000ac10874",
+      "original_size": 12,
+      "original_sha256": "3432f29aac3e853b6e0d7137fc4847657d9090733766ec83091d1194104842e8",
+      "native_symbol": "_task_is_privileged",
+      "evidence": "Normalized instruction shape matches reviewed 24A446 entry 0xfffffe000ad80834 (12B); verified unique symbol in native kernel.macho."
+    },
+    {
+      "original": "0xfffffe000ac1f668",
+      "original_size": 144,
+      "original_sha256": "60c66b3bc6b437ab789c78350faa2444d65885dd1e17951a0ff32425d26368b5",
+      "native_symbol": "_task_reference_external",
+      "evidence": "Normalized instruction shape matches reviewed 24A446 entry 0xfffffe000ad8f628 (144B); verified unique symbol in native kernel.macho."
+    },
+    {
+      "original": "0xfffffe000ac4bd40",
+      "original_size": 16,
+      "original_sha256": "8d9d5229bb16beb4bde6c314115f5f8b3200d9140c9c9eb729fa5f5159dbd1e9",
+      "native_symbol": "_get_task_pidsuspended",
+      "evidence": "Normalized instruction shape matches reviewed 24A446 entry 0xfffffe000adbbc24 (16B); verified unique symbol in native kernel.macho."
+    },
+    {
+      "original": "0xfffffe000ac4d0fc",
+      "original_size": 60,
+      "original_sha256": "1bcadf418af31736d9a63e1d245a72368dfa16f9b48cbaceb0692015355df19f",
+      "native_symbol": "_mach_to_bsd_errno",
+      "evidence": "Normalized instruction shape matches reviewed 24A446 entry 0xfffffe000adbcfe0 (60B); verified unique symbol in native kernel.macho."
+    },
+    {
+      "original": "0xfffffe000aca0374",
+      "original_size": 20,
+      "original_sha256": "adc5f6f6f0d2c6c32ce51521ca45e1ea67067c8a8f4598e59f7da541fef87a9a",
+      "native_symbol": "_vm_map_copyin",
+      "evidence": "Normalized instruction shape matches reviewed 24A446 entry 0xfffffe000ae1024c (20B); verified unique symbol in native kernel.macho."
+    },
+    {
+      "original": "0xfffffe000ad4ed54",
+      "original_size": 84,
+      "original_sha256": "9bd1ff2b22664f56f8df0893587bb2ca6bdf904408d46e789e0249bc3b1343d5",
+      "native_symbol": "_cpu_to_processor",
+      "evidence": "Normalized instruction shape matches reviewed 24A446 entry 0xfffffe000aebde90 (84B); verified unique symbol in native kernel.macho."
+    },
+    {
+      "original": "0xfffffe000ad57598",
+      "original_size": 60,
+      "original_sha256": "b2abba24172aa23b5c8b4a6573d9aa3f23a7a0a65a3328d891d0ff84d882bac8",
+      "native_symbol": "_ml_cpu_signal",
+      "evidence": "Normalized instruction shape matches reviewed 24A446 entry 0xfffffe000aec669c (60B); verified unique symbol in native kernel.macho."
+    },
+    {
+      "original": "0xfffffe000ad577ec",
+      "original_size": 12,
+      "original_sha256": "aff4a75f0d212d486d017c8d97110d534bb110f461d01315abddea98305ba5e1",
+      "native_symbol": "_OSSynchronizeIO",
+      "evidence": "Normalized instruction shape matches reviewed 24A446 entry 0xfffffe000aec68f0 (12B); verified unique symbol in native kernel.macho."
+    },
+    {
+      "original": "0xfffffe000ad58e2c",
+      "original_size": 92,
+      "original_sha256": "6bdebe889167143cb4c5dadc7f4c5401259669ebc5bf47695887e65c4027cd11",
+      "native_symbol": "_ml_get_cpu_number_local",
+      "evidence": "Normalized instruction shape matches reviewed 24A446 entry 0xfffffe000aec7f30 (92B); verified unique symbol in native kernel.macho."
+    },
+    {
+      "original": "0xfffffe000ad58e88",
+      "original_size": 128,
+      "original_sha256": "ad2deb623b82a48f8b1c485e20d6646f61575c19c1f646d93f16b44e1e27b5f4",
+      "native_symbol": "_ml_get_cluster_number_local",
+      "evidence": "Normalized instruction shape matches reviewed 24A446 entry 0xfffffe000aec7f8c (128B); verified unique symbol in native kernel.macho."
+    },
+    {
+      "original": "0xfffffe000ad84a74",
+      "original_size": 56,
+      "original_sha256": "3bdd1e632b792db1f759035be3c711e74da9e77825cbe31d6174c3fe2a011ad7",
+      "native_symbol": "_crc32",
+      "evidence": "Normalized instruction shape matches reviewed 24A446 entry 0xfffffe000aef43d4 (56B); verified unique symbol in native kernel.macho."
+    },
+    {
+      "original": "0xfffffe000ad9a8d4",
+      "original_size": 100,
+      "original_sha256": "eae23cfa8d529697d68067a7d5433ddf40900e905e94339a25435f067d35ecd4",
+      "native_symbol": "_cluster_max_io_size",
+      "evidence": "Normalized instruction shape matches reviewed 24A446 entry 0xfffffe000af0a218 (100B); verified unique symbol in native kernel.macho."
+    },
+    {
+      "original": "0xfffffe000adb5834",
+      "original_size": 12,
+      "original_sha256": "29a3d38acb8a600e9719f081fad28d27a3bb22e4b4d88cbbf6894ca8e48a25eb",
+      "native_symbol": "_vnode_lookup",
+      "evidence": "Normalized instruction shape matches reviewed 24A446 entry 0xfffffe000af25178 (12B); verified unique symbol in native kernel.macho."
+    },
+    {
+      "original": "0xfffffe000adbd294",
+      "original_size": 112,
+      "original_sha256": "da33098f668bcc33fdd33354ac8ba38e81186ed911abea3318a08699b64fd504",
+      "native_symbol": "_vnode_authorize",
+      "evidence": "Normalized instruction shape matches reviewed 24A446 entry 0xfffffe000af2cbd8 (112B); verified unique symbol in native kernel.macho."
+    },
+    {
+      "original": "0xfffffe000adc4e50",
+      "original_size": 16,
+      "original_sha256": "280c5f2b99aa5f74e694b4c5f97dfb142bca00b1c244b56bc9701163d56a2c58",
+      "native_symbol": "_vnode_getfromfd",
+      "evidence": "Normalized instruction shape matches reviewed 24A446 entry 0xfffffe000af34790 (16B); verified unique symbol in native kernel.macho."
+    },
+    {
+      "original": "0xfffffe000ade775c",
+      "original_size": 80,
+      "original_sha256": "68dfedd112dd6a6adc310f308af5b8b11fa0ec6913391442550351ee3e5bf761",
+      "native_symbol": "_vfs_context_iopolicy_unassigned_0x8000",
+      "evidence": "Normalized instruction shape matches reviewed 24A446 entry 0xfffffe000af570a4 (80B); verified unique symbol in native kernel.macho."
+    },
+    {
+      "original": "0xfffffe000ade89dc",
+      "original_size": 196,
+      "original_sha256": "e09d897797b3dd241c733cf9380484f702487ce1065fe1137eeae3a86eee4320",
+      "native_symbol": "_vnode_setmountedon",
+      "evidence": "Normalized instruction shape matches reviewed 24A446 entry 0xfffffe000af58324 (196B); verified unique symbol in native kernel.macho."
+    },
+    {
+      "original": "0xfffffe000ade8aa0",
+      "original_size": 196,
+      "original_sha256": "60cf87f8931c5db1064434457c61ceba3ce1c9fe0b96702c97733b3fd6d176d4",
+      "native_symbol": "_vnode_clearmountedon",
+      "evidence": "Normalized instruction shape matches reviewed 24A446 entry 0xfffffe000af583e8 (196B); verified unique symbol in native kernel.macho."
+    },
+    {
+      "original": "0xfffffe000adea9d0",
+      "original_size": 104,
+      "original_sha256": "e4eb273384ce03152c45b2b4f4b76a1da47e774bf61b67e5e81d1d479c984371",
+      "native_symbol": "_VNOP_FSYNC",
+      "evidence": "Normalized instruction shape matches reviewed 24A446 entry 0xfffffe000af5a318 (104B); verified unique symbol in native kernel.macho."
+    },
+    {
+      "original": "0xfffffe000adec5a8",
+      "original_size": 108,
+      "original_sha256": "a4f6a375bbc054751fdcb087f38a02101807c67c62de9891ec16584e57cdf915",
+      "native_symbol": "_VNOP_GETXATTR",
+      "evidence": "Normalized instruction shape matches reviewed 24A446 entry 0xfffffe000af5bef0 (108B); verified unique symbol in native kernel.macho."
+    },
+    {
+      "original": "0xfffffe000adec6b0",
+      "original_size": 96,
+      "original_sha256": "733d2b2d55bcb24b492e54ca89a05108d40e69ebe107a0266fb9d10dce2af435",
+      "native_symbol": "_VNOP_STRATEGY",
+      "evidence": "Normalized instruction shape matches reviewed 24A446 entry 0xfffffe000af5bff8 (96B); verified unique symbol in native kernel.macho."
+    },
+    {
+      "original": "0xfffffe000adecbb0",
+      "original_size": 76,
+      "original_sha256": "3f74b7977968530d6f521bd094739c3389f66c856b6a64538e6cf1677c05cab1",
+      "native_symbol": "_need_fsevent",
+      "evidence": "Normalized instruction shape matches reviewed 24A446 entry 0xfffffe000af5c4f8 (76B); verified unique symbol in native kernel.macho."
+    },
+    {
+      "original": "0xfffffe000b0b23ec",
+      "original_size": 16,
+      "original_sha256": "63f7baef323892990578a57f6f1fa48d54de1f990c7b9d95c9036bbd3fa539c5",
+      "native_symbol": "_get_aiotask",
+      "evidence": "Normalized instruction shape matches reviewed 24A446 entry 0xfffffe000b221130 (16B); verified unique symbol in native kernel.macho."
+    },
+    {
+      "original": "0xfffffe000b0b7ed0",
+      "original_size": 148,
+      "original_sha256": "bc1b64120da9878a935f1415d853efa5f4b75b3eb0f07d9f9e75ad9cf4fe96a4",
+      "native_symbol": "_csproc_get_blob",
+      "evidence": "Normalized instruction shape matches reviewed 24A446 entry 0xfffffe000b226c14 (148B); verified unique symbol in native kernel.macho."
+    },
+    {
+      "original": "0xfffffe000b0b810c",
+      "original_size": 12,
+      "original_sha256": "b1dd9ff5da120675b30fe49ec40f25bc388cdcc25b41e78970f2afa692ec8278",
+      "native_symbol": "_csblob_get_auxiliary_info",
+      "evidence": "Normalized instruction shape matches reviewed 24A446 entry 0xfffffe000b226e50 (12B); verified unique symbol in native kernel.macho."
+    },
+    {
+      "original": "0xfffffe000b0b8118",
+      "original_size": 44,
+      "original_sha256": "27af5a91eea6ca97fe28e565647e8bdd6554df4be3de7ddd7c9b87b64897b1cc",
+      "native_symbol": "_csblob_get_trust_level",
+      "evidence": "Normalized instruction shape matches reviewed 24A446 entry 0xfffffe000b226e5c (44B); verified unique symbol in native kernel.macho."
+    },
+    {
+      "original": "0xfffffe000b0b8144",
+      "original_size": 12,
+      "original_sha256": "676f37157e620f9a9e90e08b962d2f540ca660baa3134640b3a663f04a8d99cf",
+      "native_symbol": "_csblob_get_code_directory",
+      "evidence": "Normalized instruction shape matches reviewed 24A446 entry 0xfffffe000b226e88 (12B); verified unique symbol in native kernel.macho."
+    },
+    {
+      "original": "0xfffffe000b0b81bc",
+      "original_size": 108,
+      "original_sha256": "05ac7b80fe3885232a35b7ca81208b3a2c32902854d78134e208573a97af6090",
+      "native_symbol": "_csblob_os_entitlements_set",
+      "evidence": "Normalized instruction shape matches reviewed 24A446 entry 0xfffffe000b226f00 (108B); verified unique symbol in native kernel.macho."
+    },
+    {
+      "original": "0xfffffe000b0b8228",
+      "original_size": 120,
+      "original_sha256": "6065c9bb1851703369b5919a351e53c39394d2c3e0518baa77eb6c4ef00331d8",
+      "native_symbol": "_csblob_os_entitlements_copy",
+      "evidence": "Normalized instruction shape matches reviewed 24A446 entry 0xfffffe000b226f6c (120B); verified unique symbol in native kernel.macho."
+    },
+    {
+      "original": "0xfffffe000b0b82a0",
+      "original_size": 40,
+      "original_sha256": "1ecc214dee130bb7a58957a3be0129b27e0fab4b059ea7e9d6086dce595bb06b",
+      "native_symbol": "_csblob_os_entitlements_get",
+      "evidence": "Normalized instruction shape matches reviewed 24A446 entry 0xfffffe000b226fe4 (40B); verified unique symbol in native kernel.macho."
+    },
+    {
+      "original": "0xfffffe000b0b8544",
+      "original_size": 164,
+      "original_sha256": "4306eb92eb0b6b340d78b83a81c93a7cd516bd6e62337f54ad1fb22455f95f58",
+      "native_symbol": "_csproc_get_platform_binary",
+      "evidence": "Normalized instruction shape matches reviewed 24A446 entry 0xfffffe000b227288 (164B); verified unique symbol in native kernel.macho."
+    },
+    {
+      "original": "0xfffffe000b0b8bb4",
+      "original_size": 272,
+      "original_sha256": "114561705c473e70a9134a2bafa99568433a1dd174026a0ab2ec9ea0bf14b94e",
+      "native_symbol": "_csfg_get_teamid",
+      "evidence": "Normalized instruction shape matches reviewed 24A446 entry 0xfffffe000b2278f8 (272B); verified unique symbol in native kernel.macho."
+    },
+    {
+      "original": "0xfffffe000b0b8fac",
+      "original_size": 120,
+      "original_sha256": "cb6155dff41c46bceb27dec0da829d6e53d619e10afdc92e4530719e2011ded5",
+      "native_symbol": "_csproc_get_platform_identifier",
+      "evidence": "Normalized instruction shape matches reviewed 24A446 entry 0xfffffe000b227cf0 (120B); verified unique symbol in native kernel.macho."
+    },
+    {
+      "original": "0xfffffe000b0f4da0",
+      "original_size": 248,
+      "original_sha256": "54dbe64d2ba8469c17fc3a39354593c98dc6b3277ebcdad8d58489a41e947dfc",
+      "native_symbol": "_proc_getcdhash_with_length",
+      "evidence": "Normalized instruction shape matches reviewed 24A446 entry 0xfffffe000b263a90 (248B); verified unique symbol in native kernel.macho."
+    },
+    {
+      "original": "0xfffffe000b0f546c",
+      "original_size": 288,
+      "original_sha256": "fd19479130925557c8d6dd98f1a13c1e2b688973fb77f3f2718105b526b40045",
+      "native_symbol": "_proc_getexecutablevnode",
+      "evidence": "Normalized instruction shape matches reviewed 24A446 entry 0xfffffe000b26415c (288B); verified unique symbol in native kernel.macho."
+    },
+    {
+      "original": "0xfffffe000b0f558c",
+      "original_size": 240,
+      "original_sha256": "0cfde93c83df3e0d0fd27ff31ac9c9fe3ea741573bad2fc7fb0c95a1fb434125",
+      "native_symbol": "_proc_getexecutablevnode_noblock",
+      "evidence": "Normalized instruction shape matches reviewed 24A446 entry 0xfffffe000b26427c (240B); verified unique symbol in native kernel.macho."
+    },
+    {
+      "original": "0xfffffe000b0fb468",
+      "original_size": 236,
+      "original_sha256": "05e8dc3f757f57f5bad48f2f37c9a56c12dfbfbf4c531feb1274d7d721ead578",
+      "native_symbol": "_proc_get_syscall_filter_mask",
+      "evidence": "Normalized instruction shape matches reviewed 24A446 entry 0xfffffe000b26a158 (236B); verified unique symbol in native kernel.macho."
+    },
+    {
+      "original": "0xfffffe000b130598",
+      "original_size": 128,
+      "original_sha256": "b8cff8e7ab9b98cdef4fdfcd04c0001ec93046a2e9f6205a9320c6dc44a80df4",
+      "native_symbol": "_check_trust_cache_runtime_for_uuid",
+      "evidence": "Normalized instruction shape matches reviewed 24A446 entry 0xfffffe000b29f244 (128B); verified unique symbol in native kernel.macho."
+    },
+    {
+      "original": "0xfffffe000b130ca4",
+      "original_size": 184,
+      "original_sha256": "709b3f0539a61459b8e7d8674b4fce043852d85b9524aa56dac0a9156700e68d",
+      "native_symbol": "_query_trust_cache_with_length",
+      "evidence": "Normalized instruction shape matches reviewed 24A446 entry 0xfffffe000b29f950 (184B); verified unique symbol in native kernel.macho."
+    },
+    {
+      "original": "0xfffffe000b130e18",
+      "original_size": 128,
+      "original_sha256": "dd57c18cb54f461d4c8a69314d9c46ad0df91e0598b8d89ca913ed1488a8d188",
+      "native_symbol": "_query_trust_cache_for_rem_with_length",
+      "evidence": "Normalized instruction shape matches reviewed 24A446 entry 0xfffffe000b29fac4 (128B); verified unique symbol in native kernel.macho."
+    },
+    {
+      "original": "0xfffffe000b1316d8",
+      "original_size": 80,
+      "original_sha256": "4e99366350e62ef486e85d8d17359dfdec7df6c65f63c7743d649d4f75780a08",
+      "native_symbol": "_disable_developer_mode",
+      "evidence": "Normalized instruction shape matches reviewed 24A446 entry 0xfffffe000b2a0384 (80B); verified unique symbol in native kernel.macho."
+    },
+    {
+      "original": "0xfffffe000b1317cc",
+      "original_size": 64,
+      "original_sha256": "d86db2ac2413609aad06eb2a7d0c6a21a2a2d87cd4f48fd87962a9af23c25d7d",
+      "native_symbol": "_restricted_execution_mode_enable",
+      "evidence": "Normalized instruction shape matches reviewed 24A446 entry 0xfffffe000b2a0478 (64B); verified unique symbol in native kernel.macho."
+    },
+    {
+      "original": "0xfffffe000b13180c",
+      "original_size": 44,
+      "original_sha256": "c13feca8d497f6791a7e342aab7e9a22e48052cd15fcf53c7877794a08106317",
+      "native_symbol": "_restricted_execution_mode_state",
+      "evidence": "Normalized instruction shape matches reviewed 24A446 entry 0xfffffe000b2a04b8 (44B); verified unique symbol in native kernel.macho."
+    },
+    {
+      "original": "0xfffffe000b131838",
+      "original_size": 72,
+      "original_sha256": "19ceae774bd7f6bb43dadcd6df5a6c442ddaca07affafea6ae5ef412a89bb076",
+      "native_symbol": "_update_csm_device_state",
+      "evidence": "Normalized instruction shape matches reviewed 24A446 entry 0xfffffe000b2a04e4 (72B); verified unique symbol in native kernel.macho."
+    },
+    {
+      "original": "0xfffffe000b131880",
+      "original_size": 100,
+      "original_sha256": "22156c2d69617308043e06a9303c8ea53c974bc64c090291fbe0069bc973f988",
+      "native_symbol": "_complete_security_boot_mode",
+      "evidence": "Normalized instruction shape matches reviewed 24A446 entry 0xfffffe000b2a052c (100B); verified unique symbol in native kernel.macho."
+    },
+    {
+      "original": "0xfffffe000b1318e4",
+      "original_size": 8,
+      "original_sha256": "224d4df0836ae187285a713f6eab38d506f106d5205135a58ab1548d5684fce9",
+      "native_symbol": "_garbage_collect_provisioning_profiles",
+      "evidence": "Normalized instruction shape matches reviewed 24A446 entry 0xfffffe000b2a0590 (8B); verified unique symbol in native kernel.macho."
+    },
+    {
+      "original": "0xfffffe000b132098",
+      "original_size": 76,
+      "original_sha256": "7dd7839a24880ee45caf3e53ae3ee80bce90031855cb5423c8f2abb61d826731",
+      "native_symbol": "_set_local_signing_public_key",
+      "evidence": "Normalized instruction shape matches reviewed 24A446 entry 0xfffffe000b2a0d44 (76B); verified unique symbol in native kernel.macho."
+    },
+    {
+      "original": "0xfffffe000b1320e4",
+      "original_size": 84,
+      "original_sha256": "5edc804c650bbfb8af4c580f3ffe9afb983c7c87dd3282718902fe949e687b5e",
+      "native_symbol": "_get_local_signing_public_key",
+      "evidence": "Normalized instruction shape matches reviewed 24A446 entry 0xfffffe000b2a0d90 (84B); verified unique symbol in native kernel.macho."
+    },
+    {
+      "original": "0xfffffe000b132138",
+      "original_size": 80,
+      "original_sha256": "092cfe1bc3066d4a919d9eb3f96f09ae6a7e449850f55652d82d40dd5c0a87f6",
+      "native_symbol": "_unrestrict_local_signing_cdhash_ext",
+      "evidence": "Normalized instruction shape matches reviewed 24A446 entry 0xfffffe000b2a0de4 (80B); verified unique symbol in native kernel.macho."
+    },
+    {
+      "original": "0xfffffe000b132220",
+      "original_size": 240,
+      "original_sha256": "72b0cf90b21a5c41f986a70188729ab9ef9ddaa49ca252fa460b4fd03620902c",
+      "native_symbol": "_csm_resolve_os_entitlements_from_proc",
+      "evidence": "Normalized instruction shape matches reviewed 24A446 entry 0xfffffe000b2a0ecc (240B); verified unique symbol in native kernel.macho."
+    },
+    {
+      "original": "0xfffffe000b153d00",
+      "original_size": 152,
+      "original_sha256": "affb989a66fb91f9f01a121f5554984be1add298d6ab537b0ed71dd5e55bd34e",
+      "native_symbol": "_csblob_register_profile",
+      "evidence": "Normalized instruction shape matches reviewed 24A446 entry 0xfffffe000b2c28b8 (152B); verified unique symbol in native kernel.macho."
+    },
+    {
+      "original": "0xfffffe000b191b6c",
+      "original_size": 300,
+      "original_sha256": "39f7da063acc4048d7b0510d8210b4aa7ddc492ebf1ba53bd2e10349f288223f",
+      "native_symbol": "_sock_getsockname",
+      "evidence": "Normalized instruction shape matches reviewed 24A446 entry 0xfffffe000b3006b8 (300B); verified unique symbol in native kernel.macho."
+    },
+    {
+      "original": "0xfffffe000b2721c8",
+      "original_size": 212,
+      "original_sha256": "c1bd9b345dd7ec9dcbb569ea808c1f018a7cc550f47fe2dd2a2176114a25f442",
+      "native_symbol": "__ZN12OSDictionary14iterateObjectsEU13block_pointerFbPK8OSSymbolP8OSObjectE",
+      "evidence": "Normalized instruction shape matches reviewed 24A446 entry 0xfffffe000b3df984 (212B); verified unique symbol in native kernel.macho."
+    },
+    {
+      "original": "0xfffffe000b2a9d9c",
+      "original_size": 156,
+      "original_sha256": "e62f444c1df93e801906f99feeff1ae2e00c4491804c39336d3d1be97cff761f",
+      "native_symbol": "__ZN11OSSerialize10setIndexedEb",
+      "evidence": "Normalized instruction shape matches reviewed 24A446 entry 0xfffffe000b417540 (156B); verified unique symbol in native kernel.macho."
+    },
+    {
+      "original": "0xfffffe000b339b18",
+      "original_size": 40,
+      "original_sha256": "9128c527e2274be1c86889c9e538f6a2b1041517fd46c2d71a00945e22450866",
+      "native_symbol": "__ZN12IODMACommand12OutputHost32EPS_NS_9Segment64EPvj",
+      "evidence": "Normalized instruction shape matches reviewed 24A446 entry 0xfffffe000b4a715c (40B); verified unique symbol in native kernel.macho."
+    },
+    {
+      "original": "0xfffffe000b33cc64",
+      "original_size": 40,
+      "original_sha256": "7b4649bc8eb8ed3ae87fb5efc6a734390f930bb9ee32b58efc1482d1265ef750",
+      "native_symbol": "__ZN12IODMACommand12OutputHost64EPS_NS_9Segment64EPvj",
+      "evidence": "Normalized instruction shape matches reviewed 24A446 entry 0xfffffe000b4aa2a8 (40B); verified unique symbol in native kernel.macho."
+    },
+    {
+      "original": "0xfffffe000b34e64c",
+      "original_size": 20,
+      "original_sha256": "10b95cbdfc052306b24210bc033823da2bfa0aacd171b6d5de4cda5e35f5d1bd",
+      "native_symbol": "__ZN18IOMemoryDescriptor10setContextEP8OSObject",
+      "evidence": "Normalized instruction shape matches reviewed 24A446 entry 0xfffffe000b4bbc84 (20B); verified unique symbol in native kernel.macho."
+    },
+    {
+      "original": "0xfffffe000b34e660",
+      "original_size": 56,
+      "original_sha256": "2968da96271dcc4566b15bc1dc43f703bd6249d2ff0df56c38de631d6f948a7f",
+      "native_symbol": "__ZN18IOMemoryDescriptor15getDescriptorIDEv",
+      "evidence": "Normalized instruction shape matches reviewed 24A446 entry 0xfffffe000b4bbc98 (56B); verified unique symbol in native kernel.macho."
+    },
+    {
+      "original": "0xfffffe000b3873b4",
+      "original_size": 400,
+      "original_sha256": "c74728cb3ab83353e01a441e5b44b862dc20ed8039c4135a607b7971a1b6581c",
+      "native_symbol": "_IOCircularDataQueueEnqueue",
+      "evidence": "Normalized instruction shape matches reviewed 24A446 entry 0xfffffe000b4f49a0 (400B); verified unique symbol in native kernel.macho."
+    },
+    {
+      "original": "0xfffffe000b387778",
+      "original_size": 68,
+      "original_sha256": "733c3d1deeb6a84f14f002c6bc55029f14eadbd3c09935b3cf0bde76e4a06179",
+      "native_symbol": "_IOCircularDataQueueCopyLatest",
+      "evidence": "Normalized instruction shape matches reviewed 24A446 entry 0xfffffe000b4f4d64 (68B); verified unique symbol in native kernel.macho."
+    },
+    {
+      "original": "0xfffffe000b38b148",
+      "original_size": 660,
+      "original_sha256": "8e884f625c3f56f560c272b718f8a9108ed4530e85af4b587322dce37581b444",
+      "native_symbol": "__ZN10IOReporter16updateAllReportsEP5OSSetP19IOReportChannelListjPvS4_",
+      "evidence": "Normalized instruction shape matches reviewed 24A446 entry 0xfffffe000b4f8734 (660B); verified unique symbol in native kernel.macho."
+    },
+    {
+      "original": "0xfffffe000b38b3dc",
+      "original_size": 304,
+      "original_sha256": "6db25a63e6e1533bbf4c4a1f9e7b24141df02bea751b26c9b53f37c81a837f60",
+      "native_symbol": "__ZN10IOReporter12updateReportEP19IOReportChannelListjPvS2_",
+      "evidence": "Normalized instruction shape matches reviewed 24A446 entry 0xfffffe000b4f89c8 (304B); verified unique symbol in native kernel.macho."
+    },
+    {
+      "original": "0xfffffe000ade6a14",
+      "original_size": 88,
+      "original_sha256": "20f1decdc584e0597153bce22c8f428f6b74ac6aa99d84e20828dd6f9cef9877",
+      "native_symbol": "_vfs_vnodecovered_noblock",
+      "evidence": "Calls vnode_getwithvid_noblock (0xfffffe000adb98b4, +0x4348 past vnode_getwithvid) immediately after _vfs_vnodecovered (0xfffffe000ade69bc); matches 24A446 callee delta and order."
+    },
+    {
+      "original": "0xfffffe000b0b9460",
+      "original_size": 12,
+      "original_sha256": "461f0cd8c82fda303d244bd2e7d866dfa0a3a0e88e4e29eeaa32547988cb1a92",
+      "native_symbol": "_launch_constraint_data_get_launch_type",
+      "evidence": "12B getter (bti c; ldrb w0, [x0]; ret) in bsd/kern/kern_cs.c region immediately following CoreEntitlements bridge stubs; source kern_cs.c:1986."
+    },
+    {
+      "original": "0xfffffe000b0faeb4",
+      "original_size": 12,
+      "original_sha256": "6093fdd3d959ebd2e704ba0b530470ceee27b3b2f81d673ccc8cdddeed17b8da",
+      "native_symbol": "_proc_pgrpid",
+      "evidence": "12B getter (bti c; ldr w0, [x0, #0x24]; ret) immediately preceding _proc_sessionid (0xfffffe000b0faec0) and _proc_selfpgrpid (0xfffffe000b0faecc reading +0x24); source kern_proc.c:4883."
+    },
+    {
+      "original": "0xfffffe000b13200c",
+      "original_size": 12,
+      "original_sha256": "a200afd7dc7bedd1e4e1b16a1755ea0fa72de19c43c7015d99e4b3003cdbebcf",
+      "native_symbol": "_set_compilation_service_cdhash_ext",
+      "evidence": "12B wrapper loading cdhash pointer and tail-branching to void handler 0xfffffe000b133cb8 (monitor cmd 0x1d); source kern_codesigning.c:949."
+    },
+    {
+      "original": "0xfffffe000b13208c",
+      "original_size": 12,
+      "original_sha256": "844932f3bbca321042451da73a2ee7c5826734a61812da23d8da9dd1019fc799",
+      "native_symbol": "_match_compilation_service_cdhash_ext",
+      "evidence": "12B wrapper loading cdhash pointer and tail-branching to bool-returning handler 0xfffffe000b133d98 (monitor cmd 0x1e); source kern_codesigning.c:958."
+    },
+    {
+      "original": "0xfffffe000b2c331c",
+      "original_size": 284,
+      "original_sha256": "d7305ec4f7e2156244f7bc5f43377eec969fabfff0f568ec1651a2913899ded0",
+      "native_symbol": "__ZN9IOService12Start_InvokeE5IORPCP15OSMetaClassBasePFiS2_PS_E",
+      "evidence": "284B IORPC invoke stub copying 16B message header at 0xfffffe000700fe40 (selector f293d6e6dd766fab), identical to reviewed Start_Invoke in 24A446."
+    },
+    {
+      "original": "0xfffffe000b2c3438",
+      "original_size": 284,
+      "original_sha256": "fea1c6309bcb9799300764800b8b7b750b9ca224d8ee233ddc3b3ac5f720a97a",
+      "native_symbol": "__ZN9IOService11Stop_InvokeE5IORPCP15OSMetaClassBasePFiS2_PS_E",
+      "evidence": "284B IORPC invoke stub copying 16B message header at 0xfffffe000700fe30 (selector a59f451c0415e798), identical to reviewed Stop_Invoke in 24A446."
+    },
+    {
+      "original": "0xfffffe000ac24168",
+      "original_size": 16,
+      "original_sha256": "486f0d0485670e933a6986389c215972ab15ae46a265bfa627f24f6f43ee3ab1",
+      "native_symbol": "_thread_tid",
+      "evidence": "16B getter (bti c; cbz x0, +8; ldr x0, [x0, #0x4f0]; ret) reading thread->thread_id (offset 0x4f0 verified via ktriage_record inline), immediately preceding thread_set_tag/thread_get_tag; source osfmk/kern/thread.c:3057."
+    },
+    {
+      "original": "0xfffffe000ad84aac",
+      "original_size": 116,
+      "original_sha256": "6675cc98438cadf674463b4c9f108c4d9fc49c9345e62251728b1a9d5c205887",
+      "native_symbol": "_random",
+      "evidence": "116B function immediately after _crc32 (0xfffffe000ad84a74), reading 32 bits from PRNG and masking bottom 31 bits, same 116B size as 24A446; source bsd/libkern/random.c:74."
+    },
+    {
+      "original": "0xfffffe000adf25e0",
+      "original_size": 192,
+      "original_sha256": "490e3c85202eed3bce3f6c9bb508150503424d53cbead386601e0c845b99aef4",
+      "native_symbol": "_cp_os_version",
+      "evidence": "192B function caching static cp_os_version and parsing decimal/alpha version string via ASCII digit checks, same 192B size as 24A446; source bsd/vfs/vfs_cprotect.c:582."
+    },
+    {
+      "original": "0xfffffe000b0a7794",
+      "original_size": 420,
+      "original_sha256": "9c85791434ae520d189cdc7915db652d287cfa2e110912dca7bf073f3e6b63ee",
+      "native_symbol": "_ktriage_record",
+      "evidence": "420B function reading current_thread()->thread_id (+0x4f0) when thread_id==0 and incrementing preemption counter (+0x1c0), same 420B size as 24A446; source bsd/kern/kdebug_triage.c:178."
+    },
+    {
+      "original": "0xfffffe000ad4eda8",
+      "original_size": 16,
+      "original_sha256": "7a19bae6d03d743d2533c0a4a80daae82d83cc1f203fead056edf43aaab50ae4",
+      "native_symbol": "_cpu_number",
+      "evidence": "16B getter (bti c; mrs x8, tpidr_el1; ldrh w0, [x8, #0x1b0]; ret) reading current_thread()->machine.cpu_number immediately after _cpu_to_processor (0xfffffe000ad4ed54); source osfmk/arm/cpu_common.c:881."
+    },
+    {
+      "original": "0xfffffe000b131744",
+      "original_size": 68,
+      "original_sha256": "8c9688ecf4f8932e7cfc64086e8a1827096bd3f62c57e3651c14e0511d17ae28",
+      "native_symbol": "_research_mode_state",
+      "evidence": "68B function evaluating inlined allow_research_modes() and loading research_mode_enabled (+0x610), immediately after _developer_mode_state (28B, 0xfffffe000b131728); source bsd/kern/kern_codesigning.c:524."
+    },
+    {
+      "original": "0xfffffe000b131788",
+      "original_size": 68,
+      "original_sha256": "9fc04c87c5dd82ce33a5ac3e7b9a6f6621ca069d51604355a33e7528f904d41a",
+      "native_symbol": "_extended_research_mode_state",
+      "evidence": "68B function evaluating inlined allow_research_modes() and loading extended_research_mode_enabled (+0x611), immediately after _research_mode_state; source bsd/kern/kern_codesigning.c:533."
+    },
+    {
+      "original": "0xfffffe000ac944cc",
+      "original_size": 680,
+      "original_sha256": "398711ab7dfe09b1e25da0d715e440c210e4f0a143845963090e21e7eeba4f4a",
+      "native_symbol": "_vm_map_copy_discard",
+      "evidence": "680B function referencing panic format string \"Invalid vm_map_copy_t sz:%lld, ofst:%lld\", same 680B size as 24A446; source osfmk/vm/vm_map.c:9135."
+    },
+    {
+      "original": "0xfffffe000ad56edc",
+      "original_size": 72,
+      "original_sha256": "70c01cf568a210d3abd5353036159dfac4da5df7290c552ff007139d1bec104c",
+      "native_symbol": "_ml_stack_remaining",
+      "evidence": "72B function comparing stack frame against per-CPU intstack_top and INTSTACK_SIZE (16 KiB) else current_thread() kernel_stack/kredzonestack; source osfmk/arm/machine_routines_common.c:1206."
+    },
+    {
+      "original": "0xfffffe000aca4eb0",
+      "original_size": 32,
+      "original_sha256": "5fb51dd740f43c93bdf2a80fe754b033423025c869862799b89c4b5b92f72325",
+      "native_symbol": "_vm_map_page_size",
+      "evidence": "32B pure getter returning 1 << (map ? map->hdr.page_shift [+0x2c] : 14); source osfmk/vm/vm_map.c:20763."
     }
   ],
   "sites": [
@@ -171,6 +752,53 @@
       "native_symbol": "_pmap_free_reserved_ppl_page",
       "evidence": "Same scan: the only slot whose target is the original pmap_free_reserved_ppl_page (0xfffffe000b43451c), also the SPTM panic stub natively reduced to an empty stub (osfmk/arm/pmap/pmap.c:13054). Unpaired by the shape matcher because both sides are too small, so it needs the same reviewed site binding. The slot target is recorded as expected_original so the build can assert it: the site must still point at 0xfffffe000b43451c in the pinned collection, or the binding would name a different function.",
       "expected_original": "0xfffffe000b43451c"
+    }
+  ],
+  "data": [
+    {
+      "original": "0xfffffe000b718680",
+      "native_symbol": "_vfs_smr",
+      "evidence": "Kernel __DATA SMR domain used by apfs; matches reviewed 24A446 data binding and unique in native kernel.macho."
+    },
+    {
+      "original": "0xfffffe0007ef54d8",
+      "native_symbol": "__ZN18IOMemoryDescriptor9metaClassE",
+      "evidence": "__DATA_CONST MetaClass pointer dereferenced by IOMemoryDescriptor subclasses in IOStorageFamily/IOSurface/IOHIDFamily/IOReportFamily; gMetaClass points to 0xfffffe000b7b1750."
+    },
+    {
+      "original": "0xfffffe0007ec7ed0",
+      "native_symbol": "__ZN12OSCollection9metaClassE",
+      "evidence": "__DATA_CONST MetaClass pointer referenced by OSArray/OSDictionary/OSOrderedSet subclasses in IOSurface; points to 0xfffffe000b7b0430."
+    },
+    {
+      "original": "0xfffffe0007ec7ed8",
+      "native_symbol": "__ZN8OSObject9metaClassE",
+      "evidence": "__DATA_CONST MetaClass pointer referenced by OSObject/OSBoolean/OSData in IOHIDFamily/IOSurface; points to 0xfffffe000b7b2d78."
+    },
+    {
+      "original": "0xfffffe0007ec7f60",
+      "native_symbol": "__ZN12IOUserClient9metaClassE",
+      "evidence": "__DATA_CONST MetaClass pointer referenced by IOUserClient subclasses in AppleARMPlatform; points to 0xfffffe000b7b27e0."
+    },
+    {
+      "original": "0xfffffe000b745538",
+      "native_symbol": "_audio_active",
+      "evidence": "Kernel __DATA atomic counter used by sandbox; matches reviewed 24A446 data binding and unique in native kernel.macho."
+    },
+    {
+      "original": "0xfffffe000b7b0fc0",
+      "native_symbol": "_gIOParentMatchKey",
+      "evidence": "OSSymbol* initialized in IOService::initialize to \"IOParentMatch\"; referenced by ApplePMGR/IOAVFamily/IOHDCPFamily."
+    },
+    {
+      "original": "0xfffffe000b7b3000",
+      "native_symbol": "_gIOAllCPUInitializedKey",
+      "evidence": "OSSymbol* initialized in IOService::initialize to \"IOAllCPUInitialized\"; referenced by AppleARMPlatform/AppleARMWatchdogTimer."
+    },
+    {
+      "original": "0xfffffe00070446b8",
+      "native_symbol": "_PE_arm_debug_panic_hook",
+      "evidence": "__TEXT,__const pointer zero-initialized 40B before @(#)VERSION: and registered with OSCompareAndSwapPtr under pacia discriminator 0x2abe in AppleARMWatchdogTimer."
     }
   ]
 }
