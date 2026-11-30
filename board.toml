@@ -219,9 +219,10 @@ kernel_args = [
   # kdp_udp.c patch registers the module's send/receive only when kdp_match_name=usb, and the
   # module only enables its transport when qcom-usb-kdp=1. [measured 2026-12-01] The panic text
   # reaches the host either way through the console_write() tee, because every character polls
-  # once; without KDP the flow then blocks in kdp_connect()'s "Waiting for remote debugger
-  # connection." loop, which is also why the module's own panic-drain/END marker never runs on
-  # that path. There is no pram node, so the backlog ring cannot be replayed after a reboot.
+  # once; without a host debugger attached the flow then blocks in kdp_debugger_loop() ->
+  # kdp_connection_wait()'s "Waiting for remote debugger connection.", which is why the module's
+  # own panic-drain/END marker never runs on that path. The backlog ring lives in kernel BSS and
+  # is lost on reset regardless; with no pram node XNU has no persisted panic area either.
   "kdp_match_name=usb",
   "qcom-usb-kdp=1",
 ]

@@ -1050,6 +1050,9 @@ int qcom_usb_debug_init(void)
                 fail(QCOM_USB_DEBUG_CORE_POLL_FAILED, events);
                 (void)restore_after_failure(); ret = 0; goto out;
             }
+            /* A successful poll clears the history, as poll_owned() does: three failures that
+             * are not consecutive must not condemn the console. */
+            enum_failures = 0;
             if (native.status.poll_calls == 1u) diag_checkpoint(QCOM_USB_DEBUG_DIAG_FIRST_POLL);
             /* Live proof that the loop is still running, and what the host has done to the
              * device so far: a frozen line and a still-updating one mean different things. */
