@@ -222,6 +222,9 @@ jobs:
             UniXNU/out/m2582/*/*/kernel/kernel.macho
             UniXNU/out/m2582/*/*/package.manifest.json
             UniXNU/out/m2582/*/*/kernel/kernel.json
+            # Only an explicitly experimental run has this; it travels with the image so a build
+            # that still carries dangling bindings can never be mistaken for a regular one.
+            UniXNU/out/m2582/*/*/kernel/DANGLING-BINDINGS.txt
             UniXNU/out/m2582/*/*/tree/pairing-report.txt
             uefi-sheng/Build/m2582Pkg/*/FV/SILICIUM_UEFI.fd
 

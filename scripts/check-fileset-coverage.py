@@ -23,17 +23,18 @@ from collections import defaultdict
 from pathlib import Path
 
 # The report keys these by the collection's address space; the fixture addresses are the
-# original kernelcache's. Only the top 32 bits differ, so swapping them recovers the original.
-ORIGINAL_BASE = 0xfffffe0000000000
-MASK32 = 0xffffffff
+# original kernelcache's. Subtracting the collection slide is exact; masking the top 32 bits only
+# worked because the slide happens to be a multiple of 2^32 for this build.
+MASK64 = (1 << 64) - 1
 
 
 def targets(report, section):
     found = defaultdict(set)
+    slide = int(str(report.get('collection_slide', '0x0')), 16)
     for component, slots in report.get(section, {}).items():
         short = component.split('.')[-1]
         for address in slots:
-            original = (int(address, 16) & MASK32) | ORIGINAL_BASE
+            original = (int(address, 16) - slide) & MASK64
             found[f'{original:#x}'].add(short)
     return found
 

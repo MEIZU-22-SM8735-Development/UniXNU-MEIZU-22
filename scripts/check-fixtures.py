@@ -78,7 +78,9 @@ def main():
     wanted = None
     if args.report is not None:
         report = json.loads(args.report.read_text())
-        wanted = (report.get('inputs') or {}).get('kernelcache_sha256')
+        report_inputs = report.get('inputs') or {}
+        wanted = report_inputs.get('kernelcache_sha256')
+        wanted_entry = report_inputs.get('entry')
         if not wanted:
             sys.exit(f'{args.report} has no inputs.kernelcache_sha256 to match against')
 
@@ -94,10 +96,12 @@ def main():
 
     failures = 0
     skipped = 0
+    checked = 0
     for fixture in fixtures:
         record = json.loads(fixture.read_text())
         inputs = record.get('inputs') or {}
-        if wanted is not None and inputs.get('kernelcache_sha256') != wanted:
+        if wanted is not None and (inputs.get('kernelcache_sha256') != wanted or
+                                   (wanted_entry and inputs.get('entry') != wanted_entry)):
             # Another OS profile's fixture; it is not applied to this build at all.
             print(f'{fixture.name}: skipped (pins {str(inputs.get("kernelcache_sha256"))[:16]})')
             skipped += 1
@@ -170,9 +174,15 @@ def main():
                       f'resolves to {len(found)} address(es)', file=sys.stderr)
                 failures += 1
 
+        checked += 1
         print(f'  {len(record.get("functions", []))} functions, '
               f'{len(record.get("sites", []))} sites, {len(record.get("data", []))} data checked')
 
+    if wanted is not None and checked == 0:
+        # Every fixture was skipped: that is exactly the state in which every reviewed binding
+        # disappears from the image while the build reports success.
+        sys.exit("no fixture pins this build's kernelcache; every reviewed binding would be "
+                 'skipped (check inputs.kernelcache_sha256 and entry)')
     if failures:
         sys.exit(f'fixtures: {failures} inconsistency(ies); those bindings would be skipped')
     print('\nfixtures: every recorded binding resolves against the images this build used')
