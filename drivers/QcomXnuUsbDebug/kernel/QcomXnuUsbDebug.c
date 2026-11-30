@@ -196,13 +196,18 @@ static int kdp_acquire(uint64_t *saved_daif, unsigned int *stolen)
     usb_busy_owner = (unsigned int)cpu_number();
     return 1;
 }
-static void kdp_release(uint64_t saved_daif)
+static void kdp_release(uint64_t saved_daif, unsigned int stolen)
 {
-    /* Forget the owner: kdp_acquire() lets a CPU take the guard only when it finds its own
-     * number there, so a stale owner would let a panic on that CPU steal a guard another CPU
-     * is actively holding -- and then two CPUs walk the same TRB/tx state. */
-    usb_busy_owner = 0xffffffffu;
-    __atomic_store_n(&usb_busy, 0u, __ATOMIC_RELEASE);
+    /* A stolen guard still belongs to the region this CPU interrupted: the outer region resumes
+     * believing it holds the guard, so clearing it here would let another CPU poll the same
+     * TRB/tx state concurrently. Only a guard we took ourselves is released here. */
+    if (!stolen) {
+        /* Forget the owner: kdp_acquire() lets a CPU take the guard only when it finds its own
+         * number there, so a stale owner would let a panic on that CPU steal a guard another CPU
+         * is actively holding -- and then two CPUs walk the same TRB/tx state. */
+        usb_busy_owner = 0xffffffffu;
+        __atomic_store_n(&usb_busy, 0u, __ATOMIC_RELEASE);
+    }
     __asm__ volatile("msr daif, %0" :: "r"(saved_daif) : "memory");
 }
 static int qcom_usb_debug_kdp_start_owned(void);
@@ -1132,7 +1137,13 @@ static int poll_owned(void)
          * timed out once). Latching IO_FAILED here silences the console for the rest of the
          * boot and disables the panic drain as well, so require repeats -- but latch at once
          * when an MMIO access already went out of range, which is not transient. */
-        if (!native.status.io_failed && ++poll_failures < 3u) return 1;
+        if (!native.status.io_failed && ++poll_failures < 3u) {
+            /* dwc3_poll() latches its first failure and then refuses every later call, so a
+             * transient event would still silence the console for the rest of the boot. Give the
+             * core one more chance per strike; a MMIO range failure is latched at once instead. */
+            dwc3_clear_failed(native.core);
+            return 1;
+        }
         native.status.core_result = ret;
         native.status.error = native.deadline_active && native.deadline_expired ? QCOM_USB_DEBUG_DEADLINE_EXPIRED :
                                                       QCOM_USB_DEBUG_CORE_POLL_FAILED;
@@ -1592,7 +1603,7 @@ void qcom_usb_debug_kdp_send(void *packet, unsigned int length)
         native.status.kdp_tx_dropped++;
     }
 out:
-    kdp_release(flags);
+    kdp_release(flags, stolen);
 }
 
 void qcom_usb_debug_kdp_receive(void *packet, unsigned int *length, unsigned int timeout_ms)
@@ -1632,7 +1643,7 @@ void qcom_usb_debug_kdp_receive(void *packet, unsigned int *length, unsigned int
         if (!dwc3_rx_pending(native.core)) delay_us(0, 50);
     } while (counter() - start < ticks);
 out:
-    kdp_release(flags);
+    kdp_release(flags, stolen);
 }
 
 void qcom_usb_debug_poll(void)
@@ -1783,7 +1794,7 @@ void qcom_usb_debug_panic_drain(void)
     }
 out:
     buffer_status_owned();
-    kdp_release(flags);
+    kdp_release(flags, stolen);
     if (usb_diag_enabled) diag_reset(10);
 }
 int qcom_usb_debug_stop(void)

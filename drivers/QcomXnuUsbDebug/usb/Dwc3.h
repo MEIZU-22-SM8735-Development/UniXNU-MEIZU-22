@@ -64,6 +64,10 @@ int dwc3_start(struct dwc3 *dev);
 /* Each poll is bounded to min(budget, 256) events. Call from one CPU only;
  * no interrupts, allocation, scheduler, EFI or platform-library calls occur. */
 int dwc3_poll(struct dwc3 *dev, unsigned int budget);
+/* Forget a failure dwc3_poll() latched, so a caller that tolerates transient errors can retry
+ * the core. A range-checked MMIO failure must not be cleared this way: the caller latches it
+ * itself and would lose the only evidence that the window is gone. */
+void dwc3_clear_failed(struct dwc3 *dev);
 /* Nonblocking ring; accepts early messages before the host opens the port. */
 size_t dwc3_queue(struct dwc3 *dev, const void *bytes, size_t count);
 /* Nonblocking bulk-OUT receive ring. The caller must serialize this with poll

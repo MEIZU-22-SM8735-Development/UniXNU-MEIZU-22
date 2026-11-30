@@ -225,6 +225,11 @@ static void end_noncontrol_forced(struct dwc3 *d)
             (void)ep_command(d, ep, DWC3_DEPCMD_ENDTRANSFER | DWC3_DEPCMD_HIPRI_FORCERM, 0, 0, 0);
             trace(d, DWC3_TRACE_UNSUPPORTED, (uint32_t)ep, 0x454e44u);
         }
+        /* The controller may refuse ENDTRANSFER ("command status 1", measured on M2582), and then
+         * the bytes are still in the endpoint. Forget the transfer anyway: the next CONNECTDONE or
+         * SET_CONFIGURATION reprograms the endpoint, while a stale active[] makes pump() skip
+         * EP_OUT and EP_IN for the rest of the boot (silent TX death, no error flagged). */
+        d->active[ep] = 0;
     }
     d->zlp_pending = 0;
     d->in_length = 0;
@@ -657,6 +662,10 @@ int dwc3_poll(struct dwc3 *d, unsigned budget)
     ret = pump(d);
     if (ret) { d->failed = ret; return ret; }
     return (int)done;
+}
+void dwc3_clear_failed(struct dwc3 *d)
+{
+    if (d) d->failed = 0;
 }
 size_t dwc3_queue(struct dwc3 *d, const void *bytes, size_t count)
 {
