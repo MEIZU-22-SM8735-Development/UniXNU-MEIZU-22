@@ -145,11 +145,22 @@ jobs:
             UniXNU/out/m2582/*/tree/.cache/fakeroot
             UniXNU/out/m2582/*/tree/build/xnu
 
+      - name: Build the trust-cache bundle
+        # DarwinBoot's ValidTrustCaches() accepts only a version-2 bundle; the staged IPSW members
+        # are IM4P containers, so they are unpacked and repacked here. The bytes are Apple's
+        # original trust modules and are never committed: board.toml pins the resulting hash.
+        working-directory: device
+        run: |
+          test -d ../UniXNU/out/ipsw/24A446
+          python3 scripts/make-trustcaches.py \
+            --ipsw-dir ../UniXNU/out/ipsw/24A446 \
+            --output build/trustcaches.bundle
+
       - name: Package
         working-directory: device
         env:
           UNIXNU_UNIQUE_CHIP_ID: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
-        run: scripts/package.sh --os "${{ inputs.os }}" --uefi ../uefi-sheng
+        run: scripts/package.sh --os "${{ inputs.os }}" --uefi ../uefi-sheng --trust-cache build/trustcaches.bundle
 
       - name: How did the prelink pair the panic addresses
         # The prelink binds a kext call whose kernel function has no native pairing to

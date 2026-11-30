@@ -118,6 +118,19 @@ else
   git -C "$loader" apply --reverse --check "$patch"
 fi
 
+# A release kernel panics unless the trust cache sits below its lowest segment
+# ("TrustCache region is in an unexpected place", arm_vm_init.c), so the image places the cache
+# first in the window and starts the kernel after it. Done as a patch so the core checkout stays
+# at its pinned revision.
+patch="$HERE/core-overlay/patches/darwinboot-trustcache-below-kernel.patch"
+loader="$CORE/drivers/DarwinBoot"
+if git -C "$loader" apply --check "$patch" 2>/dev/null; then
+  git -C "$loader" apply "$patch"
+  echo "darwinboot: trust cache is placed below the kernel for a release image"
+else
+  git -C "$loader" apply --reverse --check "$patch"
+fi
+
 patch="$HERE/core-overlay/patches/darwinboot-text-console.patch"
 loader="$CORE/drivers/DarwinBoot"
 if git -C "$loader" apply --check "$patch" 2>/dev/null; then

@@ -1,0 +1,93 @@
+--- a/DarwinBootPkg/Driver/DarwinBoot.c
++++ b/DarwinBootPkg/Driver/DarwinBoot.c
+@@ -649,14 +649,19 @@
+   UINTN         TrustCacheSize,
+   UINTN         AddonSize,
+   UINTN         PolicySize,
++  UINTN         TrustCacheReserve,
+   LAYOUT        *Layout
+   )
+ {
+-  Layout->Args = ALIGN_VALUE (Address + Kernel->End - Kernel->Base, SIZE_16KB);
++  // A release kernel panics unless the trust cache sits below its lowest segment ("TrustCache region is in an
++  // unexpected place", arm_vm_init.c). The cache therefore goes first in the window and the kernel starts after it.
++  // TrustCacheReserve is a whole number of 2 MiB blocks, so the kernel keeps the block offset DarwinWindowStart
++  // matched against Kernel.Base and the window allocator's choice stays valid.
++  Layout->TrustCache = Address;
++  Layout->Args = ALIGN_VALUE (Address + TrustCacheReserve + Kernel->End - Kernel->Base, SIZE_16KB);
+   Layout->Tree = Layout->Args + EFI_PAGE_SIZE;
+   Layout->Ramdisk = ALIGN_VALUE (Layout->Tree + TreeSize, EFI_PAGE_SIZE);
+-  Layout->TrustCache = Layout->Ramdisk + RamdiskBytes;
+-  Layout->Addon = ALIGN_VALUE (Layout->TrustCache + TrustCacheSize, SIZE_16KB);
++  Layout->Addon = ALIGN_VALUE (Layout->Ramdisk + RamdiskBytes, SIZE_16KB);
+   Layout->Policy = ALIGN_VALUE (Layout->Addon + AddonSize, SIZE_16KB);
+   Layout->Used = ALIGN_VALUE (Layout->Policy + PolicySize, SIZE_16KB) - Address;
+ }
+@@ -787,6 +792,8 @@
+   UINT64                          ArgsAddress;
+   UINT64                          TreeAddress;
+   UINT64                          Used;
++  UINTN                           TrustCacheReserve;
++  UINT64                          KernelAddress;
+   UINT64                          WindowSize;
+   UINT64                          RamdiskAddress;
+   UINTN                           RamdiskOffset;
+@@ -917,6 +924,8 @@
+     Status = EFI_COMPROMISED_DATA;
+     goto Fail;
+   }
++  // Whole blocks, so moving the kernel behind the trust cache keeps its 2 MiB block offset.
++  TrustCacheReserve = ALIGN_VALUE ((UINTN)TrustCacheSize, BLOCK_SIZE);
+   //
+   // The GPU addon (kernel.macho.gpuaddon, scripts/make-gpu-addon.py): files the kernel writes into the Data volume before its addon
+   // mounts. Only its header is checked here; the kernel validates every entry.
+@@ -961,14 +970,15 @@
+     Status = AllocateWindow (&Kernel, WindowSize, &Address);
+     Allocated = WindowSize;
+   } else {
+-    PlaceImage (BLOCK_SIZE + (Kernel.Base & (BLOCK_SIZE - 1)), &Kernel, TreeSize, RamdiskBytes, TrustCacheSize, AddonSize, PolicySize, &Layout);
++    PlaceImage (BLOCK_SIZE + (Kernel.Base & (BLOCK_SIZE - 1)), &Kernel, TreeSize, RamdiskBytes, TrustCacheSize, AddonSize, PolicySize, TrustCacheReserve, &Layout);
+     HeadSize = ALIGN_VALUE (Layout.Used + DARWIN_WINDOW_RESERVE (WindowSize), EFI_PAGE_SIZE);
+     Status = AllocateSpan (&Kernel, WindowSize, HeadSize, &Address);
+     Allocated = HeadSize;
+   }
+   if (EFI_ERROR (Status)) { goto Fail; }
+-  PlaceImage (Address, &Kernel, TreeSize, RamdiskBytes, TrustCacheSize, AddonSize, PolicySize, &Layout);
++  PlaceImage (Address, &Kernel, TreeSize, RamdiskBytes, TrustCacheSize, AddonSize, PolicySize, TrustCacheReserve, &Layout);
+   ArgsAddress = Layout.Args;
++  KernelAddress = Address + TrustCacheReserve;
+   TreeAddress = Layout.Tree;
+   RamdiskAddress = Layout.Ramdisk;
+   TrustCacheAddress = Layout.TrustCache;
+@@ -982,19 +992,19 @@
+   }
+   ZeroMem ((VOID *)(UINTN)Address, (UINTN)Used);
+   for (Index = 0; Index < Kernel.Count; Index++) {
+-    CopyMem ((VOID *)(UINTN)(Address + Kernel.Segments[Index].Address - Kernel.Base),
++    CopyMem ((VOID *)(UINTN)(KernelAddress + Kernel.Segments[Index].Address - Kernel.Base),
+              (UINT8 *)Image + Kernel.Segments[Index].FileOffset, (UINTN)Kernel.Segments[Index].FileSize);
+   }
+   Args = (DARWIN_BOOT_ARGS *)(UINTN)ArgsAddress;
+   Args->Revision = 2;
+   Args->Version = 2;
+   Args->VirtualBase = Kernel.Base;
+-  Args->PhysicalBase = Address;
++  Args->PhysicalBase = KernelAddress;
+   Args->MemorySize = WindowSize;
+   Args->MemorySizeActual = WindowSize;
+   Args->TopOfKernelData = Address + Used;
+   CopyMem (Args->Video, Video, sizeof (Video));
+-  Args->DeviceTree = Kernel.Base + TreeAddress - Address;
++  Args->DeviceTree = Kernel.Base + TreeAddress - KernelAddress;
+   Args->DeviceTreeLength = (UINT32)TreeSize;
+   CopyMem (Args->CommandLine, CommandLine, sizeof (CommandLine));
+   CopyMem ((VOID *)(UINTN)TreeAddress, Tree, TreeSize);
+@@ -1031,7 +1041,7 @@
+   Status = GetMap (&Map, &Capacity, &MapSize, &Key, &Stride);
+   if (EFI_ERROR (Status)) { goto Fail; }
+   Print (L"DARWINBOOT: ARM64 va=0x%lx pa=0x%lx args=0x%lx entry=0x%lx owned=0x%lx\n",
+-         Kernel.Base, Address, ArgsAddress, Address + Kernel.Entry - Kernel.Base, (UINT64)WindowSize);
++         Kernel.Base, KernelAddress, ArgsAddress, KernelAddress + Kernel.Entry - Kernel.Base, (UINT64)WindowSize);
+   if (OutsideOffset != MAX_UINTN) {
+     // As this map gives it; the table XNU reads comes from the map ExitBootServices accepts.
+     OutsideCount = DarwinOutsideRanges (Map, MapSize, Stride, Address, WindowSize, SIZE_64KB, SIZE_1MB,

@@ -185,6 +185,14 @@ dram_size = "0x32a200000"
 # piece is only the renderer -- with no entry_probe_reset_delay the probe block is skipped entirely,
 # and the kernel's own text output (the boot log on the framebuffer console) still prints.
 panic_screen = false
+# The IPSW's two original trust modules (StaticTrustCache + Cryptex1,SystemTrustCache), packed as the
+# version-2 bundle DarwinBoot's ValidTrustCaches accepts: u32 module count, u32 offset table, then
+# each module as a complete version-2 trust cache. scripts/make-trustcaches.py builds it from the
+# profile's staged IPSW members and prints this hash; Apple's bytes are never stored in this
+# repository. Without a trust cache AMFI cannot accept the code launchd executes, so the kernel
+# reaches the root volume and then refuses userland: this is the gate between bsd_init and launchd.
+# CI writes the bundle to build/trustcaches.bundle and passes --trust-cache with it.
+trust_cache_sha256 = ["52f0c3206598d2fcdd2c82f7fc0a1b29720776b14996a1d6ba8f8363ce14146f"]
 # [staged] M1 is "source 4K XNU to the text console": no root volume is mounted, so nothing here
 # asks for one. The arguments that belong to the UFS root stage arrive with it (S4), because
 # native-ufs-root=1 obliges the kernel to carry the sheng PMGR integration and a pmgr=2 stand-in --
