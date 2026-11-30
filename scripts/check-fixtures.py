@@ -178,6 +178,8 @@ def main():
         print(f'  {len(record.get("functions", []))} functions, '
               f'{len(record.get("sites", []))} sites, {len(record.get("data", []))} data checked')
 
+    if failures and checked == 0:
+        sys.exit(f'fixtures: {failures} inconsistency(ies) before any fixture could be checked')
     if wanted is not None and checked == 0:
         # Every fixture was skipped: that is exactly the state in which every reviewed binding
         # disappears from the image while the build reports success.

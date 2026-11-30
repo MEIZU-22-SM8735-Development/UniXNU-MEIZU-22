@@ -30,7 +30,8 @@ MASK64 = (1 << 64) - 1
 
 def targets(report, section):
     found = defaultdict(set)
-    slide = int(str(report.get('collection_slide', '0x0')), 16)
+    slide = report.get('collection_slide', 0)
+    slide = int(slide, 16) if isinstance(slide, str) else int(slide)
     for component, slots in report.get(section, {}).items():
         short = component.split('.')[-1]
         for address in slots:
