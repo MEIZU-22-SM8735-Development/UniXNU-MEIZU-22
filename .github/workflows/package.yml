@@ -149,8 +149,11 @@ jobs:
         # DarwinBoot's ValidTrustCaches() accepts only a version-2 bundle; the staged IPSW members
         # are IM4P containers, so they are unpacked and repacked here. The bytes are Apple's
         # original trust modules and are never committed: board.toml pins the resulting hash.
+        # The release fetches the IPSW itself, so take these two small members first: the payload
+        # step needs the bundle before that fetch happens.
         working-directory: device
         run: |
+          python3 ../UniXNU/unixnu ipsw -D . fetch StaticTrustCache 'Cryptex1,SystemTrustCache'
           test -d ../UniXNU/out/ipsw/24A446
           python3 scripts/make-trustcaches.py \
             --ipsw-dir ../UniXNU/out/ipsw/24A446 \
