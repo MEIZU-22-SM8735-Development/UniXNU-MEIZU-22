@@ -181,9 +181,9 @@ static int acquire(uint64_t *saved_daif)
  */
 static int kdp_acquire(uint64_t *saved_daif, unsigned int *stolen)
 {
+    *stolen = 0;
     if (!ml_get_cpu_count()) return 0;
     __asm__ volatile("mrs %0, daif\nmsr daifset, #3" : "=r"(*saved_daif) :: "memory");
-    *stolen = 0;
     if (__atomic_exchange_n(&usb_busy, 1u, __ATOMIC_ACQUIRE)) {
         if (usb_busy_owner != (unsigned int)cpu_number()) {
             /* Another CPU is in the middle of a transfer; with the machine halted that cannot
@@ -1039,6 +1039,10 @@ int qcom_usb_debug_init(void)
                  * refused command itself is now drawn on the panel by screen_trace(). */
                 native.status.core_result = events;
                 if (!native.status.io_failed && ++enum_failures < 3u) {
+                    /* dwc3_poll() latched this failure and would refuse the next call outright;
+                     * without clearing it the two "retries" below poll nothing and the third
+                     * failure kills the console for the rest of the boot. */
+                    dwc3_clear_failed(native.core);
                     delay_us(0, 100);
                     continue;
                 }

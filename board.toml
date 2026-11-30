@@ -217,9 +217,11 @@ kernel_args = [
   "startup_debug=1",
   # KDP over the same CDC-ACM device. Nothing is armed unless both names are present: the
   # kdp_udp.c patch registers the module's send/receive only when kdp_match_name=usb, and the
-  # module only enables its transport when qcom-usb-kdp=1. Without them a panic just spins in
-  # SavePanicInfo (there is no pram node, so panic_info stays NULL) and the debugger is
-  # unreachable -- with them the panic can be halted and inspected over USB.
+  # module only enables its transport when qcom-usb-kdp=1. [measured 2026-12-01] The panic text
+  # reaches the host either way through the console_write() tee, because every character polls
+  # once; without KDP the flow then blocks in kdp_connect()'s "Waiting for remote debugger
+  # connection." loop, which is also why the module's own panic-drain/END marker never runs on
+  # that path. There is no pram node, so the backlog ring cannot be replayed after a reboot.
   "kdp_match_name=usb",
   "qcom-usb-kdp=1",
 ]
