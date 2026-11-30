@@ -1,0 +1,17 @@
+diff --git a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
+--- a/osfmk/arm64/arm_vm_init.c
++++ b/osfmk/arm64/arm_vm_init.c
+@@ -2294,7 +2294,12 @@ arm_vm_init(uint64_t memory_size, boot_args *args)
+ 
+ 	va_l1 = dynamic_memory_begin;
+ 	va_l1_end = va_l1 + ((2 + (mem_segments * 10)) << 20);
+-	va_l1_end += round_page(args->Video.v_height * args->Video.v_rowBytes);
++	vm_size_t framebuffer_size = round_page(args->Video.v_height * args->Video.v_rowBytes);
++	va_l1_end += framebuffer_size;
++#if defined(XNU_QCOM_USB_DEBUG) && XNU_QCOM_USB_DEBUG
++	/* The early USB screen console maps the framebuffer before initialize_screen(). */
++	va_l1_end += framebuffer_size;
++#endif
+ 	va_l1_end = (va_l1_end + 0x00000000007FFFFFULL) & 0xFFFFFFFFFF800000ULL;
+ 
+ 	cpu_l1_tte = cpu_tte + L1_TABLE_T1_INDEX(va_l1, TCR_EL1_BOOT);

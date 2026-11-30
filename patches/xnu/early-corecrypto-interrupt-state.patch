@@ -1,0 +1,32 @@
+diff --git a/osfmk/prng/prng_random.c b/osfmk/prng/prng_random.c
+--- a/osfmk/prng/prng_random.c
++++ b/osfmk/prng/prng_random.c
+@@ -604,17 +604,22 @@ source_corecrypto14_bootstrap(void)
+ 	if (PE_parse_boot_argn("fips_mode", &mode, sizeof(mode)) && mode != 0) {
+ 		panic("source corecrypto verification requires complete default POST");
+ 	}
++	/* Preserve the bootstrap thread's mask until its normal spllo(). */
++	const boolean_t interrupts_enabled = ml_get_interrupts_enabled();
+ 	kmod_info_t *original = source_corecrypto14_original();
+ 	if (original != NULL) {
+ 		source_corecrypto14_status = source_corecrypto14_start_once(original, NULL);
+-		if (source_corecrypto14_status != KERN_SUCCESS) {
+-			panic("original corecrypto initialization failed: %d", source_corecrypto14_status);
+-		}
+-		return;
++	} else {
++		info.address = (vm_address_t)&_mh_execute_header;
++		source_corecrypto14_status = corecrypto_kext_start(&info, NULL);
++	}
++	if (ml_get_interrupts_enabled() != interrupts_enabled) {
++		(void)ml_set_interrupts_enabled(interrupts_enabled);
+ 	}
+-	info.address = (vm_address_t)&_mh_execute_header;
+-	source_corecrypto14_status = corecrypto_kext_start(&info, NULL);
+ 	if (source_corecrypto14_status != KERN_SUCCESS) {
++		if (original != NULL) {
++			panic("original corecrypto initialization failed: %d", source_corecrypto14_status);
++		}
+ 		panic("source corecrypto initialization failed: %d", source_corecrypto14_status);
+ 	}
+ }

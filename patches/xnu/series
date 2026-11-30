@@ -14,6 +14,11 @@ kernel-stack-shift.patch
 # The source storage runtime registers after vfsinit(); bsd_init calls it behind a weak import so
 # a kernel built without the archive still links.
 source-storage-runtime.patch
+# The original corecrypto provider returns from SYSCTL with A/I/F unmasked.
+# Preserve the caller's state until the bootstrap thread reaches its normal spllo().
+early-corecrypto-interrupt-state.patch
+# Budget L3 tables for the early QCOM screen and the XNU video console mappings.
+early-qcom-framebuffer-va.patch
 # USB console, from drivers/QcomXnuUsbDebug (counterpart of the SM8735 profile and of
 # libQcomXnuUsbDebug.a). The patches stay in the module: it is an independent repository whose
 # patch set is pinned per XNU revision (scripts/xnu_patches.py), and darwin26 is the profile that
