@@ -83,7 +83,7 @@ def main():
         record = json.loads(record_path.read_text().strip().rstrip(','))
         output = staged / (source.stem + '.o')
         command = build.compile_command(record, source, output, includes, [])
-        result = subprocess.run(command, cwd=str(module), text=True,
+        result = subprocess.run(command, cwd=record['directory'], text=True,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         if result.returncode:
             sys.exit(result.stdout[-6000:])

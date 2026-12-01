@@ -58,7 +58,7 @@ def main():
     staged.mkdir(parents=True, exist_ok=True)
     output = staged / 'M2582Gpu.o'
     command = build.compile_command(compile_record, source, output, ['-I', str(source.parent)], [])
-    result = subprocess.run(command, cwd=str(source.parent), text=True,
+    result = subprocess.run(command, cwd=compile_record['directory'], text=True,
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     if result.returncode:
         sys.exit(result.stdout[-6000:])

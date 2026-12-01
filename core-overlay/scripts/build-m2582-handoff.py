@@ -76,7 +76,7 @@ def main():
     # instead of silently using a stale copy.
     includes = ['-I', str(module)]
     command = build.compile_command(compile_record, source, output, includes, [])
-    result = subprocess.run(command, cwd=str(module), text=True,
+    result = subprocess.run(command, cwd=compile_record['directory'], text=True,
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     if result.returncode:
         sys.exit(result.stdout[-6000:])
