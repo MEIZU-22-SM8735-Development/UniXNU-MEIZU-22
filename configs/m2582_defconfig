@@ -82,6 +82,13 @@ CONFIG_XNU_EXTRA_CFLAGS="-Wno-reserved-identifier -Wno-pre-c11-compat -Wno-missi
 # transport resolves it by APFS volume UUID through native_ram_block_volume_seed() (native backend)
 # instead of growing a RAM seed with macOS diskutil. The UUID is the one mkapfs stamped into the
 # window's APFS container by tools/make-data-window.sh.
+# The kernel's Data mount sits behind the owner cache chain (CACHE_MOUNT -> CACHE_STARTUP ->
+# BOOT_MANIFEST), which also mounts this image's SystemOS and hands launchd its dyld cache. The
+# volume UUIDs are the signed policy's own (profile [root]), not another board's defaults.
+CONFIG_XNU_OWNER_CACHE_MOUNT=y
+CONFIG_XNU_OWNER_CACHE_STARTUP=y
+CONFIG_XNU_OWNER_ROOT_VOLUME_UUID="EC9BF0DA-59A1-45AD-8488-E9A736C65655"
+CONFIG_XNU_OWNER_CACHE_VOLUME_UUID="D0A24C2B-F4BD-4C15-B60B-DA7A3E5BE5E6"
 CONFIG_XNU_OWNER_DATA_MOUNT=y
 CONFIG_XNU_NATIVE_RAM_BLOCK=y
 CONFIG_XNU_OWNER_BOOT_MANIFEST=y
