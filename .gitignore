@@ -22,3 +22,6 @@ userdata-root.img
 userdata*.img
 *.dmg
 *.dmg.aea
+# Python bytecode from the build recipes is not source.
+__pycache__/
+*.pyc

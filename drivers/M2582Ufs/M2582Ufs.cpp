@@ -1481,6 +1481,17 @@ static unsigned storeMode (void)
   if (cached < 0) {
     uint32_t value = 0;
     if (!PE_parse_boot_argn ("m2582-data-persist", &value, sizeof (value)) || value > 2) value = 0;
+    // Mode 1 asks for a read-only store. It is refused here instead of honoured: the Data seed is
+    // larger than 2 GiB, a big non-direct disk refuses every write, and on a store that mode 2
+    // already initialised the read-only path loads through a sparse page table that a big disk
+    // never builds -- a null dereference that reads like an unrelated bug. /private/var cannot be
+    // mounted read-only either, so "store off" is the honest answer and the caller then fails with
+    // a clear errno instead.
+    if (value == 1) {
+      IOLog ("NativeUfs: m2582-data-persist=1 (read-only store) is not usable on this board; "
+             "continuing with the store off\n");
+      value = 0;
+    }
     cached = static_cast<int> (value);
   }
   return static_cast<unsigned> (cached);

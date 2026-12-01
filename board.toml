@@ -254,7 +254,7 @@ root_policies = "{tree}/build/m2582-source-storage/root-policies.bin"
 # would wipe the store on every boot.
 title = "m2582 first boot: create the Data store"
 confirm = "The first boot creates the persistent Data store inside the userdata partition. This writes to the UFS partition and only needs to happen once."
-confirm_titles = ["Create the Data store and boot", "Boot without creating it"]
+confirm_titles = ["Create the Data store and boot", "Boot anyway (Data will not be writable)"]
 confirm_args = ["data-reset=1", ""]
 
 [payload.adt]

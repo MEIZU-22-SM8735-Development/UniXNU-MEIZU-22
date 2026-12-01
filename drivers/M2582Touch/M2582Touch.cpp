@@ -92,24 +92,33 @@ static int touchPoll(struct geni_spi *spi, uint8_t *buffer, size_t capacity, boo
     if (geni_spi_transfer(spi, headerTx, headerRx, sizeof(headerRx), 1) != 0) {
         return -1;
     }
-    if (headerRx[0] != TCM_MESSAGE_MARKER) {
-        return 1;
-    }
-    const uint16_t length = (uint16_t)(headerRx[2] | (headerRx[3] << 8));
-    if (length > capacity - TCM_MESSAGE_HEADER) {
-        return -2;
-    }
-    __builtin_memcpy(buffer, headerRx, sizeof(headerRx));
-    // A status answer (IDLE/OK) is a header with no payload, and the second transfer is the only
-    // action that raises chip select: keep_cs maps to GENI_M_PARAM_FRAGMENTATION and this driver
-    // never drives CS by hand. So even a zero-length answer runs one transfer, otherwise the next
-    // frame would be clocked inside the still-open window and the two would merge.
+    // The second transfer is the only action that raises chip select (keep_cs maps to GENI's
+    // M_PARAM_FRAGMENTATION; this driver never drives CS itself). So every path that gets past the
+    // first transfer runs it, including the two that do not return data: an idle controller answers
+    // without the marker, which is the normal probe-only case, and a bad length says so. Deciding
+    // the verdict first and transferring once is what keeps the CS window paired with the header
+    // window instead of staying open until some later successful frame.
     uint8_t payloadTx[TCM_MAX_REPORT];
     __builtin_memset(payloadTx, 0, sizeof(payloadTx));
-    const uint16_t io = length ? length : 1;         // buffer has room for TCM_MAX_REPORT + header
+    const bool marker = headerRx[0] == TCM_MESSAGE_MARKER;
+    uint16_t length = 0;
+    int verdict = 1;                                 // 1 = no marker (idle)
+    if (marker) {
+        length = (uint16_t)(headerRx[2] | (headerRx[3] << 8));
+        if (length > capacity - TCM_MESSAGE_HEADER || length > sizeof(payloadTx)) {
+            verdict = -2;
+        } else {
+            verdict = 0;
+        }
+    }
+    const uint16_t io = (verdict == 0 && length) ? length : 1;   // one byte still closes the window
     if (geni_spi_transfer(spi, payloadTx, buffer + TCM_MESSAGE_HEADER, io, 0) != 0) {
         return -1;
     }
+    if (verdict != 0) {
+        return verdict;
+    }
+    __builtin_memcpy(buffer, headerRx, sizeof(headerRx));
     if (!decode) {
         return 0;
     }
