@@ -88,10 +88,12 @@ archives = [
   # against a symbol-bearing RELEASE build of the same XNU source. sheng's arm64e configuration
   # carries the same entry.
   "build-fileset-release-reference.py --tree . --lto",
-  # The firmware -> kernel handoff page (battery and touch samples, drivers/M2582Handoff). The
-  # archive links in every build, but the KernelConfigTables entry that lets IOKit match it is
-  # behind XNU_M2582_HANDOFF, which this board's defconfig does not define, and start() itself
-  # needs m2582-handoff=1 on the command line. Dormant by default; see docs/FEATURES.md.
+  # The firmware -> kernel handoff page (battery and touch samples, drivers/M2582Handoff). This
+  # list only *builds* the archive: it reaches the link line only through
+  # CONFIG_XNU_EXTRA_LD_ARCHIVES, which this board's defconfig does not name it in, and the
+  # KernelConfigTables entry that lets IOKit match it is behind XNU_M2582_HANDOFF (also undefined).
+  # So the default image has neither the symbols nor the table entry; start() would still need
+  # m2582-handoff=1. Enable recipe: docs/FEATURES.md §3.0 + §3.1.
   "build-m2582-handoff.py",
   # The read-only Adreno 825 probe (drivers/M2582Gpu): it writes no register and exists to collect
   # the three facts the power-up sequence still needs. Same dormancy: the KernelConfigTables entry
@@ -234,10 +236,26 @@ kernel_args = [
   # is lost on reset regardless; with no pram node XNU has no persisted panic area either.
   "kdp_match_name=usb",
   "qcom-usb-kdp=1",
+  # The Data volume travels as the packed seed in data/data-seed.dbrdisk, published read-write by
+  # RamBlock. Mode 2 is the writable one: mode 1 opens the UFS store read-only, the seed disk is
+  # larger than 2 GiB, and a big non-direct disk refuses every write -- while /private/var is
+  # mounted read-write, so that mount would fail and kern_exec would panic with the errno. The
+  # store also has to exist before the first use; [payload.install] below creates it.
+  "m2582-data-persist=2",
 ]
 
 # S4: the 544-byte signed headers travel in this bundle; the hash tables ride in the root image.
 root_policies = "{tree}/build/m2582-source-storage/root-policies.bin"
+
+[payload.install]
+# The first boot has to create the persistent store: a store that was never initialised opens as
+# "kept", leaves the overlay inactive and the seed disk stays non-writable. This menu entry is the
+# only place that can pass data-reset=1, and it must stay a menu choice -- left in kernel_args it
+# would wipe the store on every boot.
+title = "m2582 first boot: create the Data store"
+confirm = "The first boot creates the persistent Data store inside the userdata partition. This writes to the UFS partition and only needs to happen once."
+confirm_titles = ["Create the Data store and boot", "Boot without creating it"]
+confirm_args = ["data-reset=1", ""]
 
 [payload.adt]
 # The ADT generator reads this value as hex. The iPhone18,1 / V53AP profile
@@ -325,7 +343,7 @@ props = [
 # capacity-matching owner policy (a third window has none, so root preparation refuses *all* of
 # them), and window-backed media are write-protected while /private/var needs a read-write mount.
 # The supported channel is this seed: native_ram_block_volume_seed() finds the NativeRamBlock-backed
-# volume by UUID and publishes it read-write, and `m2582-data-persist=1` makes the driver's store
+# volume by UUID and publishes it read-write, and `m2582-data-persist=2` makes the driver's store
 # overlay the writes back into the UFS partition, so they survive a reboot.
 data_ramdisk = "data/data-seed.dbrdisk"
 

@@ -44,6 +44,8 @@ struct m2582_touch_point {
 };
 
 struct m2582_touch_sample {
+    /* The consumer de-duplicates on this value, so a producer must fill it (0 is treated as "no
+     * sample"): a snapshot page that never advances it only ever publishes its first sample. */
     uint32_t timestamp_us;
     uint8_t points;
     uint8_t buttons;      /* bit0: 主键（若有） */

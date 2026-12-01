@@ -99,12 +99,16 @@ static int touchPoll(struct geni_spi *spi, uint8_t *buffer, size_t capacity, boo
     if (length > capacity - TCM_MESSAGE_HEADER) {
         return -2;
     }
-    memcpy(buffer, headerRx, sizeof(headerRx));
-    if (length) {
-        uint8_t payloadTx[TCM_MAX_REPORT] = {0};
-        if (geni_spi_transfer(spi, payloadTx, buffer + TCM_MESSAGE_HEADER, length, 0) != 0) {
-            return -1;
-        }
+    __builtin_memcpy(buffer, headerRx, sizeof(headerRx));
+    // A status answer (IDLE/OK) is a header with no payload, and the second transfer is the only
+    // action that raises chip select: keep_cs maps to GENI_M_PARAM_FRAGMENTATION and this driver
+    // never drives CS by hand. So even a zero-length answer runs one transfer, otherwise the next
+    // frame would be clocked inside the still-open window and the two would merge.
+    uint8_t payloadTx[TCM_MAX_REPORT];
+    __builtin_memset(payloadTx, 0, sizeof(payloadTx));
+    const uint16_t io = length ? length : 1;         // buffer has room for TCM_MAX_REPORT + header
+    if (geni_spi_transfer(spi, payloadTx, buffer + TCM_MESSAGE_HEADER, io, 0) != 0) {
+        return -1;
     }
     if (!decode) {
         return 0;
@@ -299,9 +303,12 @@ M2582Touch::start (IOService *provider)
     }
 
     fRunning = true;
+    // Taken before the thread starts: a thread that is never scheduled must not miss its retain.
+    retain ();
     if (kernel_thread_start (pollLoop, this, &fThread) != KERN_SUCCESS) {
         fRunning = false;
         fThread = THREAD_NULL;
+        release ();
         return false;
     }
     IOLog ("M2582Touch: polling every %u ms\n", kDefaultPollMs);
@@ -331,9 +338,6 @@ M2582Touch::pollLoop (void *argument, wait_result_t)
 {
     M2582Touch *self = (M2582Touch *) argument;
 
-    // Hold a reference for the thread's lifetime: stop() can be reached while this loop still runs,
-    // and without the reference the object could be freed under the next self->fRunning read.
-    self->retain ();
     while (self->fRunning) {
         int result = touchPoll (&self->fSpi, self->fBuffer, sizeof (self->fBuffer), self->fReportEnabled);
         if (result == 0) {

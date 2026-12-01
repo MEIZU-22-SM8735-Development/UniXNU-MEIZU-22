@@ -89,7 +89,7 @@ M2582Handoff::start (IOService *provider)
 	fRunning = false;
 	fExited = false;
 	fThread = THREAD_NULL;
-	fLastTouchTimestamp = 0;
+	fLastTouchTimestamp = ~0u;   // 0 is the producer's "unset" value; ~0 forces the first publish
 	fBatteryTicks = 0;
 	fTouchSamples = 0;
 
@@ -135,9 +135,13 @@ M2582Handoff::start (IOService *provider)
 	setProperty ("M2582HandoffBytes", (unsigned long long) bytes, 64);
 
 	fRunning = true;
+	// The reference belongs to the thread but is taken before it starts: a thread that is never
+	// scheduled would otherwise miss its own retain and the object could be freed under it.
+	retain ();
 	if (kernel_thread_start (pollLoop, this, &fThread) != KERN_SUCCESS) {
 		fRunning = false;
 		fThread = THREAD_NULL;
+		release ();
 		return false;
 	}
 	IOLog ("M2582Handoff: consuming %llx+%llx every %d ms\n", (unsigned long long) physical,
@@ -159,9 +163,6 @@ M2582Handoff::pollLoop (void *argument, wait_result_t)
 {
 	M2582Handoff *self = (M2582Handoff *) argument;
 
-	// A reference for the thread's lifetime: stop() may run while this loop is still executing, and
-	// without it the object can be freed under the next self->fRunning read.
-	self->retain ();
 	while (self->fRunning) {
 		if (m2582_handoff_validate (self->fPage)) {
 			self->publishTouch (self->fPage);

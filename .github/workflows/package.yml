@@ -163,7 +163,11 @@ jobs:
         working-directory: device
         env:
           UNIXNU_UNIQUE_CHIP_ID: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
+        # The Data seed is a build input, not a board.toml path: `unixnu` only reads [build]
+        # data_ramdisk from unixnu.local.toml or the command line, so a board.toml entry would be
+        # silently ignored and CONFIG_XNU_OWNER_DATA_MOUNT would fail the payload step.
         run: scripts/package.sh --os "${{ inputs.os }}" --uefi ../uefi-sheng --trust-cache build/trustcaches.bundle
+          --data-ramdisk data/data-seed.dbrdisk
 
       - name: How did the prelink pair the panic addresses
         # The prelink binds a kext call whose kernel function has no native pairing to

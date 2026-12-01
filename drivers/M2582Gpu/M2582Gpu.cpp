@@ -25,8 +25,9 @@
 //   m2582-gpu-base=0x3d00000  m2582-gpucc=0x3d90000  m2582-gmu=0x3d37000
 //   m2582-gxclk=0x3d64000     m2582-gpusmmu=0x3da0000  m2582-cxmem=0x3d9e000
 //
-// The module is not in board.toml's archives and the KernelConfigTables entry is behind
-// XNU_M2582_GPU (docs/FEATURES.md §3.3), so an image that ships the archive still never matches it.
+// The module is in board.toml's archives, but that list only builds it: it reaches the link line
+// through CONFIG_XNU_EXTRA_LD_ARCHIVES, and the KernelConfigTables entry is behind XNU_M2582_GPU
+// (docs/FEATURES.md §3.3). An image that ships the built archive therefore still never matches it.
 #include <IOKit/IOService.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
@@ -110,8 +111,14 @@ M2582Gpu::probeGpucc (const Window &gpucc, const Window &gxclk)
 {
     uint32_t cx = readReg (gpucc, kGpuCcCxGdsc);
     uint32_t gx = readReg (gxclk, kGpuCcGxGdsc);
-    IOLog ("M2582Gpu: GPUCC CX_GDSC=%08x (%s) GX_GDSC=%08x (%s)\n", cx,
-        (cx & 0x80000000u) ? "on" : "off", gx, (gx & 0x80000000u) ? "on" : "off");
+    if (gxclk.base == nullptr) {
+        // An unmapped window reads as 0xffffffff, whose bit 31 would report "on": say so instead.
+        IOLog ("M2582Gpu: GPUCC CX_GDSC=%08x (%s) GX_GDSC=unmapped\n", cx,
+            (cx & 0x80000000u) ? "on" : "off");
+    } else {
+        IOLog ("M2582Gpu: GPUCC CX_GDSC=%08x (%s) GX_GDSC=%08x (%s)\n", cx,
+            (cx & 0x80000000u) ? "on" : "off", gx, (gx & 0x80000000u) ? "on" : "off");
+    }
     // The full dump is what a follow-up commit turns into a table: keep the addresses in the log so
     // the next boot can be compared against this one.
     IOLog ("M2582Gpu: GPUCC bases gpucc=%llx gxclk=%llx\n", (unsigned long long) gpucc.physical,
