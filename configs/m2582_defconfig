@@ -77,3 +77,12 @@ CONFIG_XNU_EXTRA_LD_ARCHIVES="-Wl,-force_load,{tree}/build/m2582-source-storage/
 # line 282), so the seven -Wno-* defaults are repeated verbatim before this board's additions.
 # Dropping one of them turns a warning into an error and stops the kernel build.
 CONFIG_XNU_EXTRA_CFLAGS="-Wno-reserved-identifier -Wno-pre-c11-compat -Wno-missing-designated-field-initializers -Wno-suggest-override -Wno-unnecessary-virtual-specifier -Wno-suggest-destructor-override -Wno-ms-bitfield-padding -DXNU_QCOM_USB_DEBUG=1 -I{tree}/scripts/qcom-xnu-usb-debug/include"
+
+# Persistent Data for launchd (/private/var): this board keeps the Data volume in a UFS window, so the
+# transport resolves it by APFS volume UUID through native_ram_block_volume_seed() (native backend)
+# instead of growing a RAM seed with macOS diskutil. The UUID is the one mkapfs stamped into the
+# window's APFS container by tools/make-data-window.sh.
+CONFIG_XNU_OWNER_DATA_MOUNT=y
+CONFIG_XNU_NATIVE_RAM_BLOCK=y
+CONFIG_XNU_OWNER_BOOT_MANIFEST=y
+CONFIG_XNU_OWNER_DATA_VOLUME_UUID="44444444-5555-6666-7777-888888888888"

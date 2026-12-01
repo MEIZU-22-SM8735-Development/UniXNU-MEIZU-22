@@ -131,6 +131,17 @@ else
   git -C "$loader" apply --reverse --check "$patch"
 fi
 
+# The payload seed check assumes Data always travels as a RAM seed; this board keeps it in a UFS
+# window and resolves it by UUID, so allow a native backend without --data-ramdisk. Done as a patch
+# because the core checkout stays at its pinned revision.
+patch="$HERE/core-overlay/patches/payload-native-data.patch"
+if git -C "$CORE" apply --check "$patch" 2>/dev/null; then
+  git -C "$CORE" apply "$patch"
+  echo "payload: a native UFS Data volume needs no RAM seed"
+else
+  git -C "$CORE" apply --reverse --check "$patch"
+fi
+
 patch="$HERE/core-overlay/patches/darwinboot-text-console.patch"
 loader="$CORE/drivers/DarwinBoot"
 if git -C "$loader" apply --check "$patch" 2>/dev/null; then
