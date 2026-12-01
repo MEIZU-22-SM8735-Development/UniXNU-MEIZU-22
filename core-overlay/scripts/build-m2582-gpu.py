@@ -16,10 +16,24 @@ import importlib.util
 import json
 import os
 import subprocess
+import shutil
 import sys
 from pathlib import Path
 
-from unixnu.util import tool
+
+def tool(*names):
+    """First available name, in preference order.
+
+    `unixnu.util.tool()` takes one name and a hint string: on macOS there is no llvm-ar (Xcode's
+    `ar` is the LLVM archiver under a different name), so a recipe has to try the names itself.
+    """
+    for name in names:
+        found = shutil.which(name)
+        if found:
+            return found
+    sys.exit('none of ' + ', '.join(names) + ' is installed; install the Xcode command line tools '
+             'on macOS, or scripts/linux/setup-toolchain.py on Linux')
+
 
 ROOT = Path(__file__).resolve().parents[1]
 OBJECTS = Path('build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837')
