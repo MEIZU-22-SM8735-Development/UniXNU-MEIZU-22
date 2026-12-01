@@ -105,7 +105,7 @@ M2582Handoff::start (IOService *provider)
 	// The property is raw OSData: copy instead of aliasing it, so an unaligned or differently
 	// aligned property buffer cannot fault on the load.
 	uint64_t words[2] = {0, 0};
-	memcpy (words, region->getBytesNoCopy (), sizeof (words));
+	__builtin_memcpy (words, region->getBytesNoCopy (), sizeof (words));
 	const uint64_t physical = words[0];
 	const uint64_t bytes = words[1];
 	chosen->release ();

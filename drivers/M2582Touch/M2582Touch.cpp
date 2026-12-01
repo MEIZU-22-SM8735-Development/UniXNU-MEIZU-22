@@ -237,7 +237,7 @@ M2582Touch::start (IOService *provider)
     IOLog ("M2582Touch: se=%llx qup=%llx sclk=%u speed=%u report=%u\n", (unsigned long long) se,
         (unsigned long long) qup, fSclkHz, fSpeedHz, (unsigned) fReportEnabled);
 
-    memset (&fSpi, 0, sizeof (fSpi));
+    __builtin_memset (&fSpi, 0, sizeof (fSpi));
     fSpi.se.ctx = (void *) seBase;
     fSpi.se.rd = readSE;
     fSpi.se.wr = writeSE;
