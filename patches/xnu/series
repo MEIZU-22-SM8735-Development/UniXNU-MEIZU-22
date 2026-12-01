@@ -39,3 +39,11 @@ device:drivers/QcomXnuUsbDebug/patches/darwin26/0002-qcom-usb-debug-worker.patch
 # checked with osfmk/kdp/kdp_udp.o's own record; both flags stay opt-in in kernel_args, so the
 # default console image is unchanged.
 device:drivers/QcomXnuUsbDebug/patches/darwin26/0003-qcom-usb-debug-kdp.patch
+# The dormant feature services: drivers/M2582Handoff (battery state, temperatures and touch samples
+# the firmware publishes, because it already owns SPI4 and the PMIC GLINK context) and
+# drivers/M2582Gpu (the read-only Adreno 825 probe that collects the facts a power-up sequence
+# needs). Both are IOResources children with no device-tree node of their own, so IOKit can only
+# reach them through this table. Every hunk is behind `#if XNU_M2582_HANDOFF` / `#if XNU_M2582_GPU`,
+# which configs/m2582_defconfig does NOT define: the archives link, but nothing matches them, and
+# each start() would still need its own boot argument. docs/FEATURES.md has the enable recipes.
+device:patches/xnu/m2582-feature-personalities.patch

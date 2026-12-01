@@ -44,6 +44,11 @@ fill(struct m2582_handoff_page *page)
 	page->battery.charger_online = 1;
 	page->battery.status = 1;
 	page->battery.present = 1;
+	page->thermal.cpu_deci_c = 412;
+	page->thermal.gpu_deci_c = 398;
+	page->thermal.battery_deci_c = 291;
+	page->thermal.charger_deci_c = 305;
+	page->thermal.valid_mask = M2582_THERMAL_CPU | M2582_THERMAL_BATTERY;
 }
 
 int
@@ -64,6 +69,8 @@ main(void)
 	assert(page->version == M2582_HANDOFF_VERSION);
 	assert(!(page->seq & 1u));
 	assert(page->touch[5].point[0].x == 105 && page->battery.soc_pct == 73);
+	assert(page->thermal.cpu_deci_c == 412 && page->thermal.valid_mask ==
+	       (M2582_THERMAL_CPU | M2582_THERMAL_BATTERY));
 	puts("PASS: a sealed page validates and keeps its samples");
 
 	/* A producer that is mid-write (odd seq) must be rejected, not read. */
@@ -134,20 +141,43 @@ main(void)
 	assert(m2582_handoff_validate(page));
 	puts("PASS: sealing after a wrap keeps the page valid");
 
-	/* The battery block stays inside the page and is covered by the CRC. */
+	/* The battery and thermal blocks stay inside the page and are covered by the CRC. */
 	fill(page);
 	seal(page);
 	const size_t battery_at = offsetof(struct m2582_handoff_page, battery);
 	const size_t battery_end = battery_at + sizeof(page->battery);
+	const size_t thermal_at = offsetof(struct m2582_handoff_page, thermal);
+	const size_t thermal_end = thermal_at + sizeof(page->thermal);
 	assert(battery_end <= sizeof(*page));            /* tail alignment padding is allowed */
+	assert(thermal_end <= sizeof(*page));
 	assert(m2582_handoff_crc_bytes() ==
-	       battery_end - offsetof(struct m2582_handoff_page, touch_head));
+	       thermal_end - offsetof(struct m2582_handoff_page, touch_head));
 	page->battery.soc_pct = 12;
 	assert(!m2582_handoff_validate(page));   /* changed without re-sealing */
 	m2582_handoff_begin(page);
 	m2582_handoff_seal(page);
 	assert(m2582_handoff_validate(page) && page->battery.soc_pct == 12);
-	puts("PASS: the battery block is inside the covered range");
+	/* A temperature written into the covered range is equally protected. */
+	page->thermal.gpu_deci_c = 777;
+	assert(!m2582_handoff_validate(page));
+	m2582_handoff_begin(page);
+	m2582_handoff_seal(page);
+	assert(m2582_handoff_validate(page) && page->thermal.gpu_deci_c == 777);
+	puts("PASS: the battery and thermal blocks are inside the covered range");
+
+	/* A v1 page (the previous layout) must not be read as v2: the version is checked on its own,
+	 * with a CRC that is otherwise correct, so this cannot pass by accident on a checksum mismatch
+	 * (seal() stamps the current version, which is why the page is sealed first and the version
+	 * changed afterwards). */
+	fill(page);
+	seal(page);
+	page->version = 1u;
+	page->crc32 = m2582_handoff_crc32(
+	    (const uint8_t *)page + offsetof(struct m2582_handoff_page, touch_head),
+	    m2582_handoff_crc_bytes());
+	m2582_handoff_barrier();
+	assert(!m2582_handoff_validate(page));
+	puts("PASS: a page of another version fails closed");
 
 	free(page);
 	return 0;

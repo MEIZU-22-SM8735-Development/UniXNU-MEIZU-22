@@ -88,6 +88,15 @@ archives = [
   # against a symbol-bearing RELEASE build of the same XNU source. sheng's arm64e configuration
   # carries the same entry.
   "build-fileset-release-reference.py --tree . --lto",
+  # The firmware -> kernel handoff page (battery and touch samples, drivers/M2582Handoff). The
+  # archive links in every build, but the KernelConfigTables entry that lets IOKit match it is
+  # behind XNU_M2582_HANDOFF, which this board's defconfig does not define, and start() itself
+  # needs m2582-handoff=1 on the command line. Dormant by default; see docs/FEATURES.md.
+  "build-m2582-handoff.py",
+  # The read-only Adreno 825 probe (drivers/M2582Gpu): it writes no register and exists to collect
+  # the three facts the power-up sequence still needs. Same dormancy: the KernelConfigTables entry
+  # is behind XNU_M2582_GPU and start() needs m2582-gpu-probe=N plus the window addresses.
+  "build-m2582-gpu.py",
 ]
 
 # [kernel.prelink] — intentionally NOT set on this board.

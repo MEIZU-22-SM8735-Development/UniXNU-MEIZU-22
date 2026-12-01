@@ -1,39 +1,57 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 //
-// SKELETON, not built yet: no board.toml archive entry selects it and it has never run on hardware.
-// It records the shape the glue must take, with the two things that are still missing named where
-// they are needed (GPIO/IRQ access and the TCM framing constants).
+// Synaptics TCM touch over the GENI SPI controller, XNU side.
 //
-// The stack it plugs into (docs/research/04-touch-synaptics-tcm.md):
+// The stack (docs/research/04-touch-synaptics-tcm.md):
 //
-//   QcomGeniSpi (core, built into the kernel)  -> geni_spi_init / setup / set_clock / transfer
-//   this file                                  -> TCM2 command + report loop
-//   HID glue (sheng's NativeHidInput.cpp)      -> IOHIDDevice digitizer, reads the seqlock below
+//   QcomGeniSpi (core component)   -> geni_spi_init / setup / set_clock / transfer
+//   this file                      -> SE4 mapping, TCM2 message loop, report decode
+//   HID glue (sheng's NativeInput) -> reads the seqlock below
 //
-// The seqlock hand-off is the contract the HID glue already expects, so publishing through it is
-// what makes the existing glue reusable:
+// Default off, twice over. The archive is not in this board's `archives` list and the
+// KernelConfigTables entry that lets IOKit match it is behind XNU_M2582_TOUCH (see
+// docs/FEATURES.md); even when both are on, start() returns false unless the command line carries
+// m2582-touch=1.
 //
-//   extern volatile uint32_t native_touch_seq, native_touch_count, native_touch_hid_reports;
-//   extern volatile int native_touch_xs[12], native_touch_ys[12], native_touch_ids[12];
-#include <stdint.h>
-
-#include "TcmFrame.h"
+// The controller's address cannot come from the device tree: the ADT converter refuses to export
+// spi@a90000 (0xa90000 sits below the 16 MiB arm-io window base, see dts/m2582.dts), so the two
+// windows are boot arguments instead:
+//
+//   m2582-touch=1                  enable (probe-only unless m2582-touch-report=1)
+//   m2582-touch-se=0xa90000        serial-engine window
+//   m2582-touch-qup=0xac0000       QUP wrapper window (hardware version only)
+//   m2582-touch-sclk=100000000     input clock of the SE (gcc's se-clk; not derivable offline)
+//   m2582-touch-speed=1000000      SPI clock to request (the mainline node asks for 1 MHz)
+//   m2582-touch-report=1           also send ENABLE_REPORT and consume touch reports
+//
+// Probe-only (the default once enabled) reads frames and logs what it sees. That is deliberate: the
+// SET_REPORT_CONFIG opcode is *not* one of the verified constants in TcmFrame.h, and a controller
+// answering in a layout we did not request would decode as garbage. Proving the link first
+// (marker 0xa5, an IDENTIFY report) is the step that makes the next one safe.
+#include <IOKit/IOService.h>
+#include <IOKit/IOLib.h>
+#include <IOKit/IOMemoryDescriptor.h>
+#include <libkern/libkern.h>
+#include <pexpert/pexpert.h>
+#include <kern/thread.h>
+#include <sys/param.h>
 
 extern "C" {
-struct geni_spi;
-int geni_spi_init(struct geni_spi *spi);
-int geni_spi_setup(struct geni_spi *spi, unsigned mode, unsigned chip_select);
-int geni_spi_set_clock(struct geni_spi *spi, unsigned speed_hz, unsigned sclk_hz, unsigned clk_sel);
-int geni_spi_transfer(struct geni_spi *spi, const uint8_t *tx, uint8_t *rx, size_t len, int keep_cs);
+#include "GeniSpi.h"
+#include "TcmFrame.h"
 
-// Published for the HID glue; the values are the same arrays and widths it reads today.
+// Published for the HID glue; the same arrays and widths it reads today. The firmware-page consumer
+// (drivers/M2582Handoff) defines these as weak, so exactly one transport owns them at link time:
+// the SPI transport here wins, and a board with only the handoff page keeps the weak copy.
 volatile uint32_t native_touch_seq;
 volatile uint32_t native_touch_count;
 volatile uint32_t native_touch_hid_reports;
 volatile int native_touch_xs[12], native_touch_ys[12], native_touch_ids[12];
 }
 
-static const unsigned kSpiClockHz = 15000000;   // [measured] meizu-m2582-touch.dtsi
+static const unsigned kDefaultSpiSpeedHz = 1000000;     // [measured] meizu-m2582-touch.dtsi, the child node
+static const unsigned kDefaultSclkHz = 100000000;       // gcc se-clk; overridable, see the header comment
+static const unsigned kDefaultPollMs = 4;               // 120 Hz input, four polls per frame
 
 // Publish one decoded report. The sequence bump is what the HID glue uses as a seqlock; write the
 // payload first and keep the counter odd only across the update.
@@ -53,9 +71,6 @@ static void publish(const TcmReport &report)
 
 // One poll: read a response into `buffer`, validate it, and decode a touch report if that is what
 // came back. Returns 0 on success or on "nothing to report", negative on a transport/protocol error.
-//
-// TODO(S5): the attention GPIO (gpio176, level low) and the reset line (gpio189) need a GPIO
-// provider; the ADT carries them as data cells for that reason. Until then the caller must poll.
 extern "C" int m2582_touch_poll(struct geni_spi *spi, uint8_t *buffer, size_t capacity)
 {
     TcmMessage message;
@@ -86,14 +101,235 @@ extern "C" int m2582_touch_poll(struct geni_spi *spi, uint8_t *buffer, size_t ca
     return 0;
 }
 
-// TODO(S5): start() must
-//   1. reset the controller (gpio189 low -> high, reset-active-ms from the vendor keys),
-//   2. geni_spi_init / setup(SPI_MODE_0, cs 0) / set_clock(kSpiClockHz, ...),
-//   3. send SET_TOUCH_REPORT_CONFIG with tcm_default_report_config()'s entities, then
-//      tcm_command_enable_report(), and poll or wire the attention interrupt,
-//   4. register the HID glue.
-extern "C" int m2582_touch_start(struct geni_spi *spi)
+class M2582Touch : public IOService
 {
-    (void)spi;
-    return 0;
+    OSDeclareDefaultStructors (M2582Touch)
+
+public:
+    bool start (IOService *provider) override;
+    void stop (IOService *provider) override;
+
+private:
+    static void pollLoop (void *argument, wait_result_t waitResult);
+    static uint32_t readSE (void *context, uint32_t reg);
+    static void writeSE (void *context, uint32_t reg, uint32_t value);
+    static uint32_t readQUP (void *context, uint32_t reg);
+    static void writeQUP (void *context, uint32_t reg, uint32_t value);
+    static void delayUS (void *context, unsigned us);
+    bool mapWindow (uint64_t physical, uint64_t bytes, OSSharedPtr<IOMemoryMap> &map, uintptr_t *base);
+    void sendEnableReport (void);
+
+    struct geni_spi fSpi;
+    OSSharedPtr<IOMemoryMap> fSeMap;
+    OSSharedPtr<IOMemoryMap> fQupMap;
+    uint8_t fBuffer[TCM_MESSAGE_HEADER + TCM_MAX_REPORT];
+    volatile bool fRunning;
+    volatile bool fReportEnabled;
+    thread_t fThread;
+    unsigned fSclkHz;
+    unsigned fSpeedHz;
+    uint64_t fFrames;
+    uint64_t fErrors;
+};
+
+OSDefineMetaClassAndStructors (M2582Touch, IOService)
+
+uint32_t
+M2582Touch::readSE (void *context, uint32_t reg)
+{
+    return *(volatile uint32_t *) ((uintptr_t) context + reg);
+}
+
+void
+M2582Touch::writeSE (void *context, uint32_t reg, uint32_t value)
+{
+    *(volatile uint32_t *) ((uintptr_t) context + reg) = value;
+}
+
+uint32_t
+M2582Touch::readQUP (void *context, uint32_t reg)
+{
+    return *(volatile uint32_t *) ((uintptr_t) context + reg);
+}
+
+void
+M2582Touch::writeQUP (void *context, uint32_t reg, uint32_t value)
+{
+    *(volatile uint32_t *) ((uintptr_t) context + reg) = value;
+}
+
+void
+M2582Touch::delayUS (void *, unsigned us)
+{
+    IODelay (us);
+}
+
+bool
+M2582Touch::mapWindow (uint64_t physical, uint64_t bytes, OSSharedPtr<IOMemoryMap> &map, uintptr_t *base)
+{
+    IODeviceMemory *memory = IODeviceMemory::withRange (physical, bytes);
+    if (memory == nullptr) {
+        return false;
+    }
+    // Device registers: uncached, so each read reaches the engine instead of a stale CPU line.
+    map = OSSharedPtr<IOMemoryMap> (memory->map (kIOMapAnywhere | kIOMapInhibitCache), OSNoRetain);
+    memory->release ();
+    if (!map) {
+        return false;
+    }
+    *base = (uintptr_t) map->getVirtualAddress ();
+    return *base != 0;
+}
+
+bool
+M2582Touch::start (IOService *provider)
+{
+    unsigned enabled = 0;
+
+    // Default off: no argument, no service, no MMIO.
+    if (!PE_parse_boot_argn ("m2582-touch", &enabled, sizeof (enabled)) || enabled != 1) {
+        return false;
+    }
+    if (!IOService::start (provider)) {
+        return false;
+    }
+    fRunning = false;
+    fReportEnabled = false;
+    fThread = THREAD_NULL;
+    fFrames = 0;
+    fErrors = 0;
+    fSclkHz = kDefaultSclkHz;
+    fSpeedHz = kDefaultSpiSpeedHz;
+
+    unsigned long long se = 0, qup = 0, sclk = 0, speed = 0, report = 0;
+    const bool haveSE = PE_parse_boot_argn ("m2582-touch-se", &se, sizeof (se));
+    const bool haveQUP = PE_parse_boot_argn ("m2582-touch-qup", &qup, sizeof (qup));
+    (void) PE_parse_boot_argn ("m2582-touch-sclk", &sclk, sizeof (sclk));
+    (void) PE_parse_boot_argn ("m2582-touch-speed", &speed, sizeof (speed));
+    (void) PE_parse_boot_argn ("m2582-touch-report", &report, sizeof (report));
+    if (!haveSE || se == 0 || (se & 0xfff)) {
+        IOLog ("M2582Touch: m2582-touch-se is required (the ADT does not export spi@a90000)\n");
+        return false;
+    }
+    if (sclk >= 1000000 && sclk <= 400000000) {
+        fSclkHz = (unsigned) sclk;
+    }
+    if (speed >= 100000 && speed <= 50000000) {
+        fSpeedHz = (unsigned) speed;
+    }
+    fReportEnabled = report == 1;
+
+    uintptr_t seBase = 0, qupBase = 0;
+    if (!mapWindow (se, 0x4000, fSeMap, &seBase)) {
+        IOLog ("M2582Touch: cannot map SE window %llx\n", (unsigned long long) se);
+        return false;
+    }
+    if (!haveQUP || qup == 0) {
+        // geni_spi_read_info() reads QUPV3_HW_VER_REG from the wrapper, so it is as mandatory as the
+        // SE window rather than an optional extra.
+        IOLog ("M2582Touch: m2582-touch-qup is required (GENI reads the wrapper's hardware version)\n");
+        return false;
+    }
+    if (!mapWindow (qup, 0x2000, fQupMap, &qupBase)) {
+        IOLog ("M2582Touch: cannot map QUP wrapper %llx\n", (unsigned long long) qup);
+        return false;
+    }
+    IOLog ("M2582Touch: se=%llx qup=%llx sclk=%u speed=%u report=%u\n", (unsigned long long) se,
+        (unsigned long long) qup, fSclkHz, fSpeedHz, (unsigned) fReportEnabled);
+
+    memset (&fSpi, 0, sizeof (fSpi));
+    fSpi.se.ctx = (void *) seBase;
+    fSpi.se.rd = readSE;
+    fSpi.se.wr = writeSE;
+    fSpi.se.delay_us = delayUS;
+    if (qupBase != 0) {
+        fSpi.wrapper.ctx = (void *) qupBase;
+        fSpi.wrapper.rd = readQUP;
+        fSpi.wrapper.wr = writeQUP;
+    }
+    fSpi.oversampling = 8;
+    fSpi.tx_wm = 0;
+    fSpi.poll_limit = 100000;
+    fSpi.poll_only = 1;
+
+    int result = geni_spi_init (&fSpi);
+    if (result != 0) {
+        IOLog ("M2582Touch: geni_spi_init failed: %d\n", result);
+        return false;
+    }
+    result = geni_spi_setup (&fSpi, 0 /* SPI mode 0 */, 0 /* chip select */);
+    if (result != 0) {
+        IOLog ("M2582Touch: geni_spi_setup failed: %d\n", result);
+        return false;
+    }
+    result = geni_spi_set_clock (&fSpi, fSpeedHz, fSclkHz, 0);
+    if (result != 0) {
+        IOLog ("M2582Touch: geni_spi_set_clock(%u,%u) failed: %d\n", fSpeedHz, fSclkHz, result);
+        return false;
+    }
+    IOLog ("M2582Touch: GENI SE ready, proto=%u fw=%x hwparam=%x\n", fSpi.info.protocol,
+        fSpi.info.fw_revision, fSpi.info.hw_param0);
+
+    if (fReportEnabled) {
+        sendEnableReport ();
+    }
+
+    fRunning = true;
+    if (kernel_thread_start (pollLoop, this, &fThread) != KERN_SUCCESS) {
+        fRunning = false;
+        fThread = THREAD_NULL;
+        return false;
+    }
+    IOLog ("M2582Touch: polling every %u ms\n", kDefaultPollMs);
+    return true;
+}
+
+// ENABLE_REPORT (0x05) is one of the verified command bytes: 0xa5, code, length little endian, then
+// the payload the controller answers in. Kept separate from the poll loop so a probe-only image
+// never writes to the controller at all.
+void
+M2582Touch::sendEnableReport (void)
+{
+    uint8_t command[TCM_MESSAGE_HEADER + 2];
+    command[0] = TCM_MESSAGE_MARKER;
+    command[1] = tcm_command_enable_report ();
+    command[2] = 0;                     // payload length: the status is the whole answer
+    command[3] = 0;
+    int result = geni_spi_transfer (&fSpi, command, nullptr, sizeof (command), 1);
+    IOLog ("M2582Touch: ENABLE_REPORT sent: %d\n", result);
+    if (result != 0) {
+        fReportEnabled = false;
+    }
+}
+
+void
+M2582Touch::pollLoop (void *argument, wait_result_t)
+{
+    M2582Touch *self = (M2582Touch *) argument;
+
+    while (self->fRunning) {
+        int result = m2582_touch_poll (&self->fSpi, self->fBuffer, sizeof (self->fBuffer));
+        if (result == 0) {
+            self->fFrames++;
+        } else if (result != -2) {
+            // -2 is "no valid marker": normal while the controller is idle between reports.
+            if ((self->fErrors++ & 0xff) == 0) {
+                IOLog ("M2582Touch: poll error %d (frames=%llu, errors=%llu)\n", result,
+                    self->fFrames, self->fErrors);
+            }
+        }
+        IOSleep (kDefaultPollMs);
+    }
+}
+
+void
+M2582Touch::stop (IOService *provider)
+{
+    fRunning = false;
+    if (fThread != THREAD_NULL) {
+        IOSleep (20);
+        thread_deallocate (fThread);
+        fThread = THREAD_NULL;
+    }
+    IOService::stop (provider);
 }

@@ -1,0 +1,25 @@
+--- a/iokit/KernelConfigTables.cpp
++++ b/iokit/KernelConfigTables.cpp
+@@ -88,4 +88,22 @@
+     "     'IOProbeScore'    = 500:32;"
+     "   }"
+ #endif
++#if defined(XNU_M2582_HANDOFF) && XNU_M2582_HANDOFF
++    "   ,{"
++    "     'IOClass'         = M2582Handoff;"
++    "     'IOMatchCategory' = M2582Handoff;"
++    "     'IOProviderClass' = IOResources;"
++    "     'IOResourceMatch' = IOBSD;"
++    "     'IOProbeScore'    = 1000:32;"
++    "   }"
++#endif
++#if defined(XNU_M2582_GPU) && XNU_M2582_GPU
++    "   ,{"
++    "     'IOClass'         = M2582Gpu;"
++    "     'IOMatchCategory' = M2582Gpu;"
++    "     'IOProviderClass' = IOResources;"
++    "     'IOResourceMatch' = IOBSD;"
++    "     'IOProbeScore'    = 1000:32;"
++    "   }"
++#endif
+     ")";

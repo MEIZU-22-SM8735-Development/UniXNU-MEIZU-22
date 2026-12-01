@@ -1,0 +1,74 @@
+#!/usr/bin/env python3
+"""
+Build libM2582Gpu.a for the Meizu 22 (the read-only Adreno 825 probe).
+
+The module writes nothing: it maps the GPUCC, GMU and GPU windows and reports what it finds, so a
+single boot produces the three facts the 22-step power-up sequence needs (docs/FEATURES.md §4) that
+cannot be obtained offline.
+
+Staging: build/m2582-gpu/libM2582Gpu.a. The KernelConfigTables entry that lets IOKit match it is
+behind XNU_M2582_GPU, which this board's defconfig does not define, and start() needs
+m2582-gpu-probe=N plus the window addresses on the command line: an image that ships the archive
+still behaves exactly like one that does not.
+"""
+import argparse
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+from unixnu.util import tool
+
+ROOT = Path(__file__).resolve().parents[1]
+OBJECTS = Path('build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837')
+RECORD = Path('iokit/DEVELOPMENT/IOPlatformExpert.cpo.json')
+
+
+def helper(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--tree', type=Path, default=ROOT)
+    parser.add_argument('--device', type=Path)
+    parser.add_argument('--check-inputs', action='store_true')
+    args = parser.parse_args()
+    tree = args.tree.resolve()
+    device = args.device or (Path(os.environ['UNIXNU_DEVICE']) if os.environ.get('UNIXNU_DEVICE') else tree)
+    device = device.resolve()
+    source = device / 'drivers/M2582Gpu/M2582Gpu.cpp'
+    if not source.is_file():
+        parser.error(f'{source} is missing; the device repository is not the expected one')
+    record = tree / OBJECTS / RECORD
+    if args.check_inputs:
+        print(f'M2582Gpu inputs - {source.name} - PASS')
+        return
+    if not record.is_file():
+        parser.error(f'compile record missing: {record}; run unixnu build kernel once')
+
+    build = helper('source_compile', tree / 'scripts/build-sheng-source-drivers.py')
+    compile_record = json.loads(record.read_text().strip().rstrip(','))
+    staged = tree / 'build/m2582-gpu'
+    staged.mkdir(parents=True, exist_ok=True)
+    output = staged / 'M2582Gpu.o'
+    command = build.compile_command(compile_record, source, output, ['-I', str(source.parent)], [])
+    result = subprocess.run(command, cwd=str(source.parent), text=True,
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    if result.returncode:
+        sys.exit(result.stdout[-6000:])
+
+    ar = tool('llvm-ar', 'ar')
+    archive = staged / 'libM2582Gpu.a'
+    archive.unlink(missing_ok=True)
+    subprocess.run([ar, 'rcs', str(archive), str(output)], check=True)
+    print(f'M2582Gpu: archive={archive.relative_to(tree)} bytes={archive.stat().st_size} - PASS')
+
+
+if __name__ == '__main__':
+    main()

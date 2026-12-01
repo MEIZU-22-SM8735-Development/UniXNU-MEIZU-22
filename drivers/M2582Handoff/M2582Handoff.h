@@ -13,8 +13,9 @@
  *   - 读取方（内核）要求 magic、version、crc32 全对，seq 为偶数，否则**整页丢弃**，不猜测半页数据；
  *   - 任一计数超过容量即视为"生产者不健康"，消费者按 seq 归零重新同步，绝不越界读。
  *
- * 这一页同时承载触摸与电池，因此两侧共用一个版本号：任何布局改动都要同时改 UEFI 与内核，
- * 并提升 M2582_HANDOFF_VERSION。
+ * 这一页同时承载触摸、电池与温度，因此两侧共用一个版本号：任何布局改动都要同时改 UEFI 与内核，
+ * 并提升 M2582_HANDOFF_VERSION（v2 增加了 thermal 块，v1 的写入方会被内核当作"版本不符"整页丢弃，
+ * 这是有意的：半页布局绝不能混用）。
  */
 #ifndef M2582_HANDOFF_H
 #define M2582_HANDOFF_H
@@ -23,7 +24,7 @@
 #include <stdint.h>
 
 #define M2582_HANDOFF_MAGIC 0x4D32353832484F31ull /* "M2582HO1" little endian */
-#define M2582_HANDOFF_VERSION 1u
+#define M2582_HANDOFF_VERSION 2u
 #define M2582_HANDOFF_PAGE_BYTES 4096u
 
 /* 触摸环：32 条样本（120 Hz 下约 270 ms 历史），每条最多 10 个触点。 */
@@ -58,6 +59,23 @@ struct m2582_battery_block {
     uint32_t reserved;
 };
 
+/* 温度块（v2）：摄氏度 ×10，valid_mask 的位标记哪一路是真实读数。
+ * 固件侧的来源：CPU/GPU 走 PMIC ADC 与 ADSP 的 thermal 通道，电池/充电器走 PMIC 电量计；
+ * 内核只读，不参与降频决策（iOS 的 thermal 管理归用户态与 AppleSMC 语义，见 docs/FEATURES.md）。 */
+#define M2582_THERMAL_CPU     0x1u
+#define M2582_THERMAL_GPU     0x2u
+#define M2582_THERMAL_BATTERY 0x4u
+#define M2582_THERMAL_CHARGER 0x8u
+
+struct m2582_thermal_block {
+    int32_t cpu_deci_c;
+    int32_t gpu_deci_c;
+    int32_t battery_deci_c;
+    int32_t charger_deci_c;
+    uint32_t valid_mask;
+    uint32_t reserved[3];
+};
+
 struct m2582_handoff_page {
     uint64_t magic;
     uint32_t version;
@@ -69,6 +87,7 @@ struct m2582_handoff_page {
     uint32_t reserved0;
     struct m2582_touch_sample touch[M2582_TOUCH_RING];
     struct m2582_battery_block battery;
+    struct m2582_thermal_block thermal;
 };
 
 static inline uint32_t m2582_handoff_crc32(const void *bytes, size_t count)
@@ -88,7 +107,7 @@ static inline uint32_t m2582_handoff_crc32(const void *bytes, size_t count)
  * （填充随编译器变化，不能进摘要，否则两侧会对不上）。 */
 static inline size_t m2582_handoff_crc_bytes(void)
 {
-    return offsetof(struct m2582_handoff_page, battery) + sizeof(struct m2582_battery_block) -
+    return offsetof(struct m2582_handoff_page, thermal) + sizeof(struct m2582_thermal_block) -
            offsetof(struct m2582_handoff_page, touch_head);
 }
 

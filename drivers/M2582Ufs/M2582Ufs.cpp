@@ -2588,14 +2588,12 @@ static void captureMissingMedia (const char *uuid)
   OSSafeReleaseNULL (matching);
 }
 
-// The kernel's offline owner mounts resolve their volumes through these three hooks: the SystemOS
-// mount (XNU_OWNER_CACHE_MOUNT) names the cache volume by UUID and asks whether a device is
-// authorized, and the scratch Data mount (XNU_OWNER_DATA_MOUNT) reuses the same lookup. They are
-// therefore compiled in every configuration, including NATIVE_VERIFIED_BLOCK=1, where the readiness
-// test above replaces mediaUnderWindow but the device lookup below is still what the kernel calls.
-// This transport owns the media verdict, so the bring-up verdict authorizes the published windows
-// and the lookup matches the IOMedia by the APFS volume UUID the kernel passes. The kernel then
-// mounts that volume and hands launchd DYLD_SHARED_CACHE_DIR pointing at its dyld cache.
+#if !defined(NATIVE_VERIFIED_BLOCK) || !NATIVE_VERIFIED_BLOCK
+// Offline owner cache mount (XNU_OWNER_CACHE_MOUNT) needs the transport to name the SystemOS volume
+// device and to state whether a device is authorized. This build carries no signature policy, so the
+// bring-up verdict authorizes the published windows and the lookup matches the IOMedia by the APFS
+// volume UUID the kernel passes (8846FE78-... in the selected image). The kernel then mounts that
+// volume and hands launchd DYLD_SHARED_CACHE_DIR pointing at its dyld cache.
 extern "C" int native_verified_block_root_authorized (dev_t device)
 {
   return device != NODEV;
@@ -2675,12 +2673,7 @@ extern "C" int native_verified_block_volume_device (const char *uuid, dev_t *dev
   }
   return 0;
 }
-
-// The kernel's XNU_OWNER_DATA_MOUNT path resolves the persistent Data volume through
-// native_ram_block_volume_seed(), which the RamBlock component owns (its own checkout, patched by
-// this board's overlay so a window with no NativeRamBlock provider is its own seed). The lookup is
-// the same IOMedia UUID match native_verified_block_volume_device() performs for the SystemOS
-// mount, so this transport adds no second definition of the seed hook.
+#endif
 
 // Used only for objects that were never started/published. Started objects
 // retain their owner references even on a later failure; clients can have I/O.

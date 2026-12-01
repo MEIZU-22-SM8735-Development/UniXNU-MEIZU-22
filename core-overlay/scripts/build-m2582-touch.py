@@ -1,0 +1,95 @@
+#!/usr/bin/env python3
+"""
+Build libM2582Touch.a for the Meizu 22 (Synaptics TCM over the GENI SPI controller).
+
+Two translation units, each with the kernel's own record:
+
+  M2582Touch.cpp   IOKit C++ (the SE windows, the poll thread, the seqlock publish)
+  TcmFrame.c       C (the protocol decoder, the same file the host test compiles)
+
+The decoder is deliberately shared with drivers/M2582Touch/Test: the bytes it parses are the ones
+the controller sends, so the tests and the kernel must agree on one implementation.
+
+Staging, because a defconfig may only name paths inside the build tree:
+
+  build/m2582-touch/libM2582Touch.a
+
+The module is *not* in board.toml's archives by default, and QcomGeniSpi is not in the component
+list either: see docs/FEATURES.md §3.2 for the enable recipe. Nothing here touches hardware; the
+service itself returns false without m2582-touch=1.
+"""
+import argparse
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+from unixnu.util import tool
+
+ROOT = Path(__file__).resolve().parents[1]
+OBJECTS = Path('build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837')
+CPP_RECORD = Path('iokit/DEVELOPMENT/IOPlatformExpert.cpo.json')
+C_RECORD = Path('osfmk/DEVELOPMENT/startup.o.json')
+
+
+def helper(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--tree', type=Path, default=ROOT)
+    parser.add_argument('--device', type=Path)
+    parser.add_argument('--check-inputs', action='store_true')
+    args = parser.parse_args()
+    tree = args.tree.resolve()
+    device = args.device or (Path(os.environ['UNIXNU_DEVICE']) if os.environ.get('UNIXNU_DEVICE') else tree)
+    device = device.resolve()
+    module = device / 'drivers/M2582Touch'
+    sources = [module / 'M2582Touch.cpp', module / 'TcmFrame.c']
+    for source in sources:
+        if not source.is_file():
+            parser.error(f'{source} is missing; the device repository is not the expected one')
+    geni = tree / 'drivers/QcomGeniSpi'
+    if not (geni / 'GeniSpi.h').is_file():
+        parser.error(f'{geni}/GeniSpi.h is missing; add "QcomGeniSpi" to board.toml components '
+                     '(docs/FEATURES.md §3.2)')
+    cpp_record = tree / OBJECTS / CPP_RECORD
+    c_record = tree / OBJECTS / C_RECORD
+    for record in (cpp_record, c_record):
+        if not record.is_file():
+            parser.error(f'compile record missing: {record}; run unixnu build kernel once')
+    if args.check_inputs:
+        print(f'M2582Touch inputs - {[s.name for s in sources]} + GeniSpi.h - PASS')
+        return
+
+    build = helper('source_compile', tree / 'scripts/build-sheng-source-drivers.py')
+    staged = tree / 'build/m2582-touch'
+    staged.mkdir(parents=True, exist_ok=True)
+    includes = ['-I', str(module), '-I', str(geni)]
+    objects = []
+    for source in sources:
+        record_path = cpp_record if source.suffix == '.cpp' else c_record
+        record = json.loads(record_path.read_text().strip().rstrip(','))
+        output = staged / (source.stem + '.o')
+        command = build.compile_command(record, source, output, includes, [])
+        result = subprocess.run(command, cwd=str(module), text=True,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        if result.returncode:
+            sys.exit(result.stdout[-6000:])
+        objects.append(output)
+
+    ar = tool('llvm-ar', 'ar')
+    archive = staged / 'libM2582Touch.a'
+    archive.unlink(missing_ok=True)
+    subprocess.run([ar, 'rcs', str(archive), *[str(o) for o in objects]], check=True)
+    print(f'M2582Touch: archive={archive.relative_to(tree)} bytes={archive.stat().st_size} - PASS')
+
+
+if __name__ == '__main__':
+    main()
