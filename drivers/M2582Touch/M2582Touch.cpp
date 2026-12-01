@@ -58,15 +58,15 @@ static const unsigned kDefaultPollMs = 4;               // 120 Hz input, four po
 static void publish(const TcmReport &report)
 {
     uint32_t count = report.count < 12 ? report.count : 12;
-    native_touch_seq++;
+    native_touch_seq = native_touch_seq + 1;
     for (uint32_t i = 0; i < count; i++) {
         native_touch_xs[i] = report.objects[i].x;
         native_touch_ys[i] = report.objects[i].y;
         native_touch_ids[i] = report.objects[i].id;
     }
     native_touch_count = count;
-    native_touch_hid_reports++;
-    native_touch_seq++;
+    native_touch_hid_reports = native_touch_hid_reports + 1;
+    native_touch_seq = native_touch_seq + 1;
 }
 
 // One poll. Two transfers per message, because the controller answers only while the host clocks:

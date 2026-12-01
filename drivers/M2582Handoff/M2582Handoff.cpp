@@ -207,15 +207,15 @@ M2582Handoff::publishTouch (const struct m2582_handoff_page *page)
 	if (count > 12u) {
 		count = 12u;
 	}
-	native_touch_seq++;
+	native_touch_seq = native_touch_seq + 1;
 	for (uint32_t index = 0; index < count; index++) {
 		native_touch_xs[index] = sample->point[index].x;
 		native_touch_ys[index] = sample->point[index].y;
 		native_touch_ids[index] = sample->point[index].contact_id;
 	}
 	native_touch_count = count;
-	native_touch_hid_reports++;
-	native_touch_seq++;
+	native_touch_hid_reports = native_touch_hid_reports + 1;
+	native_touch_seq = native_touch_seq + 1;
 	fTouchSamples++;
 }
 
