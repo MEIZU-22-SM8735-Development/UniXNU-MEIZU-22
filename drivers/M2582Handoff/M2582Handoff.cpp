@@ -26,6 +26,7 @@
 #include <pexpert/pexpert.h>
 #include <kern/thread.h>
 #include <kern/processor.h>
+#include <arm/cpu_topology.h>
 #include <machine/machine_routines.h>
 #include <vm/vm_kern.h>
 #include <sys/param.h>
@@ -141,7 +142,7 @@ M2582Handoff::start (IOService *provider)
 	// many processors the machine layer actually registered. A single-CPU boot reports 1/1 here even
 	// though the device tree lists all eight cores, which is what a missing or rejected PSCI conduit
 	// looks like from the kernel side.
-	ml_topology_info_t *topology = ml_get_topology_info ();
+	const ml_topology_info_t *topology = ml_get_topology_info ();
 	if (topology != nullptr) {
 		IOLog ("M2582Handoff: topology num_cpus=%u boot_cpu=%u\n", topology->num_cpus,
 		    (unsigned) ml_get_boot_cpu_number ());
