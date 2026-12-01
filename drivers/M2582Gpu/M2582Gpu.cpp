@@ -121,8 +121,13 @@ M2582Gpu::probeGpucc (const Window &gpucc, const Window &gxclk)
     }
     // The full dump is what a follow-up commit turns into a table: keep the addresses in the log so
     // the next boot can be compared against this one.
-    IOLog ("M2582Gpu: GPUCC bases gpucc=%llx gxclk=%llx\n", (unsigned long long) gpucc.physical,
-        (unsigned long long) gxclk.physical);
+    if (gxclk.base == nullptr) {
+        IOLog ("M2582Gpu: GPUCC bases gpucc=%llx gxclk=unmapped\n",
+            (unsigned long long) gpucc.physical);
+    } else {
+        IOLog ("M2582Gpu: GPUCC bases gpucc=%llx gxclk=%llx\n", (unsigned long long) gpucc.physical,
+            (unsigned long long) gxclk.physical);
+    }
 }
 
 // Step 3: the GMU side. GMU_AHB_VAL carries the HFI handshake flag/ack pair the firmware version is
