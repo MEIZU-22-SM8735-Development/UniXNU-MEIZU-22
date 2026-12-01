@@ -131,31 +131,6 @@ else
   git -C "$loader" apply --reverse --check "$patch"
 fi
 
-# The payload seed check assumes Data always travels as a RAM seed; this board keeps it in a UFS
-# window and resolves it by UUID, so allow a native backend without --data-ramdisk. Done as a patch
-# because the core checkout stays at its pinned revision.
-patch="$HERE/core-overlay/patches/payload-native-data.patch"
-if git -C "$CORE" apply --check "$patch" 2>/dev/null; then
-  git -C "$CORE" apply "$patch"
-  echo "payload: a native UFS Data volume needs no RAM seed"
-else
-  git -C "$CORE" apply --reverse --check "$patch"
-fi
-
-# native_ram_block_volume_seed() is the kernel's only entry point for the Data volume, and upstream
-# only accepts a volume that a NativeRamBlock backs: it asks each provider for a seed extent. This
-# board keeps Data in a UFS window, so a volume with no NativeRamBlock provider is its own seed and
-# takes the extent from IOMedia. Done as a patch (the RamBlock component is a submodule, so the
-# patch applies inside that checkout) because both checkouts stay at their pinned revisions.
-patch="$HERE/core-overlay/patches/ram-block-window-seed.patch"
-ramblock="$CORE/drivers/RamBlock"
-if git -C "$ramblock" apply --check "$patch" 2>/dev/null; then
-  git -C "$ramblock" apply "$patch"
-  echo "ram-block: a window with no NativeRamBlock provider is its own seed"
-else
-  git -C "$ramblock" apply --reverse --check "$patch"
-fi
-
 patch="$HERE/core-overlay/patches/darwinboot-text-console.patch"
 loader="$CORE/drivers/DarwinBoot"
 if git -C "$loader" apply --check "$patch" 2>/dev/null; then

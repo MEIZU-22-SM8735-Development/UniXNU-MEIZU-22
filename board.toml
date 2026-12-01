@@ -249,7 +249,7 @@ owned_memory_size = "0x10000000"
 # Measured APFS volume UUID from the iPhone18,1_27.0.1_24A446 restore OS image (Rave24A446.V53OS).
 root_match_volume_uuid = "EC9BF0DA-59A1-45AD-8488-E9A736C65655"
 packed_data_ramdisk = true
-persistent_data = false
+persistent_data = true   # owner Data lives in the UFS store, so the ADT must not declare ephemeral storage
 unique_chip_id = "required"
 # [measured] 8 cores, MPIDR Aff1 0..0x700 (Aff0 = 0)
 cpu_regs = "0,0x100,0x200,0x300,0x400,0x500,0x600,0x700"
@@ -315,6 +315,19 @@ props = [
   { name = "label", type = "s", value = "cont_splash_region" },
   { name = "reg", type = "x", value = ["0x0", "0xfc800000", "0x0", "0x2b00000"] },
 ]
+
+[build]
+# The first-install Data seed. It is a 4 GiB APFS container whose volume UUID is the one
+# configs/m2582_defconfig names (44444444-5555-6666-7777-888888888888), packed with
+# drivers/DarwinBoot/Test/packed_ramdisk.py so only its nonzero pages travel: 73,840 bytes.
+#
+# A raw UFS window cannot carry Data: the verified build authenticates every window against a
+# capacity-matching owner policy (a third window has none, so root preparation refuses *all* of
+# them), and window-backed media are write-protected while /private/var needs a read-write mount.
+# The supported channel is this seed: native_ram_block_volume_seed() finds the NativeRamBlock-backed
+# volume by UUID and publishes it read-write, and `m2582-data-persist=1` makes the driver's store
+# overlay the writes back into the UFS partition, so they survive a reboot.
+data_ramdisk = "data/data-seed.dbrdisk"
 
 [package]
 # The UniXNU core checkout, relative to this repository. scripts/package.sh reads it.

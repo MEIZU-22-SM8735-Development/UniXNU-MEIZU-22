@@ -64,9 +64,11 @@ private:
 
 	struct m2582_handoff_page *fPage;
 	volatile bool fRunning;
+	volatile bool fExited;
 	thread_t fThread;
 	uint32_t fLastTouchTimestamp;
 	uint32_t fBatteryTicks;
+	uint64_t fTouchSamples;
 };
 
 OSDefineMetaClassAndStructors (M2582Handoff, IOService)
@@ -85,9 +87,11 @@ M2582Handoff::start (IOService *provider)
 	}
 	fPage = nullptr;
 	fRunning = false;
+	fExited = false;
 	fThread = THREAD_NULL;
 	fLastTouchTimestamp = 0;
 	fBatteryTicks = 0;
+	fTouchSamples = 0;
 
 	// The firmware advertises the page in the device tree: one 16-byte OSData, { physical, bytes }.
 	// Both ends treat it as a raw window, exactly like the GPU addon region.
@@ -155,6 +159,9 @@ M2582Handoff::pollLoop (void *argument, wait_result_t)
 {
 	M2582Handoff *self = (M2582Handoff *) argument;
 
+	// A reference for the thread's lifetime: stop() may run while this loop is still executing, and
+	// without it the object can be freed under the next self->fRunning read.
+	self->retain ();
 	while (self->fRunning) {
 		if (m2582_handoff_validate (self->fPage)) {
 			self->publishTouch (self->fPage);
@@ -165,6 +172,8 @@ M2582Handoff::pollLoop (void *argument, wait_result_t)
 		}
 		IOSleep (kM2582HandoffPollMs);
 	}
+	self->fExited = true;
+	self->release ();
 }
 
 // Publish the newest sample. The producer leaves touch_head just past the sample it wrote, so the
@@ -173,9 +182,12 @@ M2582Handoff::pollLoop (void *argument, wait_result_t)
 void
 M2582Handoff::publishTouch (const struct m2582_handoff_page *page)
 {
+	// validate() ran just before this, but the producer may begin a new sample in between. Remember
+	// the sequence, sample, then re-read it: an odd or changed value means the sample is in flight.
+	const uint32_t seq = page->seq;
 	uint32_t head = page->touch_head;
 
-	if (head >= M2582_TOUCH_RING) {
+	if ((seq & 1u) || head >= M2582_TOUCH_RING) {
 		return;
 	}
 	const struct m2582_touch_sample *sample =
@@ -184,6 +196,11 @@ M2582Handoff::publishTouch (const struct m2582_handoff_page *page)
 		return;
 	}
 	fLastTouchTimestamp = sample->timestamp_us;
+
+	m2582_handoff_barrier ();
+	if (page->seq != seq) {
+		return;                 // rewritten while we read: drop this round
+	}
 
 	uint32_t count = sample->points;
 	if (count > 12u) {
@@ -198,6 +215,7 @@ M2582Handoff::publishTouch (const struct m2582_handoff_page *page)
 	native_touch_count = count;
 	native_touch_hid_reports++;
 	native_touch_seq++;
+	fTouchSamples++;
 }
 
 void
@@ -208,28 +226,31 @@ M2582Handoff::publishBattery (const struct m2582_handoff_page *page)
 
 	setProperty ("M2582BatteryPresent", (bool) (battery->present != 0));
 	setProperty ("M2582BatteryVoltageUV", (unsigned long long) (int64_t) battery->voltage_uv, 64);
-	setProperty ("M2582BatteryCurrentUA", (unsigned long long) (int64_t) battery->current_ua, 64);
+	setProperty ("M2582BatteryCurrentUA", (unsigned long long) (uint32_t) battery->current_ua, 32);
 	setProperty ("M2582BatterySoCPct", (unsigned long long) (int64_t) battery->soc_pct, 64);
-	setProperty ("M2582BatteryTempDeciC", (unsigned long long) (int64_t) battery->temp_deci_c, 64);
+	setProperty ("M2582BatteryTempDeciC", (unsigned long long) (uint32_t) battery->temp_deci_c, 32);
 	setProperty ("M2582BatteryChargerOnline", (unsigned long long) battery->charger_online, 64);
 	setProperty ("M2582BatteryStatus", (unsigned long long) battery->status, 64);
 
 	// The thermal block is advisory: the firmware owns the policy (JEITA and throttling stay
 	// there), and nothing in the kernel reads these values to make decisions.
 	setProperty ("M2582ThermalValidMask", (unsigned long long) thermal->valid_mask, 64);
+	// A reader without the HID glue (this board ships no consumer yet) can still see that samples
+	// are arriving: the counter is what ioreg reports.
+	setProperty ("M2582TouchSamples", (unsigned long long) fTouchSamples, 64);
 	if (thermal->valid_mask & M2582_THERMAL_CPU) {
-		setProperty ("M2582ThermalCPUDeciC", (unsigned long long) (int64_t) thermal->cpu_deci_c, 64);
+		setProperty ("M2582ThermalCPUDeciC", (unsigned long long) (uint32_t) thermal->cpu_deci_c, 32);
 	}
 	if (thermal->valid_mask & M2582_THERMAL_GPU) {
-		setProperty ("M2582ThermalGPUDeciC", (unsigned long long) (int64_t) thermal->gpu_deci_c, 64);
+		setProperty ("M2582ThermalGPUDeciC", (unsigned long long) (uint32_t) thermal->gpu_deci_c, 32);
 	}
 	if (thermal->valid_mask & M2582_THERMAL_BATTERY) {
 		setProperty ("M2582ThermalBatteryDeciC",
-		    (unsigned long long) (int64_t) thermal->battery_deci_c, 64);
+		    (unsigned long long) (uint32_t) thermal->battery_deci_c, 32);
 	}
 	if (thermal->valid_mask & M2582_THERMAL_CHARGER) {
 		setProperty ("M2582ThermalChargerDeciC",
-		    (unsigned long long) (int64_t) thermal->charger_deci_c, 64);
+		    (unsigned long long) (uint32_t) thermal->charger_deci_c, 32);
 	}
 }
 
@@ -238,9 +259,9 @@ M2582Handoff::stop (IOService *provider)
 {
 	fRunning = false;
 	if (fThread != THREAD_NULL) {
-		// The loop sleeps 8 ms at most, so this wait is bounded; the thread itself is gone once it
-		// observes fRunning == false, and the reference is released here, not from inside the thread.
-		IOSleep (50);
+		for (unsigned spin = 0; spin < 200 && !fExited; spin++) {
+			IOSleep (1);
+		}
 		thread_deallocate (fThread);
 		fThread = THREAD_NULL;
 	}

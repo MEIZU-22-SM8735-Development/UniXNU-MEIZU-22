@@ -72,6 +72,11 @@ def main():
     staged = tree / 'build/m2582-touch'
     staged.mkdir(parents=True, exist_ok=True)
     includes = ['-I', str(module), '-I', str(geni)]
+    # GeniSpi.c is compiled here rather than through `component:QcomGeniSpi`: that catalog entry
+    # has build = [] and outputs = [], so archive_plan() produces nothing for it and the link would
+    # ask for geni_spi_init()/setup()/set_clock()/transfer() with no definition in sight. The
+    # component stays in [components] include as the interface declaration it is.
+    sources = [*sources, geni / 'GeniSpi.c']
     objects = []
     for source in sources:
         record_path = cpp_record if source.suffix == '.cpp' else c_record

@@ -69,24 +69,47 @@ static void publish(const TcmReport &report)
     native_touch_seq++;
 }
 
-// One poll: read a response into `buffer`, validate it, and decode a touch report if that is what
-// came back. Returns 0 on success or on "nothing to report", negative on a transport/protocol error.
-extern "C" int m2582_touch_poll(struct geni_spi *spi, uint8_t *buffer, size_t capacity)
+// One poll. Two transfers per message, because the controller answers only while the host clocks:
+// first the 4-byte header (marker, code, little-endian length), then exactly the declared payload
+// with chip select held across the pair. A single fixed 260-byte read (the first version) never sees
+// RX_FIFO_LAST: with tx = NULL the engine does not drive the clock, so the controller never answers.
+//
+// `decode` is false in probe-only mode: the bytes are counted and logged, but nothing is published,
+// because without SET_REPORT_CONFIG the controller's answer is not the layout we would decode.
+// Returns 0 for "a message was read", 1 for "no marker" (idle), negative on a transport error.
+static int touchPoll(struct geni_spi *spi, uint8_t *buffer, size_t capacity, bool decode)
 {
     TcmMessage message;
     TcmEntity config[TCM_MAX_ENTITIES];
     size_t config_length;
     TcmReport report;
+    uint8_t headerTx[TCM_MESSAGE_HEADER] = {0};
+    uint8_t headerRx[TCM_MESSAGE_HEADER] = {0};
 
-    if (geni_spi_transfer(spi, nullptr, buffer, capacity, 1) != 0) {
+    if (capacity < TCM_MESSAGE_HEADER) {
         return -1;
     }
-    // One SPI read yields one message: a 4-byte header (marker 0xa5, code, little-endian length)
-    // followed by the payload, which a touch report answers in the shape of the config sent.
-    TcmResult parsed = tcm_message_parse(buffer, capacity, &message);
-    if (parsed == TCM_BAD_STATUS || parsed == TCM_BAD_MARKER) {
+    if (geni_spi_transfer(spi, headerTx, headerRx, sizeof(headerRx), 1) != 0) {
+        return -1;
+    }
+    if (headerRx[0] != TCM_MESSAGE_MARKER) {
+        return 1;
+    }
+    const uint16_t length = (uint16_t)(headerRx[2] | (headerRx[3] << 8));
+    if (length > capacity - TCM_MESSAGE_HEADER) {
         return -2;
     }
+    memcpy(buffer, headerRx, sizeof(headerRx));
+    if (length) {
+        uint8_t payloadTx[TCM_MAX_REPORT] = {0};
+        if (geni_spi_transfer(spi, payloadTx, buffer + TCM_MESSAGE_HEADER, length, 0) != 0) {
+            return -1;
+        }
+    }
+    if (!decode) {
+        return 0;
+    }
+    TcmResult parsed = tcm_message_parse(buffer, TCM_MESSAGE_HEADER + length, &message);
     if (parsed != TCM_OK || !message.is_report || message.code != TCM_REPORT_TOUCH) {
         return 0;
     }
@@ -125,6 +148,7 @@ private:
     uint8_t fBuffer[TCM_MESSAGE_HEADER + TCM_MAX_REPORT];
     volatile bool fRunning;
     volatile bool fReportEnabled;
+    volatile bool fExited;
     thread_t fThread;
     unsigned fSclkHz;
     unsigned fSpeedHz;
@@ -195,6 +219,7 @@ M2582Touch::start (IOService *provider)
     }
     fRunning = false;
     fReportEnabled = false;
+    fExited = false;
     fThread = THREAD_NULL;
     fFrames = 0;
     fErrors = 0;
@@ -247,8 +272,7 @@ M2582Touch::start (IOService *provider)
         fSpi.wrapper.rd = readQUP;
         fSpi.wrapper.wr = writeQUP;
     }
-    fSpi.oversampling = 8;
-    fSpi.tx_wm = 0;
+    // oversampling and tx_wm are derived by geni_spi_init() from the engine's HW_PARAM registers.
     fSpi.poll_limit = 100000;
     fSpi.poll_only = 1;
 
@@ -290,7 +314,7 @@ M2582Touch::start (IOService *provider)
 void
 M2582Touch::sendEnableReport (void)
 {
-    uint8_t command[TCM_MESSAGE_HEADER + 2];
+    uint8_t command[TCM_MESSAGE_HEADER];
     command[0] = TCM_MESSAGE_MARKER;
     command[1] = tcm_command_enable_report ();
     command[2] = 0;                     // payload length: the status is the whole answer
@@ -307,12 +331,17 @@ M2582Touch::pollLoop (void *argument, wait_result_t)
 {
     M2582Touch *self = (M2582Touch *) argument;
 
+    // Hold a reference for the thread's lifetime: stop() can be reached while this loop still runs,
+    // and without the reference the object could be freed under the next self->fRunning read.
+    self->retain ();
     while (self->fRunning) {
-        int result = m2582_touch_poll (&self->fSpi, self->fBuffer, sizeof (self->fBuffer));
+        int result = touchPoll (&self->fSpi, self->fBuffer, sizeof (self->fBuffer), self->fReportEnabled);
         if (result == 0) {
-            self->fFrames++;
-        } else if (result != -2) {
-            // -2 is "no valid marker": normal while the controller is idle between reports.
+            if (self->fFrames++ == 0) {
+                IOLog ("M2582Touch: first message (report=%u)\n", (unsigned) self->fReportEnabled);
+            }
+        } else if (result != 1) {
+            // 1 is "no marker": the controller is idle between reports. Anything else is a real error.
             if ((self->fErrors++ & 0xff) == 0) {
                 IOLog ("M2582Touch: poll error %d (frames=%llu, errors=%llu)\n", result,
                     self->fFrames, self->fErrors);
@@ -320,6 +349,8 @@ M2582Touch::pollLoop (void *argument, wait_result_t)
         }
         IOSleep (kDefaultPollMs);
     }
+    self->fExited = true;
+    self->release ();
 }
 
 void
@@ -327,7 +358,9 @@ M2582Touch::stop (IOService *provider)
 {
     fRunning = false;
     if (fThread != THREAD_NULL) {
-        IOSleep (20);
+        for (unsigned spin = 0; spin < 200 && !fExited; spin++) {
+            IOSleep (1);
+        }
         thread_deallocate (fThread);
         fThread = THREAD_NULL;
     }

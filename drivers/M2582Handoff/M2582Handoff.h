@@ -23,7 +23,11 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define M2582_HANDOFF_MAGIC 0x4D32353832484F31ull /* "M2582HO1" little endian */
+/* The eight bytes the producer writes are the ASCII string "M2582HO1"
+ * (4D 32 35 38 32 48 4F 31), which a little-endian read of that byte sequence turns into the value
+ * below. Writing the constant from the ASCII side is therefore the safe direction: 0x4D32... would
+ * store "1OH2852M" and never match. */
+#define M2582_HANDOFF_MAGIC 0x314F48323835324Dull
 #define M2582_HANDOFF_VERSION 2u
 #define M2582_HANDOFF_PAGE_BYTES 4096u
 

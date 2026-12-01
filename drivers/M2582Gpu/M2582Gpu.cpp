@@ -39,7 +39,7 @@ namespace {
 // Register offsets from the vendor device tree / mainline a6xx tables; each is labelled with where
 // it comes from, because the point of this module is to stop those facts from drifting.
 constexpr uint32_t kGpuCcCxGdsc = 0x1000;        // GPU_CC_CX_GDSC in the gpucc-tuna block
-constexpr uint32_t kGpuCcGxGdsc = 0x1000;        // GX has its own GDSC; the block is gxclkctl@3d64000
+constexpr uint32_t kGpuCcGxGdsc = 0x4024;        // AGENTS.md §2: GX GDSC at gxclkctl@3d64000 + 0x4024 = 0x3d68024
 constexpr uint32_t kGmuStatus = 0x3490;          // GMU_AO status/host-interface word family
 constexpr uint32_t kGmuAhbVal = 0x1000;          // GMU_AHB_VAL: HFI handshake flag/ack pair
 
@@ -68,7 +68,7 @@ private:
     void probeGmu (const Window &gmu, const Window &cxmem);
     void probeGpu (const Window &gpu, const Window &gpusmmu);
 
-    Window fGpucc, fGxclk, fGmu, fCxmem, fGpu, fGpuSmmu;
+    Window fGpucc{}, fGxclk{}, fGmu{}, fCxmem{}, fGpu{}, fGpuSmmu{};
 };
 
 OSDefineMetaClassAndStructors (M2582Gpu, IOService)
@@ -127,8 +127,12 @@ M2582Gpu::probeGmu (const Window &gmu, const Window &cxmem)
     uint32_t ahb = readReg (gmu, kGmuAhbVal);
     IOLog ("M2582Gpu: GMU status=%08x ahb_val=%08x (hfi flag=%u ack=%u)\n", status, ahb,
         (ahb >> 16) & 0xffffu, ahb & 0xffffu);
-    IOLog ("M2582Gpu: cx_mem=%llx GMU base=%llx\n", (unsigned long long) cxmem.physical,
-        (unsigned long long) gmu.physical);
+    if (cxmem.base != nullptr) {
+        IOLog ("M2582Gpu: cx_mem=%llx GMU base=%llx\n", (unsigned long long) cxmem.physical,
+            (unsigned long long) gmu.physical);
+    } else {
+        IOLog ("M2582Gpu: cx_mem=unmapped GMU base=%llx\n", (unsigned long long) gmu.physical);
+    }
 }
 
 // Step 4: the GPU's own identity and bus side. chip id is what selects the register table in the
@@ -136,8 +140,13 @@ M2582Gpu::probeGmu (const Window &gmu, const Window &cxmem)
 void
 M2582Gpu::probeGpu (const Window &gpu, const Window &gpusmmu)
 {
-    IOLog ("M2582Gpu: GPU base=%llx (%llu bytes) smmu=%llx\n", (unsigned long long) gpu.physical,
-        (unsigned long long) gpu.bytes, (unsigned long long) gpusmmu.physical);
+    if (gpusmmu.base != nullptr) {
+        IOLog ("M2582Gpu: GPU base=%llx (%llu bytes) smmu=%llx\n", (unsigned long long) gpu.physical,
+            (unsigned long long) gpu.bytes, (unsigned long long) gpusmmu.physical);
+    } else {
+        IOLog ("M2582Gpu: GPU base=%llx (%llu bytes) smmu=unmapped\n",
+            (unsigned long long) gpu.physical, (unsigned long long) gpu.bytes);
+    }
     // CHIP_ID's offset inside the RBBM block is one of the facts this probe is meant to establish,
     // so it is read only when the caller supplies it; otherwise the probe reports the window and
     // leaves the offset to the next step rather than printing a fabricated value.
@@ -176,7 +185,7 @@ M2582Gpu::start (IOService *provider)
         return false;
     }
     if (gxclk != 0) {
-        (void) mapWindow (fGxclk, gxclk, 0x2000);
+        (void) mapWindow (fGxclk, gxclk, 0x5000);   // covers GX_GDSC at +0x4024
     }
     if (cxmem != 0) {
         (void) mapWindow (fCxmem, cxmem, 0x2000);

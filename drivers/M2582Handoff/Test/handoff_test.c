@@ -7,6 +7,10 @@
  * a sealed page validates, and a page that is half written, of another version, of another
  * magic, truncated past its ring, or corrupted anywhere fails closed.
  */
+/* assert() is the whole test: a build that defines NDEBUG (a release build, or CI with
+ * -DNDEBUG) would silently pass every check below, so it is explicitly kept alive here. */
+#undef NDEBUG
+#include <assert.h>
 #include "M2582Handoff.h"
 #include <assert.h>
 #include <stdio.h>
