@@ -99,13 +99,6 @@ archives = [
   # the three facts the power-up sequence still needs. Same dormancy: the KernelConfigTables entry
   # is behind XNU_M2582_GPU and start() needs m2582-gpu-probe=N plus the window addresses.
   "build-m2582-gpu.py",
-  # The implementation of upstream's boot_progress_* interface (drivers/M2582BootProgress).
-  # Unlike the two modules above this one is NOT dormant: configs/m2582_defconfig sets
-  # CONFIG_XNU_BOOT_PROGRESS=y, so patches/xnu-12377/zzz-boot-progress.patch's 61 call sites
-  # record stages instead of compiling to `((void)0)`. The archive therefore has to reach the
-  # link line, which is done by name in CONFIG_XNU_EXTRA_LD_ARCHIVES (force_load). Its
-  # boot_progress_active() returns 0, so the USB console keeps every character.
-  "build-m2582-boot-progress.py",
 ]
 
 # [kernel.prelink] — intentionally NOT set on this board.

@@ -1,0 +1,39 @@
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+index 0554aa8..f4fdd37 100644
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -2152,6 +2152,34 @@ handle_user_abort(arm_saved_state_t *state, uint64_t esr, vm_offset_t fault_addr
+ 	}
+ #endif /* HAS_MTE */
+ 
++#if DEVELOPMENT || DEBUG
++	/*
++	 * M2582: the first unhandled user fault of PID 1 is what ends the boot, and the panic
++	 * report that follows keeps only the kernel backtrace. Print the saved state while it is
++	 * still here, so the faulting instruction can be named from its own PC/LR instead of being
++	 * inferred from a slide-adjusted address. proc_selfpid() lives in bsd/kern/kern_proc.c and
++	 * is declared here the way current_proc() already is in this file: pulling in <sys/proc.h>
++	 * drags the BSD base types (uid_t, gid_t, fixpt_t, u_quad_t) into a translation unit that
++	 * has never needed them.
++	 *
++	 * exc carries EXC_PTRAUTH_BIT when the fault matches a pointer-authentication error code,
++	 * so this one line also separates an arm64e authentication failure from a plain bad access.
++	 */
++	{
++		extern int proc_selfpid(void);
++
++		if (proc_selfpid() == 1) {
++			printf("initproc: user abort exc=0x%x code=0x%llx far=0x%llx esr=0x%llx pc=0x%llx lr=0x%llx sp=0x%llx cpsr=0x%llx\n",
++			    exc, (unsigned long long)codes[0], (unsigned long long)fault_addr,
++			    (unsigned long long)esr,
++			    (unsigned long long)get_saved_state_pc(state),
++			    (unsigned long long)get_saved_state_lr(state),
++			    (unsigned long long)get_saved_state_sp(state),
++			    (unsigned long long)get_saved_state_cpsr(state));
++		}
++	}
++#endif /* DEVELOPMENT || DEBUG */
++
+ 	exception_triage(exc, codes, numcodes);
+ 	__builtin_unreachable();
+ }
