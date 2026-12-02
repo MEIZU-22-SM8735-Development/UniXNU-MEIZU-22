@@ -39,7 +39,6 @@ constexpr unsigned kRingBytes = 4096;
 char     gRing[kRingBytes];
 unsigned gRingLen;
 unsigned gStages;
-bool     gStarted;
 bool     gCommandLineShown;
 
 // The last interrupt taken, and whether one was ever taken. A boot that stops with no further
@@ -130,7 +129,6 @@ extern "C" void boot_progress_init(void)
 	memset(gRing, 0, sizeof(gRing));
 	gRingLen = 0;
 	gStages = 0;
-	gStarted = false;
 	gSeenInterrupt = false;
 	gInterruptPc = 0;
 	gInterruptCpsr = 0;
@@ -140,7 +138,7 @@ extern "C" void boot_progress_init(void)
 
 extern "C" void boot_progress_start(void)
 {
-	gStarted = true;
+	appendLabel("boot_progress start");
 }
 
 // False on purpose: see the file header. Returning 1 here would diverts every console character
@@ -228,19 +226,23 @@ constexpr uint64_t kSharedRegionLimit = 0x340000000ULL;  /* SHARED_REGION_BASE +
 extern "C" void boot_progress_user_abort(void *state, unsigned esr, uint64_t fault_addr)
 {
 	const arm_saved_state_t *saved = static_cast<const arm_saved_state_t *>(state);
+	// get_saved_state_*() return register_t, which is signed; keep the unsigned copies so the
+	// window comparisons below are not signed-against-unsigned (the kernel build makes that an
+	// error, not a warning).
 	const uint64_t pc = get_saved_state_pc(saved);
+	const uint64_t lr = get_saved_state_lr(saved);
 	printf("initproc: user abort esr=0x%x far=0x%llx pc=0x%llx lr=0x%llx sp=0x%llx cpsr=0x%llx\n",
 	    esr,
 	    static_cast<unsigned long long>(fault_addr),
 	    static_cast<unsigned long long>(pc),
-	    static_cast<unsigned long long>(get_saved_state_lr(saved)),
+	    static_cast<unsigned long long>(lr),
 	    static_cast<unsigned long long>(get_saved_state_sp(saved)),
 	    static_cast<unsigned long long>(get_saved_state_cpsr(saved)));
 	printf("initproc: pc 0x%llx is %s the shared region, lr 0x%llx is %s the shared region\n",
 	    static_cast<unsigned long long>(pc),
 	    (pc >= kSharedRegionBase && pc < kSharedRegionLimit) ? "inside" : "outside",
-	    static_cast<unsigned long long>(get_saved_state_lr(saved)),
-	    (get_saved_state_lr(saved) >= kSharedRegionBase && get_saved_state_lr(saved) < kSharedRegionLimit)
+	    static_cast<unsigned long long>(lr),
+	    (lr >= kSharedRegionBase && lr < kSharedRegionLimit)
 	    ? "inside" : "outside");
 	dumpRing("user abort");
 }
