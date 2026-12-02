@@ -38,6 +38,9 @@ m2582-kernel-cmdline-log.patch
 # 3. The dyld shared-cache slide this kernel applied to PID 1. Every user address in a report is
 #    slid, so without it a PC cannot be turned back into an offset in the 24A446 cache.
 m2582-shared-cache-slide-log.patch
+# All three prints sit inside `#if DEVELOPMENT || DEBUG`. This board gets that for free only
+# because scripts/build-xnu-4k-baseline.sh fixes KERNEL_CONFIGS=DEVELOPMENT; a RELEASE build drops
+# all three silently, so do not be surprised by "the diagnostics disappeared" after a core change.
 # The original corecrypto provider returns from SYSCTL with A/I/F unmasked.
 # Preserve the caller's state until the bootstrap thread reaches its normal spllo().
 early-corecrypto-interrupt-state.patch

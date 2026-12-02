@@ -1,19 +1,23 @@
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
-index 2467b24..9eae5e0 100644
+index 2467b24..c2d0841 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -8074,6 +8074,18 @@ load_init_program(proc_t p)
+@@ -8074,6 +8074,22 @@ load_init_program(proc_t p)
  	mach_vm_offset_t scratch_addr = 0;
  	mach_vm_size_t map_page_size = vm_map_page_size(map);
  
 +#if DEVELOPMENT || DEBUG
 +	/*
-+	 * M2582: the kernel command line is the one fact that cannot be recovered after the
-+	 * fact. Whether the boot menu's data-reset=1 (or any other switch) reached the kernel is
-+	 * otherwise inferred from its effects, and a persistent Data store that stays "kept" looks
-+	 * identical whether the argument never arrived or arrived and was ignored. This runs at the
-+	 * end of bsd_init(), after init_console() and outside every lock, so one printf here is safe.
-+	 * PE_boot_args() is non-NULL by now: PE_init_platform() stored it in arm_init().
++	 * M2582: the kernel command line is the one fact that cannot be recovered after the fact.
++	 * Whether the boot menu's data-reset=1 (or any other switch) reached the kernel is otherwise
++	 * only inferred from its effects, and a persistent Data store that stays "kept" looks
++	 * identical whether the argument never arrived or arrived and was ignored.
++	 *
++	 * This is the end of bsd_init(), outside every lock and long after the console became usable
++	 * (PE_init_printf() runs in arm_init(), and bsd_init() has already emitted bsd_init_kprintf
++	 * lines), so one printf here is safe. PE_boot_args() returns the address of
++	 * boot_args.CommandLine[], an array inside the structure PE_init_platform() stored during
++	 * arm_init(), so it is never NULL.
 +	 */
 +	printf("initproc: kernel boot-args=\"%s\"\n", PE_boot_args());
 +#endif /* DEVELOPMENT || DEBUG */

@@ -1,23 +1,24 @@
 diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
-index 0554aa8..f4fdd37 100644
+index 0554aa8..24944c9 100644
 --- a/osfmk/arm64/sleh.c
 +++ b/osfmk/arm64/sleh.c
-@@ -2152,6 +2152,34 @@ handle_user_abort(arm_saved_state_t *state, uint64_t esr, vm_offset_t fault_addr
+@@ -2152,6 +2152,35 @@ handle_user_abort(arm_saved_state_t *state, uint64_t esr, vm_offset_t fault_addr
  	}
  #endif /* HAS_MTE */
  
 +#if DEVELOPMENT || DEBUG
 +	/*
-+	 * M2582: the first unhandled user fault of PID 1 is what ends the boot, and the panic
-+	 * report that follows keeps only the kernel backtrace. Print the saved state while it is
-+	 * still here, so the faulting instruction can be named from its own PC/LR instead of being
-+	 * inferred from a slide-adjusted address. proc_selfpid() lives in bsd/kern/kern_proc.c and
-+	 * is declared here the way current_proc() already is in this file: pulling in <sys/proc.h>
-+	 * drags the BSD base types (uid_t, gid_t, fixpt_t, u_quad_t) into a translation unit that
-+	 * has never needed them.
++	 * M2582: the first unhandled user fault of PID 1 is what ends the boot, and the panic report
++	 * that follows keeps only the kernel backtrace. Print the saved state while it is still here,
++	 * so the faulting instruction can be named from its own PC/LR instead of an un-slid guess.
 +	 *
-+	 * exc carries EXC_PTRAUTH_BIT when the fault matches a pointer-authentication error code,
-+	 * so this one line also separates an arm64e authentication failure from a plain bad access.
++	 * exc carries EXC_PTRAUTH_BIT (0x200) when the fault matches a pointer-authentication error
++	 * code. A real authentication trap does NOT come through here: ESR_EC_PAC_FAIL is dispatched
++	 * to handle_pac_fail() below, which prints the same fields for that reason.
++	 *
++	 * proc_selfpid() lives in bsd/kern/kern_proc.c and is declared here rather than by including
++	 * <sys/proc.h>: that header drags the BSD base types (uid_t, gid_t, fixpt_t, u_quad_t) into a
++	 * translation unit that has never needed them. The extern matches bsd/sys/proc.h:255.
 +	 */
 +	{
 +		extern int proc_selfpid(void);
@@ -35,5 +36,33 @@ index 0554aa8..f4fdd37 100644
 +#endif /* DEVELOPMENT || DEBUG */
 +
  	exception_triage(exc, codes, numcodes);
+ 	__builtin_unreachable();
+ }
+@@ -2924,6 +2953,27 @@ handle_pac_fail(arm_saved_state_t *state, uint64_t esr)
+ 
+ 	codes[1] = instr;
+ 
++#if DEVELOPMENT || DEBUG
++	/*
++	 * M2582: an authentication failure on a user thread never reaches handle_user_abort() --
++	 * ESR_EC_PAC_FAIL is dispatched here instead -- so the same saved-state print has to exist on
++	 * this path too, or "PID 1 died with SIGSEGV" stays untraceable whenever a bad signed pointer
++	 * is the cause.
++	 */
++	{
++		extern int proc_selfpid(void);
++
++		if (proc_selfpid() == 1) {
++			printf("initproc: pac fail esr=0x%llx instr=0x%x pc=0x%llx lr=0x%llx sp=0x%llx cpsr=0x%llx\n",
++			    (unsigned long long)esr, instr,
++			    (unsigned long long)get_saved_state_pc(state),
++			    (unsigned long long)get_saved_state_lr(state),
++			    (unsigned long long)get_saved_state_sp(state),
++			    (unsigned long long)get_saved_state_cpsr(state));
++		}
++	}
++#endif /* DEVELOPMENT || DEBUG */
++
+ 	exception_triage(exception, codes, numcodes);
  	__builtin_unreachable();
  }
