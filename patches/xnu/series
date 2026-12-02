@@ -18,6 +18,10 @@ source-storage-runtime.patch
 m2582-owner-cache-carrier.patch
 # Fit the target's unmodified ARM64e shared cache and its advertised ASLR slide.
 m2582-arm64-shared-region.patch
+# Log PID 1's dyld slide and its first unhandled EL0 abort. The panic report that follows keeps
+# only the kernel backtrace, and the core dump that would carry the user state cannot be written
+# until the Data store exists, so the faulting PC/LR have to come from the exception path itself.
+m2582-initproc-fault-log.patch
 # The original corecrypto provider returns from SYSCTL with A/I/F unmasked.
 # Preserve the caller's state until the bootstrap thread reaches its normal spllo().
 early-corecrypto-interrupt-state.patch
