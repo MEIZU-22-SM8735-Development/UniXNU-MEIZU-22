@@ -16,6 +16,8 @@ kernel-stack-shift.patch
 source-storage-runtime.patch
 # Match the carrier to the same OS and SystemOS identities used for the owner mount.
 m2582-owner-cache-carrier.patch
+# Fit the target's unmodified ARM64e shared cache and its advertised ASLR slide.
+m2582-arm64-shared-region.patch
 # The original corecrypto provider returns from SYSCTL with A/I/F unmasked.
 # Preserve the caller's state until the bootstrap thread reaches its normal spllo().
 early-corecrypto-interrupt-state.patch
