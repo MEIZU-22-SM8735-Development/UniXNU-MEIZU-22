@@ -14,6 +14,8 @@ kernel-stack-shift.patch
 # The source storage runtime registers after vfsinit(); bsd_init calls it behind a weak import so
 # a kernel built without the archive still links.
 source-storage-runtime.patch
+# Match the carrier to the same OS and SystemOS identities used for the owner mount.
+m2582-owner-cache-carrier.patch
 # The original corecrypto provider returns from SYSCTL with A/I/F unmasked.
 # Preserve the caller's state until the bootstrap thread reaches its normal spllo().
 early-corecrypto-interrupt-state.patch

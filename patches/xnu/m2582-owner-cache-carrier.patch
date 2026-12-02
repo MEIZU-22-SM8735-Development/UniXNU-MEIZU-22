@@ -1,0 +1,15 @@
+diff --git a/bsd/vm/vm_unix.c b/bsd/vm/vm_unix.c
+--- a/bsd/vm/vm_unix.c
++++ b/bsd/vm/vm_unix.c
+@@ -1398,5 +1398,5 @@
+ static boolean_t
+ native_owner_shared_cache_carrier(vnode_t process_root, vnode_t file)
+ {
+-	const char *root_uuid = "04769D26-2CA0-4825-B443-E2E5F88300F2";
++	const char *root_uuid = XNU_OWNER_ROOT_VOLUME_UUID;
+ #if defined(XNU_OWNER_CACHE_CARRIER_WRONG_UUID) && XNU_OWNER_CACHE_CARRIER_WRONG_UUID
+@@ -1404,3 +1404,3 @@
+ #else
+-	const char *cache_uuid = "8846FE78-2910-4297-AF97-D59BB6F8FC16";
++	const char *cache_uuid = XNU_OWNER_CACHE_VOLUME_UUID;
+ #endif

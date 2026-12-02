@@ -87,6 +87,8 @@ CONFIG_XNU_EXTRA_CFLAGS="-Wno-reserved-identifier -Wno-pre-c11-compat -Wno-missi
 # volume UUIDs are the signed policy's own (profile [root]), not another board's defaults.
 CONFIG_XNU_OWNER_CACHE_MOUNT=y
 CONFIG_XNU_OWNER_CACHE_STARTUP=y
+# Permit dyld's separate SystemOS carrier only after the owner policies match both mounted volumes.
+CONFIG_XNU_OWNER_CACHE_CARRIER=y
 CONFIG_XNU_OWNER_ROOT_VOLUME_UUID="EC9BF0DA-59A1-45AD-8488-E9A736C65655"
 CONFIG_XNU_OWNER_CACHE_VOLUME_UUID="D0A24C2B-F4BD-4C15-B60B-DA7A3E5BE5E6"
 CONFIG_XNU_OWNER_DATA_MOUNT=y

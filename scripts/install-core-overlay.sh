@@ -106,6 +106,13 @@ else
   git -C "$CORE" apply --reverse --check "$patch"
 fi
 
+patch="$HERE/core-overlay/patches/owner-cache-carrier-volume-header.patch"
+if git -C "$CORE" apply --check "$patch" 2>/dev/null; then
+  git -C "$CORE" apply "$patch"
+else
+  git -C "$CORE" apply --reverse --check "$patch"
+fi
+
 # The ADT describes the hardware's DRAM bank while this loader hands XNU a window in another
 # one, so /chosen/dram-base and dram-size are rewritten to the window at handoff. Done as a
 # patch so the core checkout stays at its pinned revision.
