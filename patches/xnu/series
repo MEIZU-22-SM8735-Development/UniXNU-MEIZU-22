@@ -33,12 +33,13 @@ m2582-initproc-fault-log.patch
 # 2. The kernel command line, printed once at the end of bsd_init(). Whether the boot menu's
 #    data-reset=1 reached the kernel is otherwise only inferable from its effects: a Data store
 #    that stays "kept" looks identical whether the argument never arrived or arrived and was
-#    ignored. (It did happen: the 22:48 boot confirmed the install entry and still reported kept.)
+#    ignored. (The 22:48 boot did enter the install entry and still reported kept, but the record
+#    carries no key presses, so that alone does not prove the argument was lost.)
 m2582-kernel-cmdline-log.patch
 # 3. The dyld shared-cache slide this kernel applied to PID 1. Every user address in a report is
 #    slid, so without it a PC cannot be turned back into an offset in the 24A446 cache.
 m2582-shared-cache-slide-log.patch
-# All three prints sit inside `#if DEVELOPMENT || DEBUG`. This board gets that for free only
+# All four prints (the fault patch carries two) sit inside `#if DEVELOPMENT || DEBUG`. This board gets that for free only
 # because scripts/build-xnu-4k-baseline.sh fixes KERNEL_CONFIGS=DEVELOPMENT; a RELEASE build drops
 # all three silently, so do not be surprised by "the diagnostics disappeared" after a core change.
 # The original corecrypto provider returns from SYSCTL with A/I/F unmasked.
