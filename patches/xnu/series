@@ -18,10 +18,14 @@ source-storage-runtime.patch
 m2582-owner-cache-carrier.patch
 # Fit the target's unmodified ARM64e shared cache and its advertised ASLR slide.
 m2582-arm64-shared-region.patch
-# Log PID 1's dyld slide and its first unhandled EL0 abort. The panic report that follows keeps
-# only the kernel backtrace, and the core dump that would carry the user state cannot be written
-# until the Data store exists, so the faulting PC/LR have to come from the exception path itself.
-m2582-initproc-fault-log.patch
+# Log the dyld shared-cache slide this kernel applied to PID 1. Every user address in a report is
+# slid, so without it a PC cannot be turned back into an offset in the 24A446 cache.
+#
+# Only this half stays a patch: the other half (PID 1's saved state at its first unhandled EL0
+# abort) is upstream's own hook, boot_progress_user_abort(), implemented by
+# drivers/M2582BootProgress and enabled by CONFIG_XNU_BOOT_PROGRESS. An earlier revision inserted
+# a second printf into osfmk/arm64/sleh.c instead of using that hook; it was removed.
+m2582-shared-cache-slide-log.patch
 # The original corecrypto provider returns from SYSCTL with A/I/F unmasked.
 # Preserve the caller's state until the bootstrap thread reaches its normal spllo().
 early-corecrypto-interrupt-state.patch

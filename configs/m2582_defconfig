@@ -50,7 +50,14 @@ CONFIG_XNU_NATIVE_UFS=n
 # CONFIG_XNU_NATIVE_ADRENO is not set
 # CONFIG_XNU_NATIVE_MOBILE_DISPLAY is not set
 # CONFIG_XNU_NATIVE_VIRTIO_CONSOLE is not set
-# CONFIG_XNU_BOOT_PROGRESS is not set
+# Upstream's boot-stage recorder (patches/xnu-12377/zzz-boot-progress.patch): arm_init, bsd_init,
+# vfs_mountroot, the SystemOS and Data mounts, exec, sleh_irq and handle_user_abort all report
+# through boot_progress_*. On its own the switch only turns 61 `((void)0)` into calls, so the
+# board supplies the implementation in drivers/M2582BootProgress (force_load below). Its
+# boot_progress_active() returns 0, so the console is NOT redirected -- the USB CDC-ACM output
+# this board depends on keeps every character. Enable it: a boot that dies before the console
+# exists is otherwise invisible.
+CONFIG_XNU_BOOT_PROGRESS=y
 
 # S4: the root volume comes from the board's own UFS transport behind a verified-root check. The
 # signed 544-byte policy headers travel in the boot image (root-policies.bin); the block hash
@@ -59,7 +66,7 @@ CONFIG_XNU_SOURCE_STORAGE=y
 CONFIG_XNU_SOURCE_STORAGE_TABLES="userdata"
 CONFIG_XNU_OWNER_ROOT_AUDIT=y
 CONFIG_XNU_OWNER_ROOT_TRUST=y
-CONFIG_XNU_EXTRA_LD_ARCHIVES="-Wl,-force_load,{tree}/build/m2582-source-storage/libM2582SourceStorage.a -Wl,-force_load,{tree}/build/qcom-xnu-usb-debug/libQcomXnuUsbDebug.a"
+CONFIG_XNU_EXTRA_LD_ARCHIVES="-Wl,-force_load,{tree}/build/m2582-source-storage/libM2582SourceStorage.a -Wl,-force_load,{tree}/build/qcom-xnu-usb-debug/libQcomXnuUsbDebug.a -Wl,-force_load,{tree}/build/m2582-boot-progress/libM2582BootProgress.a"
 
 # USB console (drivers/QcomXnuUsbDebug, SM8735 profile): boot text goes out over CDC ACM
 # instead of only the framebuffer, so the host reads it as /dev/ttyACM0. The firmware overlay

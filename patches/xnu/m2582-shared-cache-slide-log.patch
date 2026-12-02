@@ -1,0 +1,23 @@
+diff --git a/bsd/vm/vm_unix.c b/bsd/vm/vm_unix.c
+index 64d187a..c3a6de3 100644
+--- a/bsd/vm/vm_unix.c
++++ b/bsd/vm/vm_unix.c
+@@ -2335,6 +2335,18 @@ shared_region_map_and_slide_2_np(
+ 	}
+ 
+ 	kr = _shared_region_map_and_slide(p, files_count, shared_files, mappings_count, mappings);
++#if DEVELOPMENT || DEBUG
++	/*
++	 * M2582: the dyld shared cache is mapped with a slide this kernel picks, so every user PC
++	 * reported later is a slid address. Print the slide that was actually applied for PID 1 and
++	 * the shape of the request, so a reported PC can be un-slid against the 24A446 cache
++	 * instead of being inferred from an unrelated address.
++	 */
++	if (proc_getpid(p) == 1) {
++		printf("initproc: shared cache slide=0x%x files=%u mappings=%u kr=0x%x\n",
++		    slide_amount, files_count, mappings_count, kr);
++	}
++#endif /* DEVELOPMENT || DEBUG */
+ done:
+ 	kfree_data(shared_files, files_count * sizeof(shared_files[0]));
+ 	kfree_data(mappings, mappings_count * sizeof(mappings[0]));
