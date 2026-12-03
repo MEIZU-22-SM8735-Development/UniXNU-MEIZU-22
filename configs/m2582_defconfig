@@ -56,13 +56,16 @@ CONFIG_XNU_NATIVE_UFS=n
 # runs the core's own scripts/build-boot-progress.py and hashes build/boot-progress/libBootProgress.a.
 # This board runs SOURCE_STORAGE, never NATIVE_UFS, so the gate can never pass here; turning the
 # switch on only moves the failure from "no diagnostics" to "no kernel".
-# The diagnostics this board actually needs therefore stay three small patches against the XNU
-# files that have no other hook: patches/xnu/m2582-initproc-fault-log.patch (PID 1's saved state,
-# on both handle_user_abort and handle_pac_fail), m2582-kernel-cmdline-log.patch (the command
-# line the kernel really received) and m2582-shared-cache-slide-log.patch (the dyld slide).
-# All three are inside `#if DEVELOPMENT || DEBUG`, and this board gets that only because the
-# core's build-xnu script fixes KERNEL_CONFIGS=DEVELOPMENT; a RELEASE build would silently drop
-# all three.
+# The diagnostics this board actually needs therefore stay two small patches against the XNU
+# files that have no other hook: patches/xnu/m2582-initproc-fault-log.patch (PID 1's saved state
+# on both handle_user_abort and handle_pac_fail, plus the `abort regs` line whose `tcr` field is
+# how the 47-bit TTBR0 fix is verified) and m2582-shared-cache-slide-log.patch (the dyld slide,
+# without which a user PC cannot be folded back into a cache offset). Two earlier probes -- the
+# kernel command line and the shared-region auth-section census -- were deleted on 2026-12-04
+# after answering their questions; see patches/xnu/series for why and when to re-add them.
+# Both remaining patches are inside `#if DEVELOPMENT || DEBUG`, and this board gets that only
+# because the core's build-xnu script fixes KERNEL_CONFIGS=DEVELOPMENT; a RELEASE build would
+# silently drop both.
 # CONFIG_XNU_BOOT_PROGRESS is not set
 
 # S4: the root volume comes from the board's own UFS transport behind a verified-root check. The

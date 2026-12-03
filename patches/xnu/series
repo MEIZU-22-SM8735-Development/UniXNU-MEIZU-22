@@ -20,37 +20,33 @@ m2582-owner-cache-carrier.patch
 m2582-arm64-shared-region.patch
 # Match the arm64e libobjc pointer layout with a 47-bit TTBR0 and a 38-bit TTBR1.
 m2582-arm64-user-va.patch
-# The four diagnostic patches this board needs, and why they are patches rather
+# The two diagnostic patches this board still needs, and why they are patches rather
 # than upstream hooks.
 #
 # Upstream does have a hook (boot_progress_user_abort, declared in osfmk/kern/boot_progress.h by
 # patches/xnu-12377/zzz-boot-progress.patch) and this board tried it first. It cannot be used here:
 # scripts/build-xnu-4k-baseline.sh refuses XNU_BOOT_PROGRESS=1 unless XNU_NATIVE_UFS=1, and this
 # board runs SOURCE_STORAGE, so the gate can never pass. What is left is the smallest set of
-# prints over the four XNU files that have no other hook.
+# prints over the two XNU files that have no other hook.
+#
+# Two earlier diagnostics were removed once they had answered their question, because a probe that
+# stays after its answer costs review surface and build time:
+#   - the kernel command line (did the boot menu's data-reset=1 reach the kernel?) was confirmed on
+#     2026-12-03, and the Data store's write path plus its restart recovery are verified;
+#   - the shared-region auth-section probe (which auth sections registered, and did
+#     vm_shared_region_auth_remap() run?) answered on 2026-12-03 23:33: auth_remap ran and
+#     succeeded with 6 sections, so the fault moved on to the libobjc pointer layout.
+# Re-add either only for a question that has no other witness.
 #
 # 1. PID 1's saved state at its first unhandled EL0 abort. The panic report keeps only the kernel
 #    backtrace, and the core dump that would carry the user state cannot be written because
-#    /private/var/cores/ does not exist yet. x0/x19 and TCR identify the faulting libobjc operand
-#    and the effective user VA width.
+#    /private/var/cores/ does not exist yet. x0/x19 identify the faulting libobjc operand, and TCR
+#    reports the effective user VA width -- which is exactly how the 47-bit TTBR0 fix is verified
+#    (T0SZ must read 17, i.e. tcr & 0x3f == 0x11).
 m2582-initproc-fault-log.patch
-# 2. The kernel command line, printed once at the end of bsd_init(). Whether the boot menu's
-#    data-reset=1 reached the kernel is otherwise only inferable from its effects: a Data store
-#    that stays "kept" looks identical whether the argument never arrived or arrived and was
-#    ignored. (The 22:48 boot did enter the install entry and still reported kept, but the record
-#    carries no key presses, so that alone does not prove the argument was lost.)
-m2582-kernel-cmdline-log.patch
-# 3. The dyld shared-cache slide this kernel applied to PID 1. Every user address in a report is
+# 2. The dyld shared-cache slide this kernel applied to PID 1. Every user address in a report is
 #    slid, so without it a PC cannot be turned back into an offset in the 24A446 cache.
 m2582-shared-cache-slide-log.patch
-# 4. Which shared-region auth sections were registered, and whether vm_shared_region_auth_remap()
-#    ran at all. On arm64e dyld announces "auth GOTs: unmapped" when the __AUTH sections were never
-#    remapped into the task privately, and the only caller of that function is the success path of
-#    shared_region_check_np(). An absent "auth_remap enter" line and a present one therefore
-#    accuse different subsystems: dyld's region setup versus the remap or the pager behind it. The
-#    "slide auth" / "slide not auth" pair answers the separate question of whether any section was
-#    registered at all, so an empty sr_auth_section cannot be mistaken for a skipped caller.
-m2582-shared-region-auth-log.patch
 # All of these prints sit inside `#if DEVELOPMENT || DEBUG`. This board gets that for free only
 # because scripts/build-xnu-4k-baseline.sh fixes KERNEL_CONFIGS=DEVELOPMENT; a RELEASE build drops
 # them silently, so do not be surprised by "the diagnostics disappeared" after a core change.
