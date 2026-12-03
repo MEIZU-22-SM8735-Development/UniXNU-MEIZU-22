@@ -2,7 +2,7 @@ diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
 index 0554aa8..24944c9 100644
 --- a/osfmk/arm64/sleh.c
 +++ b/osfmk/arm64/sleh.c
-@@ -2152,6 +2152,41 @@ handle_user_abort(arm_saved_state_t *state, uint64_t esr, vm_offset_t fault_addr
+@@ -2152,6 +2152,43 @@ handle_user_abort(arm_saved_state_t *state, uint64_t esr, vm_offset_t fault_addr
  	}
  #endif /* HAS_MTE */
  
@@ -23,7 +23,9 @@ index 0554aa8..24944c9 100644
 +	{
 +		extern int proc_selfpid(void);
 +
-+		if (proc_selfpid() == 1) {
++		/* numcodes/codes are checked because this print must never fault: a second panic here
++		 * would replace the very abort it exists to describe. */
++		if (numcodes > 0 && codes != NULL && proc_selfpid() == 1) {
 +			printf("initproc: user abort exc=0x%x code=0x%llx far=0x%llx esr=0x%llx pc=0x%llx lr=0x%llx sp=0x%llx cpsr=0x%llx\n",
 +			    exc, (unsigned long long)codes[0], (unsigned long long)fault_addr,
 +			    (unsigned long long)esr,
@@ -58,7 +60,7 @@ index 0554aa8..24944c9 100644
 +	{
 +		extern int proc_selfpid(void);
 +
-+		if (proc_selfpid() == 1) {
++		if (state != NULL && proc_selfpid() == 1) {
 +			printf("initproc: pac fail esr=0x%llx instr=0x%x pc=0x%llx lr=0x%llx sp=0x%llx cpsr=0x%llx\n",
 +			    (unsigned long long)esr, instr,
 +			    (unsigned long long)get_saved_state_pc(state),

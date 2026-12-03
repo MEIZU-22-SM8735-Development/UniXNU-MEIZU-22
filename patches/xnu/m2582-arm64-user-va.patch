@@ -78,7 +78,7 @@
   */
  #endif /* __ARM_KERNEL_PROTECT__ */
 -#ifdef __ARM_16K_PG__
-+#if defined(BCM2837) && HAS_NATIVE_PAC && !__ARM_16K_PG__ && __ARM64_PMAP_SUBPAGE_L1__
++#if defined(XNU_M2582_WIDE_USER_VA) && HAS_NATIVE_PAC && !__ARM_16K_PG__ && __ARM64_PMAP_SUBPAGE_L1__
 +/* The arm64e libobjc ABI keeps bits [42:3] when unpacking a signed class pointer. */
 +#define M2582_WIDE_USER_VA 1
 +#define T0SZ_BOOT 17ULL /* 47-bit TTBR0, with a 2 KiB L0 root */
@@ -86,12 +86,23 @@
  #if __ARM64_PMAP_SUBPAGE_L1__
  #define T0SZ_BOOT 25ULL
  #else /* !__ARM64_PMAP_SUBPAGE_L1__ */
-@@ -1103,11 +1107,17 @@
+@@ -1103,11 +1107,28 @@
  #endif /* __ARM64_PMAP_SUBPAGE_L1__ */
  #endif /* __ARM_16K_PG__ */
  
 +#ifndef M2582_WIDE_USER_VA
 +#define M2582_WIDE_USER_VA 0
++#endif
++
++/*
++ * XNU_M2582_WIDE_USER_VA comes from CONFIG_XNU_EXTRA_CFLAGS, so it is always defined on this
++ * board. The geometry above additionally needs HAS_NATIVE_PAC and __ARM64_PMAP_SUBPAGE_L1__, and
++ * either can vanish when a platform header or a PA-space option changes. Without this guard the
++ * kernel would fall back to a 38-bit TTBR0 silently and reproduce the libobjc crash at PID 1,
++ * with nothing in the build output to suggest the fix had been dropped.
++ */
++#if defined(XNU_M2582_WIDE_USER_VA) && !M2582_WIDE_USER_VA
++#error "XNU_M2582_WIDE_USER_VA is set but the TTBR0 geometry conditions did not apply: the 47-bit user VA fix would silently disappear"
 +#endif
 +
  #if __ARM64_PMAP_SUBPAGE_L1__ && CONFIG_SPTM
