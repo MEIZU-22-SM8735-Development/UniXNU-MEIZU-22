@@ -1,3 +1,23 @@
+--- a/pexpert/pexpert/arm64/BCM2837.h
++++ b/pexpert/pexpert/arm64/BCM2837.h
+@@ -17,6 +17,17 @@
+ #define __ARM_COHERENT_CACHE__    1
+ #define __ARM_DEBUG__             7
+ #define __ARM64_PMAP_SUBPAGE_L1__ 1
+ 
++/*
++ * M2582: keep the user VA at 47 bits so the arm64e libobjc ABI's class-pointer mask
++ * (0x7fffffffff8, bits [42:3]) cannot swallow the PAC field.
++ *
++ * This has to be a header macro rather than a -D: start.s and proc_reg.h both include this file,
++ * while a command-line -D reaches CFLAGS only. With the switch in CFLAGS the pmap would be built
++ * for T0SZ=17 while start.s still wrote TCR_EL1 with T0SZ=26 -- a 47-bit pmap under a 38-bit TCR,
++ * which mistranslates every user access and looks exactly like the crash this is meant to fix.
++ */
++#define XNU_M2582_WIDE_USER_VA 1
++
+ /* Native ARMv8.1+ targets select PAN explicitly; the original A53 target has none. */
+ #if defined(XNU_NATIVE_PAN) && XNU_NATIVE_PAN
 --- a/osfmk/arm/pmap/pmap.c
 +++ b/osfmk/arm/pmap/pmap.c
 @@ -279,6 +279,30 @@ const struct page_table_level_info pmap_table_level_info_4k_stage2[] =
@@ -86,7 +106,7 @@
  #if __ARM64_PMAP_SUBPAGE_L1__
  #define T0SZ_BOOT 25ULL
  #else /* !__ARM64_PMAP_SUBPAGE_L1__ */
-@@ -1103,11 +1107,28 @@
+@@ -1103,11 +1107,29 @@
  #endif /* __ARM64_PMAP_SUBPAGE_L1__ */
  #endif /* __ARM_16K_PG__ */
  
@@ -95,14 +115,15 @@
 +#endif
 +
 +/*
-+ * XNU_M2582_WIDE_USER_VA comes from CONFIG_XNU_EXTRA_CFLAGS, so it is always defined on this
-+ * board. The geometry above additionally needs HAS_NATIVE_PAC and __ARM64_PMAP_SUBPAGE_L1__, and
-+ * either can vanish when a platform header or a PA-space option changes. Without this guard the
-+ * kernel would fall back to a 38-bit TTBR0 silently and reproduce the libobjc crash at PID 1,
-+ * with nothing in the build output to suggest the fix had been dropped.
++ * XNU_M2582_WIDE_USER_VA is defined by the board header BCM2837.h, which start.s and this file
++ * both include, so the assembler and the C compiler agree on the VA width. The guard below is
++ * keyed on the geometry rather than on that macro being present: if someone drops the header
++ * definition, M2582_WIDE_USER_VA falls back to 0 while HAS_NATIVE_PAC and the 4 KiB subpage root
++ * still hold, and without this the kernel would build a 38-bit TTBR0 that reproduces the libobjc
++ * crash at PID 1 with nothing in the build output to explain it.
 + */
-+#if defined(XNU_M2582_WIDE_USER_VA) && !M2582_WIDE_USER_VA
-+#error "XNU_M2582_WIDE_USER_VA is set but the TTBR0 geometry conditions did not apply: the 47-bit user VA fix would silently disappear"
++#if HAS_NATIVE_PAC && !__ARM_16K_PG__ && __ARM64_PMAP_SUBPAGE_L1__ && !M2582_WIDE_USER_VA
++#error "The board builds a native-PAC 4 KiB kernel but M2582_WIDE_USER_VA is 0: the 47-bit user VA fix would silently disappear"
 +#endif
 +
  #if __ARM64_PMAP_SUBPAGE_L1__ && CONFIG_SPTM
