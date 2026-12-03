@@ -2,7 +2,7 @@ diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
 index 0554aa8..24944c9 100644
 --- a/osfmk/arm64/sleh.c
 +++ b/osfmk/arm64/sleh.c
-@@ -2152,6 +2152,35 @@ handle_user_abort(arm_saved_state_t *state, uint64_t esr, vm_offset_t fault_addr
+@@ -2152,6 +2152,41 @@ handle_user_abort(arm_saved_state_t *state, uint64_t esr, vm_offset_t fault_addr
  	}
  #endif /* HAS_MTE */
  
@@ -31,6 +31,12 @@ index 0554aa8..24944c9 100644
 +			    (unsigned long long)get_saved_state_lr(state),
 +			    (unsigned long long)get_saved_state_sp(state),
 +			    (unsigned long long)get_saved_state_cpsr(state));
++			if (is_saved_state64(state)) {
++				printf("initproc: abort regs tcr=0x%llx x0=0x%llx x19=0x%llx\n",
++				    (unsigned long long)get_tcr(),
++				    (unsigned long long)get_saved_state_reg(state, 0),
++				    (unsigned long long)get_saved_state_reg(state, 19));
++			}
 +		}
 +	}
 +#endif /* DEVELOPMENT || DEBUG */
@@ -38,7 +44,7 @@ index 0554aa8..24944c9 100644
  	exception_triage(exc, codes, numcodes);
  	__builtin_unreachable();
  }
-@@ -2924,6 +2953,27 @@ handle_pac_fail(arm_saved_state_t *state, uint64_t esr)
+@@ -2924,6 +2959,27 @@ handle_pac_fail(arm_saved_state_t *state, uint64_t esr)
  
  	codes[1] = instr;
  

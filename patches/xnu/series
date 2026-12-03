@@ -18,7 +18,9 @@ source-storage-runtime.patch
 m2582-owner-cache-carrier.patch
 # Fit the target's unmodified ARM64e shared cache and its advertised ASLR slide.
 m2582-arm64-shared-region.patch
-# The four diagnostic patches this board needs (eight prints), and why they are patches rather
+# Match the arm64e libobjc pointer layout with a 47-bit TTBR0 and a 38-bit TTBR1.
+m2582-arm64-user-va.patch
+# The four diagnostic patches this board needs, and why they are patches rather
 # than upstream hooks.
 #
 # Upstream does have a hook (boot_progress_user_abort, declared in osfmk/kern/boot_progress.h by
@@ -29,7 +31,8 @@ m2582-arm64-shared-region.patch
 #
 # 1. PID 1's saved state at its first unhandled EL0 abort. The panic report keeps only the kernel
 #    backtrace, and the core dump that would carry the user state cannot be written because
-#    /private/var/cores/ does not exist yet, so pc/lr/far/esr have to come from here.
+#    /private/var/cores/ does not exist yet. x0/x19 and TCR identify the faulting libobjc operand
+#    and the effective user VA width.
 m2582-initproc-fault-log.patch
 # 2. The kernel command line, printed once at the end of bsd_init(). Whether the boot menu's
 #    data-reset=1 reached the kernel is otherwise only inferable from its effects: a Data store

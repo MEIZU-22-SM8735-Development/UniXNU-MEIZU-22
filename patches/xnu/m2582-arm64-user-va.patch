@@ -1,0 +1,125 @@
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -279,6 +279,30 @@ const struct page_table_level_info pmap_table_level_info_4k_stage2[] =
+ 	}
+ };
+ 
++#if M2582_WIDE_USER_VA
++const struct page_table_attr m2582_kernel_pt_attr = {
++	.pta_level_info = pmap_table_level_info_4k,
++	.pta_root_level = PMAP_TT_L1_LEVEL,
++	.pta_commpage_level = PMAP_TT_L1_LEVEL,
++	.pta_max_level = PMAP_TT_L3_LEVEL,
++	.pta_ops = &native_pt_ops,
++	.ap_ro = ARM_PTE_AP(AP_RORO),
++	.ap_rw = ARM_PTE_AP(AP_RWRW),
++	.ap_rona = ARM_PTE_AP(AP_RONA),
++	.ap_rwna = ARM_PTE_AP(AP_RWNA),
++	.ap_xn = ARM_PTE_PNX | ARM_PTE_NX,
++	.ap_x = ARM_PTE_PNX,
++	.pta_page_size = ARM_PGBYTES,
++	.pta_pagezero_size = ARM_PGBYTES,
++	.pta_page_shift = ARM_PGSHIFT,
++	.pta_va_valid_mask = ARM_PTE_T1_REGION_MASK(TCR_EL1_BOOT),
++};
++
++/* Keep both root sizes compatible with the native allocator's subpage size. */
++_Static_assert((1ULL << (64 - T0SZ_BOOT - ARM_TT_L0_SHIFT)) * sizeof(tt_entry_t) == PMAP_ROOT_ALLOC_SIZE,
++    "Unexpected TTBR0 root size");
++#endif
++
+ const struct page_table_attr pmap_pt_attr_4k = {
+ 	.pta_level_info = pmap_table_level_info_4k,
+ 	.pta_root_level = (T0SZ_BOOT - 16) / 9,
+--- a/osfmk/arm/pmap/pmap.h
++++ b/osfmk/arm/pmap/pmap.h
+@@ -119,7 +119,11 @@
+ /* Native 4 KiB: two roots plus up to seven L2 pages per 6 GiB mapping.
+  * The physical and virtual bases may each straddle an extra 1 GiB region.
+  */
++#if M2582_WIDE_USER_VA
++#define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 17) /* One more page for the TTBR0 L0 root. */
++#else
+ #define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 16)
++#endif
+ #else /* defined(ARM_LARGE_MEMORY) */
+ #define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 8)
+ #endif /* defined(ARM_LARGE_MEMORY) */
+--- a/osfmk/arm/pmap/pmap_pt_geometry.h
++++ b/osfmk/arm/pmap/pmap_pt_geometry.h
+@@ -166,6 +166,12 @@ extern const struct page_table_ops native_pt_ops;
+ #define pmap_get_pt_attr(pmap) ((pmap)->pmap_pt_attr)
+ #define pmap_get_pt_ops(pmap) ((pmap)->pmap_pt_attr->pta_ops)
+ 
++#elif M2582_WIDE_USER_VA
++
++extern const struct page_table_attr m2582_kernel_pt_attr;
++#define pmap_get_pt_attr(pmap) ((pmap) == kernel_pmap ? &m2582_kernel_pt_attr : native_pt_attr)
++#define pmap_get_pt_ops(pmap) (&native_pt_ops)
++
+ #else /* ARM_PARAMETERIZED_PMAP */
+ 
+ /* The page table attributes are fixed (to allow for const propagation) */
+--- a/osfmk/arm64/proc_reg.h
++++ b/osfmk/arm64/proc_reg.h
+@@ -1089,7 +1089,11 @@
+  * the kernel.
+  */
+ #endif /* __ARM_KERNEL_PROTECT__ */
+-#ifdef __ARM_16K_PG__
++#if defined(BCM2837) && HAS_NATIVE_PAC && !__ARM_16K_PG__ && __ARM64_PMAP_SUBPAGE_L1__
++/* The arm64e libobjc ABI keeps bits [42:3] when unpacking a signed class pointer. */
++#define M2582_WIDE_USER_VA 1
++#define T0SZ_BOOT 17ULL /* 47-bit TTBR0, with a 2 KiB L0 root */
++#elif defined(__ARM_16K_PG__)
+ #if __ARM64_PMAP_SUBPAGE_L1__
+ #define T0SZ_BOOT 25ULL
+ #else /* !__ARM64_PMAP_SUBPAGE_L1__ */
+@@ -1103,11 +1107,17 @@
+ #endif /* __ARM64_PMAP_SUBPAGE_L1__ */
+ #endif /* __ARM_16K_PG__ */
+ 
++#ifndef M2582_WIDE_USER_VA
++#define M2582_WIDE_USER_VA 0
++#endif
++
+ #if __ARM64_PMAP_SUBPAGE_L1__ && CONFIG_SPTM
+ #define T0SZ_EARLY_BOOT 17ULL
+ #endif /*__ARM64_PMAP_SUBPAGE_L1__ && CONFIG_SPTM */
+ 
+-#if HAS_ARM_INDEPENDENT_TNSZ
++#if M2582_WIDE_USER_VA
++#define T1SZ_BOOT 26ULL /* Keep the 38-bit TTBR1 and its L1 root. */
++#elif HAS_ARM_INDEPENDENT_TNSZ
+ #ifdef __ARM_16K_PG__
+ #if __ARM64_PMAP_KERN_SUBPAGE_L1__
+ #define T1SZ_BOOT 25ULL
+--- a/osfmk/arm64/start.s
++++ b/osfmk/arm64/start.s
+@@ -613,6 +613,13 @@ Lkernelcache_base_found:
+ 	mov		x1, x25
+ 	add		x3, x1, PGBYTES
+ 	mov		x2, x3
++#if M2582_WIDE_USER_VA
++	/* Add a TTBR0 L0 root above the existing identity L1, using the third page. */
++	add		x2, x3, PGBYTES
++	and		x6, x1, #(ARM_TTE_TABLE_MASK)
++	orr		x6, x6, #(ARM_TTE_BOOT_TABLE)
++	str		x6, [x2]							// Identity mapping is below 512 GiB (L0 index 0).
++#endif
+ 
+ 	/*
+ 	 * Setup the V=P bootstrap mapping
+@@ -676,7 +683,12 @@ common_start:
+ 	 * arm_vm_init.c.
+ 	 */
+ #endif
++#if M2582_WIDE_USER_VA
++	add		x0, x25, #(2 * PGBYTES)
++	and		x0, x0, #(TTBR_BADDR_MASK)
++#else
+ 	and		x0, x25, #(TTBR_BADDR_MASK)
++#endif
+ 	mov		x19, lr
+ 	bl		EXT(set_mmu_ttb)
+ 	mov		lr, x19
