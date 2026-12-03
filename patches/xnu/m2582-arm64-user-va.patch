@@ -47,7 +47,18 @@
  #endif /* defined(ARM_LARGE_MEMORY) */
 --- a/osfmk/arm/pmap/pmap_pt_geometry.h
 +++ b/osfmk/arm/pmap/pmap_pt_geometry.h
-@@ -166,6 +166,12 @@ extern const struct page_table_ops native_pt_ops;
+@@ -52,6 +52,10 @@
+  */
+ #include <arm/pmap.h>
+ 
++#if M2582_WIDE_USER_VA
++#include <vm/pmap.h> /* kernel_pmap */
++#endif
++
+ /**
+  * Structure representing parameters of a single page table level. An array of
+  * these structures are used to represent the geometry for an entire page table
+@@ -166,6 +170,12 @@ extern const struct page_table_ops native_pt_ops;
  #define pmap_get_pt_attr(pmap) ((pmap)->pmap_pt_attr)
  #define pmap_get_pt_ops(pmap) ((pmap)->pmap_pt_attr->pta_ops)
  
