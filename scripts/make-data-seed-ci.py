@@ -70,6 +70,39 @@ def seed_tool(unixnu):
     return patched
 
 
+def seed_volume_uuid(unixnu, seed):
+    """The APFS volume UUID inside a packed DBRDISK1 seed.
+
+    The volume superblock is not at a fixed address (it comes from the container's object map), so
+    walk the nonzero extents for the APSB magic and read apfs_vol_uuid at offset 0xD0, the same field
+    tools/check-data-seed.py validates. Parsed here rather than by calling that tool, which lives in
+    the development workspace and not in this repository.
+    """
+    import uuid as uuidlib
+    sys.path.insert(0, str(unixnu / 'drivers/DarwinBoot/Test'))
+    import packed_ramdisk                 # noqa: E402
+    _logical, extents = packed_ramdisk.regions(seed.read_bytes())
+    for _start, data in extents:
+        blob = bytes(data)
+        index = blob.find(b'APSB')
+        if index < 0:
+            continue
+        raw = blob[index + 0xD0:index + 0xD0 + 16]
+        if len(raw) == 16:
+            return str(uuidlib.UUID(bytes=raw)).upper()
+    return None
+
+
+def configured_uuid(device):
+    """CONFIG_XNU_OWNER_DATA_VOLUME_UUID as the selected defconfig spells it."""
+    for config in sorted((device / 'configs').glob('*.config')) + sorted((device / 'configs').glob('*defconfig')):
+        for line in config.read_text().splitlines():
+            line = line.strip()
+            if line.startswith('CONFIG_XNU_OWNER_DATA_VOLUME_UUID='):
+                return line.split('=', 1)[1].strip().strip('"')
+    return None
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--unixnu', type=Path, default=Path('../UniXNU'))
@@ -135,16 +168,15 @@ def main():
             subprocess.run(['hdiutil', 'detach', disk], check=False)
 
     print(f'seed written: {output} ({output.stat().st_size} bytes)')
-    # The volume UUID the defconfig has to name. check-data-seed.py prints it from the APSB
-    # superblock before it compares it, so a mismatch here is the expected, useful outcome.
-    check = subprocess.run([sys.executable, str(device / 'tools/check-data-seed.py'), '--seed', str(output)],
-                           capture_output=True, text=True)
-    print(check.stdout, end='')
-    if check.returncode:
-        print(check.stderr, end='')
-        print('the defconfig does not name this seed yet: set CONFIG_XNU_OWNER_DATA_VOLUME_UUID '
-              'to the UUID printed above, then commit the seed')
-    print(json.dumps({'seed': str(output), 'bytes': output.stat().st_size, 'skip_setup': args.skip_setup}))
+    volume_uuid = seed_volume_uuid(unixnu, output)
+    configured = configured_uuid(device)
+    print(f'seed volume UUID: {volume_uuid}')
+    print(f'defconfig CONFIG_XNU_OWNER_DATA_VOLUME_UUID: {configured}')
+    if volume_uuid and configured and volume_uuid != configured:
+        print('MISMATCH: set CONFIG_XNU_OWNER_DATA_VOLUME_UUID to the UUID above and commit the seed, '
+              'or the kernel will not find this Data volume')
+    print(json.dumps({'seed': str(output), 'bytes': output.stat().st_size,
+                      'volume_uuid': volume_uuid, 'skip_setup': args.skip_setup}))
 
 
 if __name__ == '__main__':
