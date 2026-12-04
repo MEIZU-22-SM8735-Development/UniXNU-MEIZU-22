@@ -759,6 +759,12 @@
       "native_symbol": "_pmap_free_reserved_ppl_page",
       "evidence": "Same scan: the only slot whose target is the original pmap_free_reserved_ppl_page (0xfffffe000b43451c), also the SPTM panic stub natively reduced to an empty stub (osfmk/arm/pmap/pmap.c:13054). Unpaired by the shape matcher because both sides are too small, so it needs the same reviewed site binding. The slot target is recorded as expected_original so the build can assert it: the site must still point at 0xfffffe000b43451c in the pinned collection, or the binding would name a different function.",
       "expected_original": "0xfffffe000b43451c"
+    },
+    {
+      "site": "0xfffffe000812db68",
+      "native_symbol": "_unixnu_kernel_stack_shift",
+      "evidence": "com.apple.driver.AppleMobileFileIntegrity __DATA_CONST,__got slot pointing at 0xfffffe0007df0ac8 (_PAGE_SHIFT_CONST). Its only reader (0xfffffe000923fcc0..0xfffffe000923fce4) runs the CoreEntitlements stack check sp & ((1 << *slot) - 1) < 0x80 -> err 2, which caused panic 'AMFI: failed to create OSDictionary copy: 14' @OSEntitlements.cpp:863 during boot on native 4 KiB stacks. Binding this slot to _unixnu_kernel_stack_shift (15) keeps the check aligned to the 32 KiB kernel stack allocation while other components keep _PAGE_SHIFT_CONST.",
+      "expected_original": "0xfffffe0007df0ac8"
     }
   ],
   "data": [
