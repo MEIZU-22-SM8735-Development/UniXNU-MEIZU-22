@@ -50,6 +50,10 @@ m2582-shared-cache-slide-log.patch
 # 3. Saved EL0 state and user frame-pointer backtrace when PID 1 exits via signal/abort (which
 #    does not go through handle_user_abort), plus non-zero exits of early boot tasks (pid <= 64).
 m2582-initproc-exit-bt.patch
+# iOS/iPadOS 27 libsystem_darwin os_lockdown_mode_enabled() calls sysctlbyname on
+# "security.mac.lockdown_mode_state_public" (64-bit) and os_crash()es on ENOENT. xnu-12377 only
+# exports security.mac.lockdown_mode_state (int), so expose the public 64-bit mirror here.
+m2582-lockdown-mode-public-sysctl.patch
 # All of these prints sit inside `#if DEVELOPMENT || DEBUG`. This board gets that for free only
 # because scripts/build-xnu-4k-baseline.sh fixes KERNEL_CONFIGS=DEVELOPMENT; a RELEASE build drops
 # them silently, so do not be surprised by "the diagnostics disappeared" after a core change.

@@ -1,0 +1,38 @@
+--- a/bsd/kern/lockdown_mode.c
++++ b/bsd/kern/lockdown_mode.c
+@@ -36,9 +36,12 @@
+ static int lockdown_mode_init_done = 0;
+ 
+ int lockdown_mode_state = 0;
++uint64_t lockdown_mode_state_public = 0;
+ 
+ SYSCTL_DECL(_security_mac);
+ SYSCTL_INT(_security_mac, OID_AUTO, lockdown_mode_state, CTLFLAG_RD | CTLFLAG_LOCKED, &lockdown_mode_state, 0, "Lockdown Mode state");
++/* iOS/iPadOS 27 libsystem_darwin queries this 64-bit public sysctl from os_lockdown_mode_enabled(). */
++SYSCTL_QUAD(_security_mac, OID_AUTO, lockdown_mode_state_public, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_ANYBODY, &lockdown_mode_state_public, "Lockdown Mode public state");
+ 
+ __startup_func
+ void
+@@ -48,6 +51,7 @@
+ 		printf("lockdown_mode: error getting state from nvram\n");
+ 	}
+ 	printf("lockdown_mode: lockdown mode in nvram is %s\n", lockdown_mode_state ? "on" : "off");
++	lockdown_mode_state_public = lockdown_mode_state ? 1ULL : 0ULL;
+ 
+ 	lck_mtx_lock(&lockdown_mode_init_mtx);
+ 	lockdown_mode_init_done = 1;
+@@ -104,6 +108,7 @@
+ enable_lockdown_mode(void)
+ {
+ 	lockdown_mode_state = 1;
++	lockdown_mode_state_public = 1ULL;
+ 	PEWriteNVRAMBooleanProperty(kLockdownModeNVRAMVariableKey, TRUE);
+ }
+ 
+@@ -111,5 +116,6 @@
+ disable_lockdown_mode(void)
+ {
+ 	lockdown_mode_state = 0;
++	lockdown_mode_state_public = 0ULL;
+ 	PERemoveNVRAMProperty(kLockdownModeNVRAMVariableKey);
+ }
