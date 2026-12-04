@@ -262,6 +262,7 @@ jobs:
             # The installation Data seed the image was built against: it is the matching
             # /private/var baseline, and its volume UUID is the one now in the defconfig.
             device/data/data-seed.dbrdisk
+            device/configs/m2582_defconfig
 
       - name: Build logs
         if: failure()

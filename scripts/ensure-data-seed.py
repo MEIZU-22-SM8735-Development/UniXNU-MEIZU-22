@@ -24,8 +24,10 @@ Usage (from the device repository root, on a macOS runner):
 """
 import argparse
 import json
+import plistlib
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -40,17 +42,26 @@ def seed_extents(unixnu, seed):
     return packed_ramdisk.regions(seed.read_bytes())
 
 
+def fletcher64(data):
+    lo = hi = 0
+    for (word,) in struct.iter_unpack('<I', data):
+        lo = (lo + word) % 0xFFFFFFFF
+        hi = (hi + lo) % 0xFFFFFFFF
+    c0 = 0xFFFFFFFF - ((lo + hi) % 0xFFFFFFFF)
+    c1 = 0xFFFFFFFF - ((lo + c0) % 0xFFFFFFFF)
+    return struct.pack('<II', c0, c1)
+
+
 def seed_volume_uuid(unixnu, seed):
-    """The APFS volume UUID: apfs_vol_uuid at offset 0xD0 of the APSB superblock."""
+    """The APFS volume UUID: apfs_vol_uuid at offset 0xF0 of a checksummed 4 KiB APSB superblock."""
     _logical, extents = seed_extents(unixnu, seed)
-    for _start, data in extents:
+    for start, data in extents:
         blob = bytes(data)
-        index = blob.find(b'APSB')
-        if index < 0:
-            continue
-        raw = blob[index + 0xD0:index + 0xD0 + 16]
-        if len(raw) == 16:
-            return str(uuidlib.UUID(bytes=raw)).upper()
+        base = (-start) % 4096
+        for off in range(base, len(blob) - 4096 + 1, 4096):
+            page = blob[off:off + 4096]
+            if page[0x20:0x24] == b'APSB' and fletcher64(page[8:4096]) == page[0:8]:
+                return str(uuidlib.UUID(bytes=page[0xF0:0x100])).upper()
     return None
 
 
@@ -110,7 +121,9 @@ def seed_tool(unixnu):
     print((result.stderr or result.stdout).strip())
     patched = probe_dir / 'make-data-seed-udif.py'
     patched.write_text(text.replace("'-type', 'UDTO'", "'-type', 'UDIF'")
-                           .replace('"-type", "UDTO"', '"-type", "UDIF"'))
+                           .replace('"-type", "UDTO"', '"-type", "UDIF"')
+                           .replace("'seed.cdr'", "'seed.dmg'")
+                           .replace('"seed.cdr"', '"seed.dmg"'))
     print(f'running the patched copy: {patched}')
     return patched
 
@@ -129,13 +142,16 @@ def build_seed(unixnu, device, output, gib, build, skip_setup, os_profile):
         ['build', 'userdata', '-D', str(device), '--os', os_profile]))
     image = Ipsw(context).disk_image('OS')
     print(f'IPSW OS disk image: {image} ({image.stat().st_size} bytes)')
-    attach = json.loads(subprocess.check_output(
+    attach = plistlib.loads(subprocess.check_output(
         ['hdiutil', 'attach', '-plist', '-readonly', '-nobrowse', '-noverify', '-noautofsck', str(image)]))
     entries = attach.get('system-entities', [])
     volumes = [e['mount-point'] for e in entries if e.get('mount-point')]
     devices = [e['dev-entry'] for e in entries if e.get('dev-entry')]
-    disk = next((d for d in devices if not re.search(r's\d+$', d)), None)
+    disk = next((d for d in devices if not re.search(r's\d+$', d)), devices[0] if devices else None)
     print(f'attached volumes: {volumes}')
+    # make-data-seed.py refuses to overwrite an existing file, so write to a staging path first.
+    candidate = output.with_name(output.name + '.new')
+    candidate.unlink(missing_ok=True)
     try:
         # The root volume is the one carrying /sbin/launchd and /private/var; an IPSW container also
         # mounts the other volumes, and make-data-seed.py rejects anything else.
@@ -148,13 +164,15 @@ def build_seed(unixnu, device, output, gib, build, skip_setup, os_profile):
         print(f'private/var holds {len(held)} entries: {held}')
 
         tool = seed_tool(unixnu)
-        command = [sys.executable, str(tool), str(root), str(output),
+        command = [sys.executable, str(tool), str(root), str(candidate),
                    '--gib', str(gib), '--build', build]
         if skip_setup:
             command.append('--skip-setup')
         print('running: ' + ' '.join(command))
         subprocess.run(command, check=True)
+        candidate.replace(output)
     finally:
+        candidate.unlink(missing_ok=True)
         if disk:
             subprocess.run(['hdiutil', 'detach', disk], check=False)
     print(f'seed written: {output} ({output.stat().st_size} bytes)')

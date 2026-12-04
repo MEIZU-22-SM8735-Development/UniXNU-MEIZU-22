@@ -18,6 +18,7 @@ extern "C" void source_storage_ufs_init(void) __asm__("__GLOBAL__sub_I_NativeUfs
 extern "C" void source_storage_ram_init(void) __asm__("__GLOBAL__sub_I_NativeRamBlock.cpp");
 extern "C" IOService *native_ufs_source_create(void);
 extern "C" bool native_source_root_policies_load(void);
+extern "C" void native_keyevents_start(IOService *provider) __attribute__((weak_import));
 // NativeUfs records how far root start got and the last soft-failure reason.
 extern "C" volatile uint32_t native_ufs_root_step;
 extern "C" const char *volatile native_ufs_root_failure;
@@ -338,6 +339,9 @@ extern "C" void native_source_storage_start(void)
     printf("SourceStorage: UFS started through public IOStorageFamily interface\n");
     startup_mark("data-start");
     start_data_disk(provider);
+    startup_mark("keystore-start");
+    if (&native_keyevents_start)
+        native_keyevents_start(provider);
     // The UFS log area exists from here on; the writer only runs with log=1.
     startup_mark("log-start");
     boot_log_tick(0);
