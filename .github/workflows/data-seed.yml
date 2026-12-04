@@ -1,0 +1,112 @@
+name: data-seed
+
+# Builds this board's installation Data seed once, on a macOS runner.
+#
+# The seed's APFS container is created with hdiutil/newfs_apfs, which exist only on macOS, and every
+# invocation is a different installation (volume UUID and transaction metadata change), so the
+# output is not rebuilt per package run: download this run's artifact, commit it as
+# data/data-seed.dbrdisk, and set CONFIG_XNU_OWNER_DATA_VOLUME_UUID in configs/m2582_defconfig to
+# the UUID the run prints.
+#
+# Why a seed with content: the 2026-12-04 device boot proved an empty /private/var (what `mkapfs`
+# produces) is not "mounted but unwritable" -- launchd, keybaginitd, dirs_cleaner and tzinit all
+# fail with ENOENT, and the kernel panics on tzinit's critical exit. See
+# docs/progress/2026-12-04-2145-上机启动到launchd与Data种子根因.md.
+
+on:
+  workflow_dispatch:
+    inputs:
+      gib:
+        description: "Logical size of the Data volume"
+        type: string
+        default: "4"
+      skip_setup:
+        description: "Mark Setup as finished in the seed (skips the Hello screen)"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: data-seed-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  seed:
+    # hdiutil/newfs_apfs and the AEA tooling: macOS only, as for the package job.
+    runs-on: macos-26
+    timeout-minutes: 150
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+      GITHUB_TOKEN: ${{ github.token }}
+
+    steps:
+      - name: Check out the device repository
+        uses: actions/checkout@v4
+        with:
+          path: device
+          submodules: false
+
+      - name: Check out the UniXNU core
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          # The same pin the package job builds against.
+          ref: fdf81eaa832ce5c850d3c53c698407aa722a4653
+          path: UniXNU
+
+      - name: Check out the SoC support repository
+        # feeds.toml names it as soc:, and the OS profile resolution reads the feeds.
+        uses: actions/checkout@v4
+        with:
+          repository: MEIZU-22-SM8735-Development/UniXNU-SM8735-common
+          path: UniXNU-SM8735-common
+
+      - name: Install this board's core overlay
+        # The core only looks for the iOS 27 OS profile in its own tree (upstream ships iPadOS for
+        # 27), so --os ios-27.0.1-24A446 does not resolve without this.
+        run: device/scripts/install-core-overlay.sh UniXNU
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+
+      - name: Tools
+        run: |
+          # ipsw fetches the IPSW members and lzfse unpacks them; `aea` comes from Xcode.
+          brew install lzfse mtools blacktop/tap/ipsw
+          export PATH="$PATH"
+          ok=1
+          for t in python3 hdiutil aea lzfse ipsw mformat mcopy; do
+            command -v "$t" >/dev/null || { echo "missing tool: $t"; ok=0; }
+          done
+          [ "$ok" = 1 ]
+
+      - name: Build the Data seed
+        working-directory: device
+        # board.toml declares unique_chip_id = "required", so the board configuration may demand the
+        # platform seed before it resolves; the data-seed build does not otherwise use it.
+        env:
+          UNIXNU_UNIQUE_CHIP_ID: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
+        run: |
+          python3 scripts/make-data-seed-ci.py \
+            --unixnu ../UniXNU \
+            --gib "${{ inputs.gib }}" \
+            --build 24A446 \
+            ${{ inputs.skip_setup && '--skip-setup' || '' }}
+
+      - name: Report the seed
+        if: always()
+        working-directory: device
+        run: |
+          ls -l data/data-seed-run.dbrdisk 2>/dev/null || echo 'no seed was produced'
+          sha256sum data/data-seed-run.dbrdisk 2>/dev/null || true
+
+      - name: Upload the seed
+        uses: actions/upload-artifact@v4
+        with:
+          name: m2582-data-seed
+          path: device/data/data-seed-run.dbrdisk
+          if-no-files-found: error
+          retention-days: 30
