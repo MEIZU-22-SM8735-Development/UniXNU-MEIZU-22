@@ -10,59 +10,85 @@
  #include <stdatomic.h>
  
  #include <sys/param.h>
-@@ -1989,6 +1992,41 @@
+@@ -1960,6 +1963,46 @@
+ #endif /* (DEVELOPMENT || DEBUG) && CONFIG_COREDUMP */
+ }
+ 
++#if DEVELOPMENT || DEBUG
++static void
++m2582_log_user_bt(const char *tag, proc_t p)
++{
++	extern struct arm_saved_state *find_user_regs(thread_t);
++	arm_saved_state_t *ss = find_user_regs(current_thread());
++	if (ss == NULL || !is_saved_state64(ss)) {
++		return;
++	}
++	uint64_t fp = (uint64_t)get_saved_state_fp(ss) & 0x00007fffffffffffULL;
++	printf("%s[%d]: exit user pc=0x%llx lr=0x%llx sp=0x%llx fp=0x%llx cpsr=0x%llx\n",
++	    tag, proc_getpid(p),
++	    (unsigned long long)get_saved_state_pc(ss),
++	    (unsigned long long)get_saved_state_lr(ss),
++	    (unsigned long long)get_saved_state_sp(ss),
++	    (unsigned long long)fp,
++	    (unsigned long long)get_saved_state_cpsr(ss));
++	printf("%s[%d]: exit regs x0=0x%llx x1=0x%llx x2=0x%llx x3=0x%llx\n",
++	    tag, proc_getpid(p),
++	    (unsigned long long)get_saved_state_reg(ss, 0),
++	    (unsigned long long)get_saved_state_reg(ss, 1),
++	    (unsigned long long)get_saved_state_reg(ss, 2),
++	    (unsigned long long)get_saved_state_reg(ss, 3));
++	for (int i = 0; i < 16 && fp != 0 && (fp & 0x7ULL) == 0; i++) {
++		uint64_t frame[2] = {0, 0};
++		if (copyin((user_addr_t)fp, frame, sizeof(frame)) != 0) {
++			break;
++		}
++		printf("%s[%d]: bt[%d] fp=0x%llx lr=0x%llx\n",
++		    tag, proc_getpid(p), i, (unsigned long long)fp,
++		    (unsigned long long)(frame[1] & 0x00007fffffffffffULL));
++		uint64_t next_fp = frame[0] & 0x00007fffffffffffULL;
++		if (next_fp <= fp) {
++			break;
++		}
++		fp = next_fp;
++	}
++}
++#endif /* DEVELOPMENT || DEBUG */
++
+ static void
+ proc_handle_critical_exit(proc_t p, int rv)
+ {
+@@ -1989,6 +2032,12 @@
  		    exit_reason_desc : "none");
  	}
  
 +#if DEVELOPMENT || DEBUG
 +	if (p == initproc && p == current_proc()) {
-+		extern struct arm_saved_state *find_user_regs(thread_t);
-+		arm_saved_state_t *ss = find_user_regs(current_thread());
-+		if (ss != NULL && is_saved_state64(ss)) {
-+			uint64_t fp = (uint64_t)get_saved_state_fp(ss) & 0x00007fffffffffffULL;
-+			printf("initproc: exit user pc=0x%llx lr=0x%llx sp=0x%llx fp=0x%llx cpsr=0x%llx\n",
-+			    (unsigned long long)get_saved_state_pc(ss),
-+			    (unsigned long long)get_saved_state_lr(ss),
-+			    (unsigned long long)get_saved_state_sp(ss),
-+			    (unsigned long long)fp,
-+			    (unsigned long long)get_saved_state_cpsr(ss));
-+			printf("initproc: exit regs x0=0x%llx x1=0x%llx x2=0x%llx x3=0x%llx\n",
-+			    (unsigned long long)get_saved_state_reg(ss, 0),
-+			    (unsigned long long)get_saved_state_reg(ss, 1),
-+			    (unsigned long long)get_saved_state_reg(ss, 2),
-+			    (unsigned long long)get_saved_state_reg(ss, 3));
-+			for (int i = 0; i < 16 && fp != 0 && (fp & 0x7ULL) == 0; i++) {
-+				uint64_t frame[2] = {0, 0};
-+				if (copyin((user_addr_t)fp, frame, sizeof(frame)) != 0) {
-+					break;
-+				}
-+				printf("initproc: bt[%d] fp=0x%llx lr=0x%llx\n", i,
-+				    (unsigned long long)fp,
-+				    (unsigned long long)(frame[1] & 0x00007fffffffffffULL));
-+				uint64_t next_fp = frame[0] & 0x00007fffffffffffULL;
-+				if (next_fp <= fp) {
-+					break;
-+				}
-+				fp = next_fp;
-+			}
-+		}
++		m2582_log_user_bt("initproc", p);
 +	}
 +#endif /* DEVELOPMENT || DEBUG */
 +
  	const char *prefix_str;
  #if defined(XNU_BOOT_PROGRESS) && XNU_BOOT_PROGRESS
  	char prefix_str_buf[1024];
-@@ -2047,6 +2085,16 @@
+@@ -2047,6 +2096,24 @@
  	    p->p_exit_reason ? p->p_exit_reason->osr_namespace : 0,
  	    p->p_exit_reason ? p->p_exit_reason->osr_code : 0);
  
 +#if DEVELOPMENT || DEBUG
-+	if (proc_getpid(p) <= 64 && (WIFSIGNALED(rv) || WEXITSTATUS(rv) != 0 || p == initproc)) {
-+		printf("bootproc: %s[%d] exit status=%d sig=%d ns=%u code=0x%llx\n",
++	if (proc_getpid(p) <= 256 && (WIFSIGNALED(rv) || WEXITSTATUS(rv) != 0 || p == initproc)) {
++		char *desc = p->p_exit_reason ? exit_reason_get_string_desc(p->p_exit_reason) : NULL;
++		printf("bootproc: %s[%d] exit status=%d sig=%d ns=%u code=0x%llx reason=%s\n",
 +		    p->p_name, proc_getpid(p), WEXITSTATUS(rv),
 +		    WIFSIGNALED(rv) ? WTERMSIG(rv) : 0,
 +		    p->p_exit_reason ? p->p_exit_reason->osr_namespace : 0U,
-+		    p->p_exit_reason ? (unsigned long long)p->p_exit_reason->osr_code : 0ULL);
++		    p->p_exit_reason ? (unsigned long long)p->p_exit_reason->osr_code : 0ULL,
++		    desc ? desc : "none");
++		static _Atomic int m2582_bt_count = 0;
++		if (p != initproc && p == current_proc() && WIFSIGNALED(rv) &&
++		    WTERMSIG(rv) != SIGKILL && WTERMSIG(rv) != SIGTERM &&
++		    atomic_fetch_add(&m2582_bt_count, 1) < 10) {
++			m2582_log_user_bt(p->p_name, p);
++		}
 +	}
 +#endif /* DEVELOPMENT || DEBUG */
 +
