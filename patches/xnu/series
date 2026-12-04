@@ -47,6 +47,9 @@ m2582-initproc-fault-log.patch
 # 2. The dyld shared-cache slide this kernel applied to PID 1. Every user address in a report is
 #    slid, so without it a PC cannot be turned back into an offset in the 24A446 cache.
 m2582-shared-cache-slide-log.patch
+# 3. Saved EL0 state and user frame-pointer backtrace when PID 1 exits via signal/abort (which
+#    does not go through handle_user_abort), plus non-zero exits of early boot tasks (pid <= 64).
+m2582-initproc-exit-bt.patch
 # All of these prints sit inside `#if DEVELOPMENT || DEBUG`. This board gets that for free only
 # because scripts/build-xnu-4k-baseline.sh fixes KERNEL_CONFIGS=DEVELOPMENT; a RELEASE build drops
 # them silently, so do not be surprised by "the diagnostics disappeared" after a core change.
