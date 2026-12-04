@@ -137,8 +137,10 @@ jobs:
       - name: Restore build inputs
         uses: actions/cache/restore@v4
         with:
-          key: m2582-27-v2-${{ github.run_id }}
-          restore-keys: m2582-27-v2-
+          # v3: the Data seed's UUID is compiled into the kernel, and a cached object tree does not
+          # notice a defconfig-only change, so this generation starts from a clean kernel tree.
+          key: m2582-27-v3-${{ github.run_id }}
+          restore-keys: m2582-27-v3-
           path: |
             UniXNU/out/feeds
             UniXNU/out/m2582/*/tree/.cache/xnu-work
@@ -158,6 +160,17 @@ jobs:
           python3 scripts/make-trustcaches.py \
             --ipsw-dir ../UniXNU/out/ipsw/24A446 \
             --output build/trustcaches.bundle
+
+      - name: Data seed
+        # Settle the Data seed before anything compiles: the kernel looks the Data volume up by the
+        # UUID compiled into it, so a seed built here must have its UUID written into the defconfig
+        # first. A committed seed that already carries a /private/var skeleton makes this a no-op.
+        working-directory: device
+        env:
+          UNIXNU_UNIQUE_CHIP_ID: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
+        run: |
+          python3 scripts/ensure-data-seed.py --unixnu ../UniXNU --gib 4 --build 24A446 --skip-setup
+          grep '^CONFIG_XNU_OWNER_DATA_VOLUME_UUID=' configs/m2582_defconfig
 
       - name: Package
         working-directory: device
@@ -246,6 +259,9 @@ jobs:
             UniXNU/out/m2582/*/*/kernel/DANGLING-BINDINGS.txt
             UniXNU/out/m2582/*/*/tree/pairing-report.txt
             uefi-sheng/Build/m2582Pkg/*/FV/SILICIUM_UEFI.fd
+            # The installation Data seed the image was built against: it is the matching
+            # /private/var baseline, and its volume UUID is the one now in the defconfig.
+            device/data/data-seed.dbrdisk
 
       - name: Build logs
         if: failure()
@@ -263,7 +279,7 @@ jobs:
         if: always()
         uses: actions/cache/save@v4
         with:
-          key: m2582-27-v2-${{ github.run_id }}
+          key: m2582-27-v3-${{ github.run_id }}
           path: |
             UniXNU/out/feeds
             UniXNU/out/m2582/*/tree/.cache/xnu-work
