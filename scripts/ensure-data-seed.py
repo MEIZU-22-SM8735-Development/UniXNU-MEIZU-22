@@ -188,7 +188,15 @@ def main():
         if not skeleton:
             print('the committed seed has no /private/var content: rebuilding it')
         elif have != wanted:
-            print('the committed seed UUID differs from the defconfig: rebuilding and realigning')
+            # The seed is a complete installation; only the UUID the kernel compiles in is stale.
+            # Realigning the defconfig is enough, and it is the only thing a Linux host can do.
+            changed = write_configured_uuid(device, have)
+            if not changed:
+                raise SystemExit('no defconfig names CONFIG_XNU_OWNER_DATA_VOLUME_UUID')
+            print(f'the committed seed is usable: defconfig UUID realigned to {have} '
+                  f'({", ".join(changed)}), no rebuild')
+            print(json.dumps({'seed': str(output), 'rebuilt': False, 'volume_uuid': have}))
+            return
     else:
         print(f'no committed seed at {output}: building one')
 
