@@ -266,9 +266,11 @@ confirm_args = ["data-reset=1", ""]
 # The ADT generator reads this value as hex. The iPhone18,1 / V53AP profile
 # uses CPID 0x8150 (33104 in the IPSW identity).
 chip_id = "0x8150"
-# [measured] DarwinBoot's largest free run after loading inputs was 353.03 MiB.
-# The 256 MiB window fits and lets DarwinBoot validate inputs for handoff.
-owned_memory_size = "0x10000000"
+# [measured] MemoryMapLib exposes 8 GiB of contiguous high DRAM at 0x8C0000000..0xAC0000000
+# (inside 0x8C0000000..0xBEA1FFFFF from live /proc/iomem). With 256 MiB XNU reached SpringBoard
+# but hit jetsam vm-pageshortage (13099 free pages -> 3225); 5 GiB stays below the 6 GiB 4K
+# bootstrap page-table limit while leaving 3 GiB headroom in DRAM_High for alignment & DXE.
+owned_memory_size = "0x140000000"
 # Measured APFS volume UUID from the iPhone18,1_27.0.1_24A446 restore OS image (Rave24A446.V53OS).
 root_match_volume_uuid = "EC9BF0DA-59A1-45AD-8488-E9A736C65655"
 packed_data_ramdisk = true
