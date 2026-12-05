@@ -745,6 +745,20 @@
       "original_sha256": "ce4cc6230d93630d9fe652a78880f84f65f6fb5fd43605017d9cf10a3e115028",
       "native_symbol": "_lck_rw_gate_close",
       "evidence": "apfs reaches GOT slot 0xfffffe0008437fc0 from bl 0xfffffe000aa79f44 and passes (lck_rw_t *lock, gate_t *gate) in x0/x1. The auto-matcher bound that slot to the static internal helper _gate_close(gate_t *gate), so x0 (the lock, flags 0x65746e49 'Internal') was dereferenced as gate_t and panicked at locks.c:2409. The reviewed 284B RELEASE body compiles out lck_rw_assert(lock) and dereferences only x1; native _lck_rw_gate_close is the unique S symbol 0xfffffff00ab8c570. Ported from reviewed 24A446 _lck_rw_gate_close; sibling slots (lck_rw_gate_try_close 0xfffffe000abdbad0, lck_mtx_gate_try_close 0xfffffe000abdceec) stay on their own reviewed entries."
+    },
+    {
+      "original": "0xfffffe000ac914d8",
+      "original_size": 144,
+      "original_sha256": "1cf4a49bb7f326e8fe5674cc91cee8be5ca748776959478cdf981c611b6af1c3",
+      "native_symbol": "_vm_kernel_addrhide",
+      "evidence": "IOSurface (bl 0xfffffe000a35a6fc from 0xfffffe000a32b75c via GOT 0xfffffe0008383820) and IOGPUFamily call 0xfffffe000ac914d8. Untags PAC bits, checks kernel heap address ranges, applies vm_kernel_addrperm_external (0xfffffe000ad59590), and stores the hidden pointer to *out; matches native _vm_kernel_addrhide (osfmk/vm/vm_kern.c) and eliminated the live panic in IOMobileFramebufferLegacy::start() -> create_default_fb_surface()."
+    },
+    {
+      "original": "0xfffffe000b3490e8",
+      "original_size": 308,
+      "original_sha256": "02beac2ec510582b9f6ad4d7c6047340aed2a4e980218eff4230206a0873fd18",
+      "native_symbol": "__ZN18IOMemoryDescriptor26ktraceEmitPhysicalSegmentsEv",
+      "evidence": "The only other unmapped GOT entry in com.apple.iokit.IOSurface (GOT 0xfffffe00083835b0). Checks kdebug_debugid_enabled(0x05410004) at 0xfffffe000b0ac1f8 and queries descriptor direction/length/physical segments via vtable+0x98/+0xa0/+0xb0, matching native IOMemoryDescriptor::ktraceEmitPhysicalSegments() (iokit/Kernel/IOMemoryDescriptor.cpp:3073)."
     }
   ],
   "sites": [
