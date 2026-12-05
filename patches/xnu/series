@@ -92,3 +92,5 @@ device:drivers/QcomXnuUsbDebug/patches/darwin26/0003-qcom-usb-debug-kdp.patch
 # 4. Run the temporary launchd disabled.plist policy right after Data mounts (when linked).
 device:patches/xnu/m2582-boot-watchdog-policy.patch
 device:patches/xnu/m2582-feature-personalities.patch
+# 5. Temporary UI process and IOMobileFramebufferUserClient call/notification trace for display bring-up.
+device:patches/xnu/m2582-fb-uc-trace.patch

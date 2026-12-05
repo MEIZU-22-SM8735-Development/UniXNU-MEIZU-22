@@ -237,6 +237,18 @@ static void displayStatsThread(void *, wait_result_t)
                native_legacy_stage_events[3], native_legacy_stage_events[4],
                native_legacy_stage_events[5], native_legacy_stage_events[6],
                native_legacy_stage_events[7], native_legacy_stage_events[8]);
+        uintptr_t disp = (uintptr_t)native_legacy_object;
+        if (disp != 0) {
+            uint64_t cur = *(const volatile uint64_t *)(disp + 6720);
+            uint64_t head = *(const volatile uint64_t *)(disp + 6728);
+            uint64_t tail = *(const volatile uint64_t *)(disp + 6736);
+            uint64_t vsclients = *(const volatile uint64_t *)(disp + 6840);
+            uint32_t stc = *(const volatile uint32_t *)(disp + 0x1c0c);
+            uint32_t std_ = *(const volatile uint32_t *)(disp + 0x1c10);
+            printf("m2582-fb: state cur=0x%llx head=0x%llx tail=0x%llx vsc=0x%llx st=%u/%u\n",
+                   (unsigned long long)cur, (unsigned long long)head, (unsigned long long)tail,
+                   (unsigned long long)vsclients, stc, std_);
+        }
     }
 }
 
@@ -297,6 +309,16 @@ void native_legacy_registration_observed(IOService *display)
     OSSafeReleaseNULL(xml);
     printf("m2582-fb: IOMobileFramebufferLegacy registered (calls=%u props=%u)\n",
            native_legacy_registration_calls, native_legacy_properties_length);
+    for (unsigned pos = 0; pos < native_legacy_properties_length;) {
+        char chunk[192];
+        unsigned len = native_legacy_properties_length - pos;
+        if (len >= sizeof(chunk))
+            len = sizeof(chunk) - 1;
+        memcpy(chunk, native_legacy_properties + pos, len);
+        chunk[len] = 0;
+        printf("m2582-fb: props[%u]: %s\n", pos, chunk);
+        pos += len;
+    }
     startStatsThread();
 }
 

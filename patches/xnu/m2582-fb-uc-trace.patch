@@ -1,0 +1,108 @@
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -2738,6 +2738,16 @@
+ 	p->p_acflag &= ~AFORK;
+ 
+ 	set_proc_name(imgp, p);
++#if DEVELOPMENT || DEBUG
++	if (strncmp(p->p_name, "SpringBoard", sizeof(p->p_name)) == 0 ||
++	    strncmp(p->p_name, "backboardd", sizeof(p->p_name)) == 0 ||
++	    strncmp(p->p_name, "PosterBoard", sizeof(p->p_name)) == 0 ||
++	    strncmp(p->p_name, "PurpleBuddy", sizeof(p->p_name)) == 0 ||
++	    strncmp(p->p_name, "Setup", sizeof(p->p_name)) == 0 ||
++	    strncmp(p->p_name, "WindowServer", sizeof(p->p_name)) == 0) {
++		printf("m2582-exec: %s[%d]\n", p->p_name, proc_getpid(p));
++	}
++#endif
+ 
+ #if CONFIG_SECLUDED_MEMORY
+ 	if (secluded_for_apps &&
+--- a/iokit/Kernel/IOUserClient.cpp
++++ b/iokit/Kernel/IOUserClient.cpp
+@@ -4602,6 +4602,25 @@
+ 		}
+ 	}while (false);
+ 
++#if DEVELOPMENT || DEBUG
++	{
++		char uc_proc[17] = {};
++		proc_selfname(uc_proc, sizeof(uc_proc));
++		const char *cls = client ? client->getMetaClass()->getClassName() : "NULL";
++		bool ui_proc = (0 == strncmp(uc_proc, "backboardd", sizeof(uc_proc)) ||
++		    0 == strncmp(uc_proc, "SpringBoard", sizeof(uc_proc)) ||
++		    0 == strncmp(uc_proc, "PosterBoard", sizeof(uc_proc)) ||
++		    0 == strncmp(uc_proc, "PurpleBuddy", sizeof(uc_proc)) ||
++		    0 == strncmp(uc_proc, "Setup", sizeof(uc_proc)));
++		static uint32_t m2582_uc_open_logs = 0;
++		if ((ui_proc || res != kIOReturnSuccess) &&
++		    __atomic_fetch_add(&m2582_uc_open_logs, 1, __ATOMIC_RELAXED) < 160) {
++			printf("m2582-uc: open proc=%s[%d] svc=%s cls=%s type=%u res=0x%x\n",
++			    uc_proc, proc_selfpid(), service ? service->getName() : "NULL", cls, connect_type, res);
++		}
++	}
++#endif
++
+ 	*connection = client;
+ 	*result = res;
+ 
+@@ -4676,6 +4695,15 @@
+ 	    (io_user_reference_t) reference );
+ 	client->ipcExit(kIPCLockWrite);
+ 
++#if DEVELOPMENT || DEBUG
++	if (0 == strncmp(client->getMetaClass()->getClassName(), "IOMobileFramebufferUserClient", 32)) {
++		char uc_proc[17] = {};
++		proc_selfname(uc_proc, sizeof(uc_proc));
++		printf("m2582-fb-uc: notif32 proc=%s[%d] type=%u port=%d ref=0x%x ret=0x%x\n",
++		    uc_proc, proc_selfpid(), notification_type, port != MACH_PORT_NULL, reference, ret);
++	}
++#endif
++
+ 	return ret;
+ }
+ 
+@@ -4697,6 +4725,16 @@
+ 	    reference );
+ 	client->ipcExit(kIPCLockWrite);
+ 
++#if DEVELOPMENT || DEBUG
++	if (0 == strncmp(client->getMetaClass()->getClassName(), "IOMobileFramebufferUserClient", 32)) {
++		char uc_proc[17] = {};
++		proc_selfname(uc_proc, sizeof(uc_proc));
++		printf("m2582-fb-uc: notif64 proc=%s[%d] type=%u port=%d ref=0x%llx ret=0x%x\n",
++		    uc_proc, proc_selfpid(), notification_type, port != MACH_PORT_NULL,
++		    (unsigned long long)reference, ret);
++	}
++#endif
++
+ 	return ret;
+ }
+ 
+@@ -6592,6 +6630,27 @@
+ 	}
+ 	ipcExit(defaultLocking ? (defaultLockingSingleThreadExternalMethod ? kIPCLockWrite : kIPCLockRead) : kIPCLockNone);
+ 
++#if DEVELOPMENT || DEBUG
++	if (0 == strncmp(getMetaClass()->getClassName(), "IOMobileFramebufferUserClient", 32)) {
++		static uint32_t m2582_fb_uc_calls = 0;
++		static uint32_t m2582_fb_uc_logs = 0;
++		uint32_t idx = __atomic_fetch_add(&m2582_fb_uc_calls, 1, __ATOMIC_RELAXED);
++		if ((idx < 160 || ret != kIOReturnSuccess || selector == 72 || selector == 73 || selector == 6 || selector == 48) &&
++		    __atomic_fetch_add(&m2582_fb_uc_logs, 1, __ATOMIC_RELAXED) < 256) {
++			char uc_proc[17] = {};
++			proc_selfname(uc_proc, sizeof(uc_proc));
++			printf("m2582-fb-uc: #%u proc=%s[%d] sel=%u async=%d scIn=%u [0x%llx,0x%llx,0x%llx,0x%llx] stIn=%u stOut=%u ret=0x%x\n",
++			    idx, uc_proc, proc_selfpid(), selector, args->asyncWakePort != MACH_PORT_NULL,
++			    args->scalarInputCount,
++			    (unsigned long long)(args->scalarInputCount > 0 ? args->scalarInput[0] : 0),
++			    (unsigned long long)(args->scalarInputCount > 1 ? args->scalarInput[1] : 0),
++			    (unsigned long long)(args->scalarInputCount > 2 ? args->scalarInput[2] : 0),
++			    (unsigned long long)(args->scalarInputCount > 3 ? args->scalarInput[3] : 0),
++			    args->structureInputSize, args->structureOutputSize, ret);
++		}
++	}
++#endif
++
+ 	return ret;
+ }
+ 
