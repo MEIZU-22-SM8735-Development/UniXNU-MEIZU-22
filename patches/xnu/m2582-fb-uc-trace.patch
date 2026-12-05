@@ -112,13 +112,13 @@
  #include <sys/proc_ro.h>
  #include <sys/resource.h>
  #include <sys/signalvar.h> /* for coredump */
+ #include <sys/bsdtask_info.h>
 +#if DEVELOPMENT || DEBUG
 +#include <machine/machine_routines.h>
 +#endif
- #include <sys/bsdtask_info.h>
- 
- #include <vm/vm_shared_region.h>
-@@ -10880,3 +10883,95 @@
+ #include <sys/kdebug_triage.h>
+ #include <sys/code_signing.h> /* for is_address_space_debugged */
+@@ -10881,3 +10884,105 @@
  
  	task_unlock(task);
  }
