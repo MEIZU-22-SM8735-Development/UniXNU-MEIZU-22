@@ -141,8 +141,23 @@ void native_legacy_frame_observed(unsigned kind, uint64_t count, uint64_t minx, 
 }
 
 void native_legacy_frame_colors_observed(const uint32_t *, const uint64_t *, uint64_t) {}
-void native_legacy_swap_stage(unsigned) {}
-void native_legacy_vsync_observed(unsigned, unsigned) {}
+// Swap stages (1 validated, 2 fence wait, 3 fence passed, 4 flipped, 5 latched, 6 retired, 7 GPU
+// offer, 8 blank) and refresh-tick events (0 armed, 1 sent, 2 idle, 3 behind). The counted values
+// are the same states the original code records in native_legacy_snap; counting them here keeps the
+// port's own report self-contained and independent of the prelinked family's counters.
+volatile uint32_t native_legacy_stage_events[9], native_legacy_vsync_events[4];
+
+void native_legacy_swap_stage(unsigned stage)
+{
+    if (stage < 9)
+        native_legacy_stage_events[stage] = native_legacy_stage_events[stage] + 1;
+}
+
+void native_legacy_vsync_observed(unsigned event, unsigned)
+{
+    if (event < 4)
+        native_legacy_vsync_events[event] = native_legacy_vsync_events[event] + 1;
+}
 
 void native_legacy_swap_validation_observed(bool accepted, unsigned reason, const void *request, const void *surface)
 {
@@ -192,11 +207,18 @@ static void displayStatsThread(void *, wait_result_t)
     for (unsigned i = 0; i < 45; i++) {
         IOSleep(20000);
         printf("m2582-fb: stats clients=%u frames=%u sw=%u rej=%u rejreason=%u copies=%llu bytes=%llu "
-               "maxticks=%llu fallbacks=%u\n",
+               "maxticks=%llu fallbacks=%u vsync=%u/%u/%u/%u "
+               "stages=%u,%u,%u,%u,%u,%u,%u,%u\n",
                native_legacy_client_calls, native_legacy_frame_count,
                native_legacy_swap_accepted_count, native_legacy_swap_rejected_count, native_legacy_rej_reason,
                native_legacy_copy_n, native_legacy_copy_bytes_sum, native_legacy_copy_max,
-               native_legacy_gpu_fallbacks);
+               native_legacy_gpu_fallbacks,
+               native_legacy_vsync_events[0], native_legacy_vsync_events[1],
+               native_legacy_vsync_events[2], native_legacy_vsync_events[3],
+               native_legacy_stage_events[1], native_legacy_stage_events[2],
+               native_legacy_stage_events[3], native_legacy_stage_events[4],
+               native_legacy_stage_events[5], native_legacy_stage_events[6],
+               native_legacy_stage_events[7], native_legacy_stage_events[8]);
     }
 }
 
