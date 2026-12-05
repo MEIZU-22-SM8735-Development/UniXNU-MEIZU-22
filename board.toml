@@ -258,8 +258,9 @@ kernel_args = [
   "lite=1",
   "no-lc=1",
   # Pure CPU GOP scanout display backend (GopFramebuffer / NativeLegacyDisplay, phase 4).
+  # Note: do NOT set offline-mobile-graphics-client=1 on iOS 27 — that diagnostic calls the
+  # legacy 5-arg IOUserClient::externalMethod() on IOUserClient2022 and panics.
   "offline-mobile-graphics-load=1",
-  "offline-mobile-graphics-client=1",
   "offline-legacy-register=1",
   "offline-legacy-gop=1",
   "offline-legacy-unit-scale=2",
