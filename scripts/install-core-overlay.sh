@@ -137,11 +137,3 @@ if git -C "$loader" apply --check "$patch" 2>/dev/null; then
 else
   git -C "$loader" apply --reverse --check "$patch"
 fi
-
-patch="$HERE/core-overlay/patches/darwinboot-text-console.patch"
-loader="$CORE/drivers/DarwinBoot"
-if git -C "$loader" apply --check "$patch" 2>/dev/null; then
-  git -C "$loader" apply "$patch"
-else
-  git -C "$loader" apply --reverse --check "$patch"
-fi

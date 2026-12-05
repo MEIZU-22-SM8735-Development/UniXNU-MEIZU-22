@@ -96,17 +96,6 @@ index f0f7650..bb7b14a 100644
    if (KeepPacked && (!RamdiskPacked || (RamdiskOffset == MAX_UINTN))) { Status = EFI_COMPROMISED_DATA; goto Fail; }
    if (WindowSize == 0) { WindowSize = WINDOW_SIZE; }
    if (Kernel.Base > MAX_UINT64 - WindowSize) { Status = EFI_LOAD_ERROR; goto Fail; }
-@@ -956,6 +986,10 @@ Boot (
-   }
-   Status = ReadBootVideo (Video);
-   if (EFI_ERROR (Status)) { goto Fail; }
-+#if defined (M2582_DARWIN_TEXT_CONSOLE)
-+  // ARM64 XNU selects its text console when boot_args.Video.v_display is zero.
-+  Video[1] = 0;
-+#endif
-   RamdiskBytes = ALIGN_VALUE (KeepPacked ? Request->RamdiskSize : RamdiskExpandedSize, EFI_PAGE_SIZE);
-   if (ExcludedOffset == MAX_UINTN) {
-     Status = AllocateWindow (&Kernel, WindowSize, &Address);
 @@ -998,6 +1032,17 @@ Boot (
    Args->DeviceTreeLength = (UINT32)TreeSize;
    CopyMem (Args->CommandLine, CommandLine, sizeof (CommandLine));
