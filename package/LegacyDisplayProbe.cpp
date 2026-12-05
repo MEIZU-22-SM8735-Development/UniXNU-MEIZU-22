@@ -250,7 +250,7 @@ static void displayStatsThread(void *, wait_result_t)
                    (unsigned long long)cur, (unsigned long long)head, (unsigned long long)tail,
                    (unsigned long long)vsclients, stc, std_);
         }
-        if (i >= 1 && i <= 4 && &m2582_sample_ui_stacks) {
+        if (i <= 5 && &m2582_sample_ui_stacks) {
             m2582_sample_ui_stacks();
         }
     }

@@ -263,6 +263,144 @@
  	if (target_pid == proc_getpid(cur_proc)) {
  		/*
  		 * psignal_thread_with_reason() will pend a SIGKILL on the specified thread or
+@@ -2359,6 +2381,15 @@
+ 			if (!(prop & SA_STOP) && sig_proc->p_pptr == initproc) {
+ 				uth->uu_siglist &= ~mask;
+ 				proc_unlock(sig_proc);
++#if DEVELOPMENT || DEBUG
++				{
++					static uint32_t m2582_stop_logs = 0;
++					if (__atomic_fetch_add(&m2582_stop_logs, 1, __ATOMIC_RELAXED) < 32) {
++						printf("m2582-kill: psig_stop -> %s[%d] orig_sig=%d\n",
++						    sig_proc->p_name, proc_getpid(sig_proc), signum);
++					}
++				}
++#endif
+ 				/* siglock still locked, proc_lock not locked */
+ 				psignal_locked(sig_proc, SIGKILL);
+ 				goto sigout_unlocked;
+@@ -2581,21 +2612,55 @@
+ 	}
+ }
+ 
++#if DEVELOPMENT || DEBUG
++static void
++m2582_log_psig(const char *tag, proc_t p, int signum, struct os_reason *rsn, void *ret)
++{
++	if (signum != SIGKILL || p == NULL) {
++		return;
++	}
++	bool ui = strcmp(p->p_name, "backboardd") == 0 ||
++	    strcmp(p->p_name, "SpringBoard") == 0 ||
++	    strcmp(p->p_name, "PosterBoard") == 0 ||
++	    strcmp(p->p_name, "runningboardd") == 0;
++	static uint32_t m2582_psig_logs = 0;
++	if (ui || __atomic_fetch_add(&m2582_psig_logs, 1, __ATOMIC_RELAXED) < 96) {
++		proc_t cur = current_proc();
++		printf("m2582-kill: %s %s[%d] -> %s[%d] rsn=%u code=0x%llx ret=0x%llx\n",
++		    tag,
++		    cur ? cur->p_name : "?", cur ? proc_getpid(cur) : -1,
++		    p->p_name, proc_getpid(p),
++		    rsn ? rsn->osr_namespace : 0U,
++		    rsn ? (unsigned long long)rsn->osr_code : 0ULL,
++		    (unsigned long long)(uintptr_t)ret);
++	}
++}
++#endif
++
+ void
+ psignal(proc_t p, int signum)
+ {
++#if DEVELOPMENT || DEBUG
++	m2582_log_psig("psignal", p, signum, NULL, __builtin_return_address(0));
++#endif
+ 	psignal_internal(p, NULL, NULL, 0, signum, NULL);
+ }
+ 
+ void
+ psignal_with_reason(proc_t p, int signum, struct os_reason *signal_reason)
+ {
++#if DEVELOPMENT || DEBUG
++	m2582_log_psig("psig_rsn", p, signum, signal_reason, __builtin_return_address(0));
++#endif
+ 	psignal_internal(p, NULL, NULL, 0, signum, signal_reason);
+ }
+ 
+ void
+ psignal_sigkill_with_reason(struct proc *p, struct os_reason *signal_reason)
+ {
++#if DEVELOPMENT || DEBUG
++	m2582_log_psig("psig_sk", p, SIGKILL, signal_reason, __builtin_return_address(0));
++#endif
+ 	psignal_internal(p, NULL, NULL, 0, SIGKILL, signal_reason);
+ }
+ 
+--- a/bsd/kern/proc_info.c
++++ b/bsd/kern/proc_info.c
+@@ -3476,6 +3476,17 @@
+ 	proc_set_task_policy(proc_task(p), TASK_POLICY_ATTRIBUTE,
+ 	    TASK_POLICY_TERMINATED, TASK_POLICY_ENABLE);
+ 
++#if DEVELOPMENT || DEBUG
++	if (sig == SIGKILL) {
++		static uint32_t m2582_pterm_logs = 0;
++		if (__atomic_fetch_add(&m2582_pterm_logs, 1, __ATOMIC_RELAXED) < 96) {
++			proc_t cur = current_proc();
++			printf("m2582-kill: proc_term %s[%d] -> %s[%d]\n",
++			    cur ? cur->p_name : "?", cur ? proc_getpid(cur) : -1,
++			    p->p_name, proc_getpid(p));
++		}
++	}
++#endif
+ 	psignal(p, sig);
+ 	*retval = sig;
+ 
+--- a/bsd/kern/process_policy.c
++++ b/bsd/kern/process_policy.c
+@@ -724,6 +724,15 @@
+ 		break;
+ 
+ 	case PROC_POLICY_RSRCACT_TERMINATE:
++#if DEVELOPMENT || DEBUG
++		{
++			static uint32_t m2582_rsrc_logs = 0;
++			if (__atomic_fetch_add(&m2582_rsrc_logs, 1, __ATOMIC_RELAXED) < 64) {
++				printf("m2582-kill: rsrc_act -> %s[%d] type=%d\n",
++				    p->p_name, proc_getpid(p), type);
++			}
++		}
++#endif
+ 		psignal(p, SIGKILL);
+ 		break;
+ 
+--- a/bsd/kern/kern_proc.c
++++ b/bsd/kern/kern_proc.c
+@@ -3849,6 +3849,14 @@
+ 		proc_csflags_set(pt, CS_KILL);
+ 		if ((proc_getcsflags(pt) & CS_VALID) == 0) {
+ 			proc_unlock(pt);
++#if DEVELOPMENT || DEBUG
++			{
++				proc_t cur = current_proc();
++				printf("m2582-kill: cs_markkill %s[%d] -> %s[%d]\n",
++				    cur ? cur->p_name : "?", cur ? proc_getpid(cur) : -1,
++				    pt->p_name, proc_getpid(pt));
++			}
++#endif
+ 			psignal(pt, SIGKILL);
+ 		} else {
+ 			proc_unlock(pt);
+@@ -6664,6 +6671,10 @@
+ 			error = EINVAL;
+ 		} else {
+ 			if (error == KERN_MEMORY_ERROR) {
++#if DEVELOPMENT || DEBUG
++				printf("m2582-kill: pidresume_memerr -> %s[%d]\n",
++				    targetproc->p_name, proc_getpid(targetproc));
++#endif
+ 				psignal(targetproc, SIGKILL);
+ 				error = EIO;
+ 			} else {
 --- a/bsd/kern/kern_memorystatus.c
 +++ b/bsd/kern/kern_memorystatus.c
 @@ -3613,6 +3613,13 @@

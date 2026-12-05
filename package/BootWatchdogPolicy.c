@@ -27,7 +27,8 @@ static const char lite_jobs[] =
     "com.apple.fairplayd.A2,com.apple.passd,com.apple.mobile.obliteration,com.apple.coreduetd,"
     "com.apple.PerfPowerServices,com.apple.PerfPowerServicesExtended,com.apple.perfpowermetricd,"
     "com.apple.siriinferenced,com.apple.siriknowledged,com.apple.siriactionsd,"
-    "com.apple.duetexpertd,com.apple.modelcatalogd";
+    "com.apple.duetexpertd,com.apple.modelcatalogd,"
+    "com.apple.cameracaptured,com.apple.contextstored";
 
 static char policy[2048], jobs[200], enable_jobs[200];
 volatile int m2582_watchdog_policy_status = -1;
