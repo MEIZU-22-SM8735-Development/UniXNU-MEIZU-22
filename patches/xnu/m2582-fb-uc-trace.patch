@@ -118,7 +118,7 @@
 +#endif
  #include <sys/kdebug_triage.h>
  #include <sys/code_signing.h> /* for is_address_space_debugged */
-@@ -10881,3 +10884,105 @@
+@@ -10881,3 +10884,106 @@
  
  	task_unlock(task);
  }
@@ -146,6 +146,7 @@
 +		proc_name_kdp(proc, pname, sizeof(pname));
 +		if (0 == strncmp(pname, "SpringBoard", sizeof(pname)) ||
 +		    0 == strncmp(pname, "backboardd", sizeof(pname)) ||
++		    0 == strncmp(pname, "runningboardd", sizeof(pname)) ||
 +		    0 == strncmp(pname, "PosterBoard", sizeof(pname)) ||
 +		    0 == strncmp(pname, "PurpleBuddy", sizeof(pname)) ||
 +		    0 == strncmp(pname, "Setup", sizeof(pname))) {
@@ -224,3 +225,85 @@
 +	}
 +}
 +#endif /* DEVELOPMENT || DEBUG */
+--- a/bsd/kern/kern_sig.c
++++ b/bsd/kern/kern_sig.c
+@@ -1408,6 +1408,16 @@
+ 			return EPERM;
+ 		}
+ 		if (uap->signum) {
++#if DEVELOPMENT || DEBUG
++			if (uap->signum == SIGKILL || uap->signum == SIGTERM) {
++				static uint32_t m2582_kill_logs = 0;
++				if (__atomic_fetch_add(&m2582_kill_logs, 1, __ATOMIC_RELAXED) < 96) {
++					printf("m2582-kill: sys_kill sig=%d %s[%d] -> %s[%d]\n",
++					    uap->signum, cp ? cp->p_name : "?", cp ? proc_getpid(cp) : -1,
++					    p->p_name, proc_getpid(p));
++				}
++			}
++#endif
+ 			psignal(p, uap->signum);
+ 		}
+ 		proc_rele(p);
+@@ -1602,6 +1612,18 @@
+ 	signal_reason = build_userspace_exit_reason(reason_namespace, reason_code, payload, payload_size,
+ 	    reason_string, (reason_flags | OS_REASON_FLAG_NO_CRASHED_TID));
+ 
++#if DEVELOPMENT || DEBUG
++	{
++		static uint32_t m2582_term_logs = 0;
++		if (__atomic_fetch_add(&m2582_term_logs, 1, __ATOMIC_RELAXED) < 64) {
++			printf("m2582-kill: term %s[%d] -> %s[%d] ns=%u code=0x%llx\n",
++			    cur_proc ? cur_proc->p_name : "?", cur_proc ? proc_getpid(cur_proc) : -1,
++			    target_proc->p_name, proc_getpid(target_proc),
++			    reason_namespace, (unsigned long long)reason_code);
++		}
++	}
++#endif
++
+ 	if (target_pid == proc_getpid(cur_proc)) {
+ 		/*
+ 		 * psignal_thread_with_reason() will pend a SIGKILL on the specified thread or
+--- a/bsd/kern/kern_memorystatus.c
++++ b/bsd/kern/kern_memorystatus.c
+@@ -3613,6 +3613,13 @@
+ exit:
+ 	if (kill && proc_ref(p, true) == p) {
+ 		proc_list_unlock();
++#if DEVELOPMENT || DEBUG
++		{
++			static uint32_t m2582_ms_logs1 = 0;
++			if (__atomic_fetch_add(&m2582_ms_logs1, 1, __ATOMIC_RELAXED) < 48)
++				printf("m2582-kill: memstat_dirty1 -> %s[%d]\n", p->p_name, proc_getpid(p));
++		}
++#endif
+ 		psignal(p, SIGKILL);
+ 		proc_rele(p);
+ 	} else {
+@@ -3723,6 +3730,13 @@
+ exit:
+ 	if (kill && proc_ref(p, true) == p) {
+ 		proc_list_unlock();
++#if DEVELOPMENT || DEBUG
++		{
++			static uint32_t m2582_ms_logs2 = 0;
++			if (__atomic_fetch_add(&m2582_ms_logs2, 1, __ATOMIC_RELAXED) < 48)
++				printf("m2582-kill: memstat_dirty2 -> %s[%d]\n", p->p_name, proc_getpid(p));
++		}
++#endif
+ 		psignal(p, SIGKILL);
+ 		proc_rele(p);
+ 	} else {
+@@ -3874,6 +3888,13 @@
+ 	proc_list_unlock();
+ 
+ 	if (kill_process) {
++#if DEVELOPMENT || DEBUG
++		{
++			static uint32_t m2582_ms_logs3 = 0;
++			if (__atomic_fetch_add(&m2582_ms_logs3, 1, __ATOMIC_RELAXED) < 48)
++				printf("m2582-kill: memstat_susp -> %s[%d]\n", p->p_name, proc_getpid(p));
++		}
++#endif
+ 		psignal(p, SIGKILL);
+ 	}
+ }
