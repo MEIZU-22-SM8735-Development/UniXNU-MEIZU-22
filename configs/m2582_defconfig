@@ -101,10 +101,13 @@ CONFIG_XNU_EXTRA_CFLAGS="-Wno-reserved-identifier -Wno-pre-c11-compat -Wno-missi
 # The kernel's Data mount sits behind the owner cache chain (CACHE_MOUNT -> CACHE_STARTUP ->
 # BOOT_MANIFEST), which also mounts this image's SystemOS and hands launchd its dyld cache. The
 # volume UUIDs are the signed policy's own (profile [root]), not another board's defaults.
+# Mount SystemOS read-only as a native union over `/` (CONFIG_XNU_OWNER_UNION_SYSTEMOS=y)
+# so SystemOS libraries (/usr/lib/libobjc-trampolines.dylib, etc.) and the dyld shared cache
+# appear directly on `/`, matching the verified union root configuration (old carrier compiled out).
 CONFIG_XNU_OWNER_CACHE_MOUNT=y
 CONFIG_XNU_OWNER_CACHE_STARTUP=y
-# Permit dyld's separate SystemOS carrier only after the owner policies match both mounted volumes.
-CONFIG_XNU_OWNER_CACHE_CARRIER=y
+CONFIG_XNU_OWNER_CACHE_CARRIER=n
+CONFIG_XNU_OWNER_UNION_SYSTEMOS=y
 CONFIG_XNU_OWNER_ROOT_VOLUME_UUID="EC9BF0DA-59A1-45AD-8488-E9A736C65655"
 CONFIG_XNU_OWNER_CACHE_VOLUME_UUID="D0A24C2B-F4BD-4C15-B60B-DA7A3E5BE5E6"
 CONFIG_XNU_OWNER_DATA_MOUNT=y
