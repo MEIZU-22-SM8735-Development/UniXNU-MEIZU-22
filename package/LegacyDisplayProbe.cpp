@@ -336,8 +336,9 @@ void native_legacy_display_probe(void)
     if (PE_current_console(&video) || !video.v_baseAddr || !video.v_width || !video.v_height ||
         video.v_depth != 32 || video.v_rotate || video.v_width > 16384 || video.v_height > 16384 ||
         video.v_rowBytes < video.v_width * 4 || video.v_rowBytes > UINT64_MAX / video.v_height) {
-        printf("m2582-fb: invalid console video base=0x%lx %lux%lu depth=%lu rot=%lu row=%lu\n",
-               video.v_baseAddr, video.v_width, video.v_height, video.v_depth, video.v_rotate, video.v_rowBytes);
+        printf("m2582-fb: invalid console video base=0x%lx %lux%lu depth=%lu rot=%u row=%lu\n",
+               video.v_baseAddr, video.v_width, video.v_height, video.v_depth,
+               (unsigned)video.v_rotate, video.v_rowBytes);
         reportNotPublished();
         return;
     }
