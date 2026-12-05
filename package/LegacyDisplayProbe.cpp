@@ -8,6 +8,7 @@
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOService.h>
 #include <IOKit/IOUserClient.h>
+#include <kern/thread.h>
 #include <libkern/c++/OSData.h>
 #include <libkern/c++/OSMetaClass.h>
 #include <libkern/c++/OSSerialize.h>
@@ -181,6 +182,44 @@ __attribute__((noinline)) void native_legacy_transfer_observed(IOReturn status, 
         printf("m2582-fb: transfer failed status=0x%08x bytes=%llu\n", (unsigned)status, bytes);
 }
 
+// Periodic display counters (m2582-fb-stats=0 turns them off), bounded to 45 lines over 15 minutes.
+// From the outside, "the panel never updates" covers three different faults that need opposite
+// fixes: the compositor never asks for a swap, it asks and the request is refused, or frames are
+// copied and the panel shows something else. Only counters separate them, and a port that reports
+// nothing but "transfer failed" has no way to tell them apart.
+static void displayStatsThread(void *, wait_result_t)
+{
+    for (unsigned i = 0; i < 45; i++) {
+        IOSleep(20000);
+        printf("m2582-fb: stats clients=%u frames=%u sw=%u rej=%u rejreason=%u copies=%llu bytes=%llu "
+               "maxticks=%llu fallbacks=%u\n",
+               native_legacy_client_calls, native_legacy_frame_count,
+               native_legacy_swap_accepted_count, native_legacy_swap_rejected_count, native_legacy_rej_reason,
+               native_legacy_copy_n, native_legacy_copy_bytes_sum, native_legacy_copy_max,
+               native_legacy_gpu_fallbacks);
+    }
+}
+
+static void startStatsThread(void)
+{
+    static bool started;
+    if (started)
+        return;
+    started = true;
+    unsigned on = 1;
+    PE_parse_boot_argn("m2582-fb-stats", &on, sizeof(on));
+    if (!on) {
+        printf("m2582-fb: stats disabled by m2582-fb-stats=0\n");
+        return;
+    }
+    thread_t thread = nullptr;
+    if (kernel_thread_start(displayStatsThread, nullptr, &thread) != KERN_SUCCESS) {
+        printf("m2582-fb: stats thread failed to start\n");
+        return;
+    }
+    thread_deallocate(thread);
+}
+
 bool native_legacy_gpu_offer(void *, IOMemoryDescriptor *, uint64_t, uint32_t, uint32_t, uint32_t)
 {
     return false;
@@ -218,6 +257,7 @@ void native_legacy_registration_observed(IOService *display)
     OSSafeReleaseNULL(xml);
     printf("m2582-fb: IOMobileFramebufferLegacy registered (calls=%u props=%u)\n",
            native_legacy_registration_calls, native_legacy_properties_length);
+    startStatsThread();
 }
 
 void native_legacy_client_enter(task_t task, uint32_t type)
@@ -235,8 +275,16 @@ void native_legacy_client_observed(IOReturn status, IOUserClient *client)
     if (client)
         strlcpy(native_legacy_client_class, client->getMetaClass()->getClassName(), sizeof(native_legacy_client_class));
     if (native_legacy_client_calls <= 16 || status)
-        printf("m2582-fb: newUserClient pid=%d type=%u status=0x%x class=%s\n",
-               native_legacy_client_pid, native_legacy_client_type, (unsigned)status, native_legacy_client_class);
+    {
+        // The pid alone does not say whether the compositor is the client. backboardd opening this
+        // service is the difference between "the display works and nobody draws" and "the process
+        // that draws never started", and the two need opposite fixes.
+        char name[64] = {};
+        proc_name(native_legacy_client_pid, name, sizeof(name));
+        printf("m2582-fb: newUserClient pid=%d name=%s type=%u status=0x%x class=%s\n",
+               native_legacy_client_pid, name[0] ? name : "?", native_legacy_client_type,
+               (unsigned)status, native_legacy_client_class);
+    }
 }
 
 __attribute__((noinline)) bool native_legacy_gop_mapping_observed(IOService *object, IOMemoryMap *mapping,
