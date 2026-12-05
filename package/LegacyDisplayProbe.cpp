@@ -146,10 +146,12 @@ void native_legacy_frame_colors_observed(const uint32_t *, const uint64_t *, uin
 // are the same states the original code records in native_legacy_snap; counting them here keeps the
 // port's own report self-contained and independent of the prelinked family's counters.
 volatile uint32_t native_legacy_stage_events[9], native_legacy_vsync_events[4];
-// Read by the boot-phase text console (drivers/QcomXnuUsbDebug/kernel/QcomUsbScreen.c): once the
-// compositor presents, nothing in the kernel may paint over the panel again.
-extern "C" volatile uint32_t native_legacy_text_console_off;
-volatile uint32_t native_legacy_text_console_off;
+// The boot-phase text console (drivers/QcomXnuUsbDebug) owns the lower half of the panel and has to
+// stop painting once the compositor presents. It exposes the switch itself: that module imports a
+// fixed set of kernel symbols, so it cannot read a flag defined in this archive, and the dependency
+// already runs this way (this file calls qcom_usb_debug_register_framebuffer).
+extern "C" void qcom_usb_debug_screen_off(void) __attribute__((weak_import));
+static volatile uint32_t consoleHandedOver;
 
 void native_legacy_swap_stage(unsigned stage)
 {
@@ -172,9 +174,11 @@ void native_legacy_swap_validation_observed(bool accepted, unsigned reason, cons
         // text console in QcomUsbScreen.c, which watches the flag below. Leaving either one running
         // overwrites every composited frame with kernel text -- measured on 2026-12-05, where three
         // complete frames reached the GOP and the panel still showed only the log.
-        if (!native_legacy_text_console_off) {
-            native_legacy_text_console_off = 1;
+        if (!consoleHandedOver) {
+            consoleHandedOver = 1;
             initialize_screen(nullptr, kPEDisableScreen);
+            if (&qcom_usb_debug_screen_off)
+                qcom_usb_debug_screen_off();
             printf("m2582-fb: text console released to the compositor on the first accepted swap\n");
         }
     } else {

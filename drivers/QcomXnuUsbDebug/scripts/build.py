@@ -187,7 +187,11 @@ def main():
                     ('init', 'write', 'putc', 'poll', 'panic_prepare', 'panic_drain', 'stop', 'get_status',
                      'kdp_start', 'kdp_send', 'kdp_receive',
                      'control_start', 'control_take_reboot', 'control_arm_reboot',
-                     'control_reboot_failed', 'wait_drained', 'register_screenshot', 'register_framebuffer')}
+                     'control_reboot_failed', 'wait_drained', 'register_screenshot', 'register_framebuffer',
+                     # The display port hands the panel over when the compositor presents; the flag it
+                     # sets has to live in this archive, because this module imports only the kernel
+                     # symbols listed above and a board archive's symbol is not one of them.
+                     'screen_off')}
         if not required <= bare_symbols('--defined-only'):
             raise RuntimeError('missing public API exports')
         # The native adapter must never select the historical identity path.

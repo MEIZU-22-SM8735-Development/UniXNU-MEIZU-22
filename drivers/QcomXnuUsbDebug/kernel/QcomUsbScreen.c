@@ -18,10 +18,17 @@
 #include <machine/machine_routines.h>
 #include <pexpert/pexpert.h>
 
-/* Set by the display port when the compositor presents its first frame (LegacyDisplayProbe.cpp).
+/* Set by qcom_usb_debug_screen_off() when the display port's compositor presents its first frame.
  * From then on the panel is the compositor's: this console owns the lower half plus one status
- * line, and XNU's video console owns the rest, so leaving either painting overwrites the frame. */
-extern volatile uint32_t native_legacy_text_console_off;
+ * line, and XNU's video console owns the rest, so leaving either painting overwrites the frame.
+ * Kept inside this archive on purpose: the module imports a fixed set of kernel symbols, and a
+ * symbol from another board archive is not one of them. */
+static volatile uint32_t qus_panel_taken;
+
+void qcom_usb_debug_screen_off(void)
+{
+    qus_panel_taken = 1;
+}
 
 /* initialize_screen() maps the same framebuffer with VM_WIMG_WCOMB on this platform (its
  * machine_routines.h sets HAS_UCNORMAL_MEM), so a device-nGnRnE alias here would be two memory
@@ -113,7 +120,7 @@ static void qus_draw_banner(void)
 void qus_screen_banner(const char *text)
 {
     uint32_t i = 0;
-    if (!qus.ready || !text || native_legacy_text_console_off) return;
+    if (!qus.ready || !text || qus_panel_taken) return;
     while (text[i] && i + 1 < sizeof(qus.banner)) {
         qus.banner[i] = text[i];
         i++;
@@ -228,7 +235,7 @@ void qus_screen_write(const void *bytes, size_t count)
     const char *text = bytes;
     if (!bytes || !count) return;
     /* The compositor owns the panel once it presents; the transport keeps its own log. */
-    if (native_legacy_text_console_off) return;
+    if (qus_panel_taken) return;
     /* Mapping happens only when qcom_usb_debug_init() asks for it, never lazily from a
      * console write: PE_state.video is filled in PE_init_platform(), which runs before the
      * startup phases, so a lazy map here could reach ml_io_map() earlier than any proven
@@ -247,7 +254,7 @@ void qus_screen_log_row(uint32_t row)
 
 void qus_screen_status(const char *line)
 {
-    if (!qus.ready || native_legacy_text_console_off) return;
+    if (!qus.ready || qus_panel_taken) return;
     if (qus.have_banner) qus_draw_banner();
     qus_fill(0, qus.status_y, qus.width, qus.height - qus.status_y, QUS_BG_COLOR);
     for (uint32_t col = 0; line[col] && col < qus.status_cols; col++)
