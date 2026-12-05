@@ -89,4 +89,6 @@ device:drivers/QcomXnuUsbDebug/patches/darwin26/0003-qcom-usb-debug-kdp.patch
 # reach them through this table. Every hunk is behind `#if XNU_M2582_HANDOFF` / `#if XNU_M2582_GPU`,
 # which configs/m2582_defconfig does NOT define: the archives link, but nothing matches them, and
 # each start() would still need its own boot argument. docs/FEATURES.md has the enable recipes.
+# 4. Run the temporary launchd disabled.plist policy right after Data mounts (when linked).
+device:patches/xnu/m2582-boot-watchdog-policy.patch
 device:patches/xnu/m2582-feature-personalities.patch

@@ -275,6 +275,7 @@ OSDefineOperatorMethods(IOBlockStorageDevice)
     # The RAM disk carries the Data seed; like NativeUfs its class registers with the source storage classes.
     sources = [base, staged_ufs, ROOT / 'drivers/RamBlock/NativeRamBlock.cpp',
                device_source('SourceStorage.cpp'), device_source('KeyStoreProbe.cpp'),
+               device_source('BootWatchdogPolicy.c'),
                device_source('SourceRootPolicies.cpp'),
                device_source('SourceRootBinding.cpp'), device_source('BootLog.c'), boot_log_defaults,
                ram_block_defaults, device_source('BootReset.c'),

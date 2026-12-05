@@ -36,7 +36,7 @@ example = false
 # component — it has to be vendored as a board module, and its storage-class/kext-binding
 # builders must come with it. Same for RamBlock/VerifiedRoot, which only matter once a root
 # filesystem exists.
-include = ["ArmDTPlatform", "ArmCpu", "SoftwareAES", "AppleKeyStoreState", "XnuPrelink", "DarwinBoot", "RamBlock", "VerifiedRoot"]
+include = ["ArmDTPlatform", "ArmCpu", "SoftwareAES", "AppleKeyStoreState", "XnuPrelink", "DarwinBoot", "RamBlock", "VerifiedRoot", "GopFramebuffer"]
 
 [userdata]
 # [measured] THIS DEVICE HAS NO userdata PARTITION: the mainline Linux install replaced it with
@@ -85,6 +85,8 @@ archives = [
   # an independent repository at drivers/QcomXnuUsbDebug and is built with the kernel's own
   # pe_kprintf compile record and the DWC3_SKIP_CSFTRST define this controller needs.
   "build-qcom-xnu-usb-debug.py --tree .",
+  # Pure CPU GOP scanout display backend bound to the 24A446 IOMobileFramebufferLegacy ABI.
+  "build-m2582-legacy-display.py --tree .",
   # The iPadOS 27 kernelcache is an MH_FILESET with stripped symbols, so the prelink matches calls
   # against a symbol-bearing RELEASE build of the same XNU source. sheng's arm64e configuration
   # carries the same entry.
@@ -101,6 +103,9 @@ archives = [
   # is behind XNU_M2582_GPU and start() needs m2582-gpu-probe=N plus the window addresses.
   "build-m2582-gpu.py",
 ]
+
+[kernel.embedded_components]
+GopFramebuffer = "build-m2582-legacy-display.py --tree ."
 
 # [kernel.prelink] — intentionally NOT set on this board.
 # The arm64e profile `ipados-27.0.1-24A446` already pins the XNU version, kernelcache sha256,
@@ -247,6 +252,24 @@ kernel_args = [
   # mounted read-write, so that mount would fail and kern_exec would panic with the errno. The
   # store also has to exist before the first use; [payload.install] below creates it.
   "m2582-data-persist=2",
+  # Temporary bring-up launchd policy (disabled.plist: watchdogd + radio/iCloud/telemetry lite list)
+  # and skip launch constraints so system daemons run without missing-entitlement traps.
+  "disable-watchdogd=1",
+  "lite=1",
+  "no-lc=1",
+  # Pure CPU GOP scanout display backend (GopFramebuffer / NativeLegacyDisplay, phase 4).
+  "offline-mobile-graphics-load=1",
+  "offline-mobile-graphics-client=1",
+  "offline-legacy-register=1",
+  "offline-legacy-gop=1",
+  "offline-legacy-unit-scale=2",
+  "offline-legacy-pm=1",
+  "offline-legacy-validate=1",
+  "offline-legacy-transfer=1",
+  "offline-legacy-cpu-present=1",
+  "offline-legacy-phase=4",
+  "vsync=120",
+  "vsync-fixed=1",
 ]
 
 # S4: the 544-byte signed headers travel in this bundle; the hash tables ride in the root image.
@@ -294,6 +317,8 @@ sleep-disabled = 1
 # S4: the target AMFI otherwise panics with "No PMGR?" on the way to the root mount; the VMM flag
 # makes it take the VMM path, which is what a board without Apple's PMGR nub must report.
 vmm-present = 1
+# Raise vnode table above CONFIG_VNODES=1024 (xsmall) so iOS 27 userland does not hit vnode shortage.
+"kern.maxvnodes" = 32768
 
 [adt.buttons]
 [adt.buttons.string]

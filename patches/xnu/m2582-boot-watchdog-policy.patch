@@ -1,0 +1,16 @@
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -9135,6 +9135,12 @@
+ 	int policy_error=sheng_boot_watchdog_policy(p, (uint64_t)scratch_addr);
+ 	if (policy_error) panic("sheng watchdog launch policy failed: %d", policy_error);
+ 	boot_progress_stage("temporary watchdog launch policy ready");
++#else
++	extern int m2582_boot_watchdog_policy(void *, uint64_t) __attribute__((weak_import));
++	if (&m2582_boot_watchdog_policy) {
++		int policy_error = m2582_boot_watchdog_policy(p, (uint64_t)scratch_addr);
++		if (policy_error) panic("m2582 watchdog launch policy failed: %d", policy_error);
++	}
+ #endif
+ #endif
+ #if CONFIG_MEMORYSTATUS
