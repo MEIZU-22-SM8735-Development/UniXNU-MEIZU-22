@@ -106,3 +106,121 @@
  	return ret;
  }
  
+--- a/osfmk/kern/task.c
++++ b/osfmk/kern/task.c
+@@ -167,6 +167,9 @@
+ #include <sys/proc_ro.h>
+ #include <sys/resource.h>
+ #include <sys/signalvar.h> /* for coredump */
++#if DEVELOPMENT || DEBUG
++#include <machine/machine_routines.h>
++#endif
+ #include <sys/bsdtask_info.h>
+ 
+ #include <vm/vm_shared_region.h>
+@@ -10880,3 +10883,95 @@
+ 
+ 	task_unlock(task);
+ }
++
++#if DEVELOPMENT || DEBUG
++void
++m2582_sample_ui_stacks(void)
++{
++	task_t picked[8];
++	char picked_names[8][17];
++	int picked_pids[8];
++	unsigned npicked = 0;
++
++	lck_mtx_lock(&tasks_threads_lock);
++	task_t task;
++	queue_iterate(&tasks, task, task_t, tasks) {
++		if (task == kernel_task || !task->active || !task->ipc_active || task_is_exec_copy(task)) {
++			continue;
++		}
++		void *proc = get_bsdtask_info(task);
++		if (!proc) {
++			continue;
++		}
++		char pname[17] = {};
++		proc_name_kdp(proc, pname, sizeof(pname));
++		if (0 == strncmp(pname, "SpringBoard", sizeof(pname)) ||
++		    0 == strncmp(pname, "backboardd", sizeof(pname)) ||
++		    0 == strncmp(pname, "PosterBoard", sizeof(pname)) ||
++		    0 == strncmp(pname, "PurpleBuddy", sizeof(pname)) ||
++		    0 == strncmp(pname, "Setup", sizeof(pname))) {
++			if (npicked < 8) {
++				task_reference(task);
++				picked[npicked] = task;
++				strlcpy(picked_names[npicked], pname, sizeof(picked_names[npicked]));
++				picked_pids[npicked] = proc_pid(proc);
++				npicked++;
++			}
++		}
++	}
++	lck_mtx_unlock(&tasks_threads_lock);
++
++	printf("m2582-ui-dump: kslide=0x%llx tasks=%u\n", (unsigned long long)vm_kernel_slide, npicked);
++	for (unsigned ti = 0; ti < npicked; ti++) {
++		task_t t = picked[ti];
++		thread_t ths[16];
++		unsigned nth = 0;
++		task_lock(t);
++		if (t->active) {
++			thread_t th;
++			queue_iterate(&t->threads, th, thread_t, task_threads) {
++				if (nth < 16) {
++					thread_reference(th);
++					ths[nth++] = th;
++				}
++			}
++		}
++		task_unlock(t);
++
++		vm_map_t umap = get_task_map(t);
++		printf("m2582-ui-task: %s[%d] threads=%u\n", picked_names[ti], picked_pids[ti], nth);
++		for (unsigned j = 0; j < nth; j++) {
++			thread_t th = ths[j];
++			spl_t s = splsched();
++			thread_lock(th);
++			int st = th->state;
++			uint64_t wchan = (uint64_t)(uintptr_t)th->wait_event;
++			uint64_t cont = th->continuation ? (uint64_t)(uintptr_t)th->continuation : 0;
++			thread_unlock(th);
++			splx(s);
++
++			struct arm_saved_state *ss = find_user_regs(th);
++			uint64_t pc = 0, lr = 0, fp = 0;
++			if (ss && is_saved_state64(ss)) {
++				pc = (uint64_t)get_saved_state_pc(ss) & 0x00007fffffffffffULL;
++				lr = (uint64_t)get_saved_state_lr(ss) & 0x00007fffffffffffULL;
++				fp = (uint64_t)get_saved_state_fp(ss) & 0x00007fffffffffffULL;
++			}
++			uint64_t bt[6] = {};
++			unsigned nbt = 0;
++			uint64_t cur_fp = fp;
++			for (; nbt < 6 && cur_fp != 0 && (cur_fp & 0x7ULL) == 0 && umap != VM_MAP_NULL; nbt++) {
++				uint64_t frame[2] = {0, 0};
++				if (vm_map_read_user(umap, cur_fp, frame, sizeof(frame)) != KERN_SUCCESS) {
++					break;
++				}
++				bt[nbt] = frame[1] & 0x00007fffffffffffULL;
++				uint64_t next_fp = frame[0] & 0x00007fffffffffffULL;
++				if (next_fp <= cur_fp) {
++					break;
++				}
++				cur_fp = next_fp;
++			}
++			printf("m2582-ui-thr: %s[%d] tid=%llu st=0x%x wc=0x%llx cont=0x%llx pc=0x%llx lr=0x%llx bt=[0x%llx,0x%llx,0x%llx,0x%llx,0x%llx,0x%llx]\n",
++			    picked_names[ti], picked_pids[ti], (unsigned long long)thread_tid(th),
++			    st, (unsigned long long)wchan,
++			    (unsigned long long)(cont ? (cont - (uint64_t)vm_kernel_slide) : 0ULL),
++			    (unsigned long long)pc, (unsigned long long)lr,
++			    (unsigned long long)bt[0], (unsigned long long)bt[1], (unsigned long long)bt[2],
++			    (unsigned long long)bt[3], (unsigned long long)bt[4], (unsigned long long)bt[5]);
++			thread_deallocate(th);
++		}
++		task_deallocate(t);
++	}
++}
++#endif /* DEVELOPMENT || DEBUG */

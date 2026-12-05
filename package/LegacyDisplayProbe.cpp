@@ -26,6 +26,7 @@ extern "C" bool native_gop_gpu_offer(IOService *, void *display, IOMemoryDescrip
                                      uint32_t width, uint32_t height, uint32_t format);
 extern "C" void native_gop_presenter_set_source(IOService *presenter, IOService *nub);
 extern "C" const unsigned native_legacy_request_layout[6] __attribute__((weak_import));
+extern "C" void m2582_sample_ui_stacks(void) __attribute__((weak_import));
 
 static IOService *pendingLegacyDisplay;
 static IOService *activeGOPPresenter, *activeGOPNub, *activeLegacyDisplay;
@@ -248,6 +249,9 @@ static void displayStatsThread(void *, wait_result_t)
             printf("m2582-fb: state cur=0x%llx head=0x%llx tail=0x%llx vsc=0x%llx st=%u/%u\n",
                    (unsigned long long)cur, (unsigned long long)head, (unsigned long long)tail,
                    (unsigned long long)vsclients, stc, std_);
+        }
+        if ((i == 2 || i == 4) && &m2582_sample_ui_stacks) {
+            m2582_sample_ui_stacks();
         }
     }
 }
