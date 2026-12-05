@@ -377,6 +377,13 @@ extern "C" OSObject *native_legacy_default_surface_create(OSObject *root,uint32_
 extern "C" uint64_t native_legacy_surface_allocation(OSObject *surface) {
     IOMemoryDescriptor *memory=native_legacy_surface_descriptor(surface);return memory?memory->getLength():0;
 }
+extern "C" {
+__attribute__((weak, visibility("hidden"))) bool native_adreno_fences(uint32_t *, uint32_t *) { return false; }
+__attribute__((weak, visibility("hidden"))) bool native_adreno_fences_detail(uint32_t *, uint32_t *, uint32_t *) { return false; }
+__attribute__((weak, visibility("hidden"))) int native_gpu_trace_enabled(void) { return 0; }
+__attribute__((weak, visibility("hidden"))) void native_gpu_trace_record(uint32_t, uint32_t, const uint64_t *, uint32_t) {}
+__attribute__((weak, visibility("hidden"))) uint32_t native_ufs_dpu_map(unsigned, const uint64_t *, unsigned) { return 0; }
+}
 ''')
     compile_cpp(support, OUT / 'LegacyDisplaySupport27.o')
 
