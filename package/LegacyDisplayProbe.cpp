@@ -146,6 +146,10 @@ void native_legacy_frame_colors_observed(const uint32_t *, const uint64_t *, uin
 // are the same states the original code records in native_legacy_snap; counting them here keeps the
 // port's own report self-contained and independent of the prelinked family's counters.
 volatile uint32_t native_legacy_stage_events[9], native_legacy_vsync_events[4];
+// Read by the boot-phase text console (drivers/QcomXnuUsbDebug/kernel/QcomUsbScreen.c): once the
+// compositor presents, nothing in the kernel may paint over the panel again.
+extern "C" volatile uint32_t native_legacy_text_console_off;
+volatile uint32_t native_legacy_text_console_off;
 
 void native_legacy_swap_stage(unsigned stage)
 {
@@ -163,6 +167,16 @@ void native_legacy_swap_validation_observed(bool accepted, unsigned reason, cons
 {
     if (accepted) {
         native_legacy_swap_accepted_count = native_legacy_swap_accepted_count + 1;
+        // The panel now belongs to the compositor. Two consoles paint over the same pages: XNU's
+        // video console (vcputc, which this switch turns off through gc_pause) and the boot-phase
+        // text console in QcomUsbScreen.c, which watches the flag below. Leaving either one running
+        // overwrites every composited frame with kernel text -- measured on 2026-12-05, where three
+        // complete frames reached the GOP and the panel still showed only the log.
+        if (!native_legacy_text_console_off) {
+            native_legacy_text_console_off = 1;
+            initialize_screen(nullptr, kPEDisableScreen);
+            printf("m2582-fb: text console released to the compositor on the first accepted swap\n");
+        }
     } else {
         native_legacy_swap_rejected_count = native_legacy_swap_rejected_count + 1;
         native_legacy_rej_reason = reason;
