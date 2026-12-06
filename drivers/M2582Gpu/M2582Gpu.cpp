@@ -662,6 +662,9 @@ private:
     void reportGccGpucc (const char *when);
     bool cXPowered (uint32_t *gdscr, uint32_t *status);
     void reportGpuBlock (const char *when);
+    void publishState (unsigned phase, bool ok);
+    // Survives this service being detached (see publishState).
+    IOService *fStateSink{nullptr};
     void reportCmdDb (void);
     void reportRsc (void);
     bool rscActiveTcsIdle (void);
@@ -1244,6 +1247,37 @@ M2582Gpu::cXPowered (uint32_t *gdscr, uint32_t *status)
 }
 
 // The GMU and gxclkctl halves, which are only meaningful (and only safe to touch) once CX is up.
+// Userspace-readable state. The registry is the one channel a process can read without the console, so what
+// each phase established lives there as properties: a bring-up run can then be judged from userland (and
+// from a later boot, after the fact) instead of only from the serial log.
+void
+M2582Gpu::publishState (unsigned phase, bool ok)
+{
+    // Written to both this service and its provider. When start() returns false the service is detached and
+    // released, so only the provider's copy survives for userspace to read afterwards -- and a failed
+    // bring-up is exactly the case whose state is worth reading later.
+    IOService *targets[2] = { this, fStateSink };
+    for (unsigned i = 0; i < 2; ++i) {
+        IOService *dst = targets[i];
+        if (dst == nullptr) {
+            continue;
+        }
+        dst->setProperty ("M2582GpuPhase", (uint64_t) phase, 32);
+        dst->setProperty ("M2582GpuOk", ok ? kOSBooleanTrue : kOSBooleanFalse);
+        dst->setProperty ("M2582GpuCx", fVotedCx ? kOSBooleanTrue : kOSBooleanFalse);
+        dst->setProperty ("M2582GpuGx", fVotedMxc ? kOSBooleanTrue : kOSBooleanFalse);
+        dst->setProperty ("M2582GpuGmu", fGmuRuns ? kOSBooleanTrue : kOSBooleanFalse);
+        dst->setProperty ("M2582GpuCore", fCorePowered ? kOSBooleanTrue : kOSBooleanFalse);
+        dst->setProperty ("M2582GpuCp", fCpInitialized ? kOSBooleanTrue : kOSBooleanFalse);
+        // Set when the SQE was released and the GPU was deliberately left untouched afterwards: the next
+        // stage (submitting work from this driver's own ring) must not assume teardown ran.
+        dst->setProperty ("M2582GpuCpLeftRunning", fCpLeftRunning ? kOSBooleanTrue : kOSBooleanFalse);
+        dst->setProperty ("M2582GpuSmmuCtx", (uint64_t) kGfxCtx, 32);
+        // Both of the GPU node's streams are mapped to this context; see kGfxStream2.
+        dst->setProperty ("M2582GpuSmmuStreams", "0,1");
+    }
+}
+
 void
 M2582Gpu::reportGpuBlock (const char *when)
 {
@@ -3576,6 +3610,7 @@ M2582Gpu::start (IOService *provider)
         return false;
     }
     gRan = true;
+    fStateSink = provider;   // properties written here outlive a failed start()
     if (!IOService::start (provider)) {
         return false;
     }
@@ -3760,6 +3795,7 @@ M2582Gpu::start (IOService *provider)
                 "so nothing is claimed about them\n");
         } else {
             IOLog ("M2582Gpu: phase %u finished\n", phase);
+            publishState (phase, true);
         }
         if (!fKeep) {
             teardownPhase2 ();
@@ -3783,6 +3819,7 @@ M2582Gpu::start (IOService *provider)
     } else {
         // Reported before the rollback, because afterwards gcc_gpu_cfg_ahb is back to the bootloader's
         // value and reading GPUCC would be the unclocked access this module exists to avoid.
+        publishState (phase, false);
         reportGccGpucc ("the state the phase reached");
         unsigned written = fChangeCount;
         teardownPhase2 ();

@@ -174,8 +174,17 @@ touchCacheBarrier (void *)
 
 // Publish one decoded report. The sequence bump is what the HID glue uses as a seqlock; write the
 // payload first and keep the counter odd only across the update.
+// One writer at a time. A seqlock's whole guarantee rests on there being a single writer, and there are now
+// two threads that publish (the transport's poll loop and the synthetic-tap thread); without this the
+// sequence counter can be advanced by both at once and a reader can accept a torn payload with an even
+// sequence number. IOLock is the mutex wrapper this kernel already links, and publish() never sleeps.
+static IOLock *gPublishLock;
+
 static void publish(const TcmReport &report)
 {
+    if (gPublishLock != nullptr) {
+        IOLockLock (gPublishLock);
+    }
     uint32_t count = report.count < 12 ? report.count : 12;
     if (report.has_active_count && report.active_objects < count) {
         count = report.active_objects;
@@ -191,6 +200,50 @@ static void publish(const TcmReport &report)
     native_touch_hid_reports = native_touch_hid_reports + 1;
     __asm__ volatile ("dmb ishst" : : : "memory");
     native_touch_seq = native_touch_seq + 1;
+    if (gPublishLock != nullptr) {
+        IOLockUnlock (gPublishLock);
+    }
+}
+
+// A scripted tap published through the same seqlock M2582HidDevice reads, so the whole userspace chain --
+// seqlock -> IOHIDDevice::handleReport -> IOHIDInterface -> IOHIDEventDriver -> backboardd -- can be
+// exercised without a finger, a working panel, or an interrupt. m2582-touch-inject=<n> repeats it n times;
+// m2582-touch-inject-step-ms sets the dwell between edges (default 150).
+static void touchInject(unsigned repeats, unsigned stepMs, const volatile bool *cancel)
+{
+    for (unsigned n = 0; n < repeats; n++) {
+        if (cancel != nullptr && *cancel) {
+            IOLog ("M2582Touch: injection cancelled after %u tap(s)\n", n);
+            return;
+        }
+        TcmReport down = {};
+        down.count = 1;
+        down.objects[0].x = 200;
+        down.objects[0].y = 400;
+        down.objects[0].id = 1;
+        down.objects[0].present = true;
+        publish (down);
+        IOLog ("M2582Touch: inject %u/%u down at 200,400\n", n + 1, repeats);
+        if (cancel != nullptr && *cancel) return;
+        IOSleep (stepMs);
+
+        TcmReport move = {};
+        move.count = 1;
+        move.objects[0].x = 600;
+        move.objects[0].y = 900;
+        move.objects[0].id = 1;
+        move.objects[0].present = true;
+        publish (move);
+        IOLog ("M2582Touch: inject %u/%u move to 600,900\n", n + 1, repeats);
+        if (cancel != nullptr && *cancel) return;
+        IOSleep (stepMs);
+
+        TcmReport up = {};
+        up.count = 0;
+        publish (up);
+        IOLog ("M2582Touch: inject %u/%u up (count=0)\n", n + 1, repeats);
+        IOSleep (stepMs);
+    }
 }
 
 class M2582Touch : public IOService
@@ -203,6 +256,7 @@ public:
 
 private:
     static void pollLoop (void *argument, wait_result_t waitResult);
+    static void injectThread (void *argument, wait_result_t waitResult);
     static uint32_t readSE (void *context, uint32_t reg);
     static void writeSE (void *context, uint32_t reg, uint32_t value);
     static uint32_t readQUP (void *context, uint32_t reg);
@@ -242,6 +296,10 @@ private:
     volatile bool fExited;
     bool fGccMapped;
     thread_t fThread;
+    thread_t fInjectThread;
+    unsigned fInjectTaps{0};
+    volatile bool fCancelInject{false};
+    unsigned fInjectStepMs{150};
     unsigned fSclkHz;
     unsigned fSpeedHz;
     uint64_t fFrames;
@@ -510,6 +568,7 @@ M2582Touch::start (IOService *provider)
     fExited = false;
     fGccMapped = false;
     fThread = THREAD_NULL;
+    fInjectThread = THREAD_NULL;
     fFrames = 0;
     fErrors = 0;
     fNoCfgReports = 0;
@@ -535,6 +594,47 @@ M2582Touch::start (IOService *provider)
         fSpeedHz = (unsigned) speed;
     }
     fReportEnabled = report == 1;
+
+    // The synthetic tap runs before any transport work on purpose: it exercises the userspace chain on a
+    // boot where the panel, the GPI channel or the reset line is the thing that is broken, which is exactly
+    // when a finger cannot be used to tell "no events" from "events never delivered".
+    unsigned inject = 0, injectStepMs = 150;
+    if (PE_parse_boot_argn ("m2582-touch-inject", &inject, sizeof (inject)) && inject != 0 &&
+        inject <= 64) {
+        if (gPublishLock == nullptr) {
+            gPublishLock = IOLockAlloc ();
+        }
+        if (gPublishLock == nullptr) {
+            IOLog ("M2582Touch: cannot allocate the publish lock; synthetic injection is skipped\n");
+            inject = 0;
+        }
+    }
+    if (inject != 0) {
+        (void) PE_parse_boot_argn ("m2582-touch-inject-step-ms", &injectStepMs, sizeof (injectStepMs));
+        if (injectStepMs < 20 || injectStepMs > 5000) {
+            injectStepMs = 150;
+        }
+        IOLog ("M2582Touch: synthetic injection requested (%u tap(s), %u ms per edge, deferred 2 s)\n",
+            inject, injectStepMs);
+        // Cap the whole sequence: a leave-it-running tap must not outlive the boot's interest in it.
+        if ((unsigned long long) inject * injectStepMs * 3ull > 30000ull) {
+            IOLog ("M2582Touch: injection clamped from %u taps to a 30 s total\n", inject);
+            inject = (unsigned) (30000ull / (3ull * injectStepMs));
+            if (inject == 0) {
+                inject = 1;
+            }
+        }
+        fInjectTaps = inject;
+        fInjectStepMs = injectStepMs;
+        retain ();
+        if (kernel_thread_start (injectThread, this, &fInjectThread) == KERN_SUCCESS) {
+            thread_deallocate (fInjectThread);
+            fInjectThread = THREAD_NULL;
+        } else {
+            release ();
+            IOLog ("M2582Touch: cannot start the injection thread; the tap is dropped\n");
+        }
+    }
 
     // Light SE4's clock and mux its pins before anything reads the GENI window. m2582-touch-force=1
     // continues even if the halt bit stays set, for a boot where that bit is the thing being doubted.
@@ -1076,6 +1176,18 @@ M2582Touch::touchPoll (bool decode)
 }
 
 void
+M2582Touch::injectThread (void *argument, wait_result_t)
+{
+    M2582Touch *self = (M2582Touch *) argument;
+    // The HID side is a different kext and its start order is not ours to pick, so wait long enough for it
+    // to have published before writing the first edge. Two seconds is well past the point where the HID
+    // device has started even on a slow boot, and it keeps the tap out of the transport bring-up window.
+    IOSleep (2000);
+    touchInject (self->fInjectTaps, self->fInjectStepMs, &self->fCancelInject);
+    self->release ();
+}
+
+void
 M2582Touch::pollLoop (void *argument, wait_result_t)
 {
     M2582Touch *self = (M2582Touch *) argument;
@@ -1104,6 +1216,7 @@ void
 M2582Touch::stop (IOService *provider)
 {
     fRunning = false;
+    fCancelInject = true;
     if (fThread != THREAD_NULL) {
         for (unsigned spin = 0; spin < 200 && !fExited; spin++) {
             IOSleep (1);

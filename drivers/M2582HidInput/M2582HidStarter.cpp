@@ -115,6 +115,11 @@ M2582HidStarter::bringUp(void)
         return;
     }
 
+    // The userspace half of the chain only exists if the kexts that build it are in this kernel image:
+    // IOHIDInterface is created by IOHIDDevice::start(), and IOHIDEventDriver is the plugin that turns its
+    // reports into digitizer events for backboardd. Neither is compiled into this kernel, so ask the class
+    // registry -- absent means "no events will ever reach userspace", which is worth knowing before
+    // blaming the transport.
     const OSSymbol *baseSym = OSSymbol::withCString("IOHIDDevice");
     const OSMetaClass *baseMeta = baseSym ? OSMetaClass::getMetaClassWithName(baseSym) : nullptr;
     OSSafeReleaseNULL(baseSym);
@@ -189,5 +194,21 @@ M2582HidStarter::bringUp(void)
     fNub = nub;
     fHidDevice = hid;
     IOLog("m2582-hid: M2582HidDevice published on IORegistry (IOHIDDevice -> IOHIDInterface)\n");
+
+    // (d) is a service question, not a class question. IOHIDEventDriver is a codeless kext: its classes live
+    // in IOHIDFamily, so asking the class registry always answers "present" once IOHIDFamily started, which
+    // says nothing about whether anything will turn our reports into digitizer events. What matters is
+    // whether a driver instance appears for the interface, so wait for one and report the verdict.
+    OSDictionary *driverMatch = IOService::serviceMatching("IOHIDEventDriver");
+    IOService *driver = driverMatch ? IOService::waitForMatchingService(driverMatch, 3000000000ULL) : nullptr;
+    if (driver != nullptr) {
+        IOLog("m2582-hid: an IOHIDEventDriver instance appeared -> digitizer events will flow\n");
+        driver->release();
+    } else {
+        IOLog("m2582-hid: NO IOHIDEventDriver instance after 3 s: nothing in this image matches a "
+              "Digitizer/TouchScreen IOHIDInterface, so reports reach IOHIDInterface and stop there "
+              "(see docs/FEATURES.md 3.2.a)\n");
+    }
+    OSSafeReleaseNULL(driverMatch);
     OSSafeReleaseNULL(platform);
 }

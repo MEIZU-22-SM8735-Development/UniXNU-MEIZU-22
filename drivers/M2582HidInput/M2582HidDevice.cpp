@@ -74,6 +74,8 @@ private:
     uint8_t fActiveMask;
     uint16_t fLastX[kM2582HidMaxContacts];
     uint16_t fLastY[kM2582HidMaxContacts];
+    uint64_t fTouchesEmitted;   // input reports actually handed to IOHIDDevice::handleReport
+    uint64_t fCountEmitted;     // count reports (the "how many contacts" companion report)
     bool fStopping;
 };
 
@@ -96,6 +98,16 @@ m2582_hid_device_create(void)
 bool
 M2582HidDevice::handleStart(IOService *provider)
 {
+    // One experiment worth having: the only personality in this image that would take a Digitizer touch
+    // interface without a usage-pair match is the "HID Fast Path" one, gated on SupportsIOFastPath. It has
+    // its own assumptions about report handling, so it stays behind an argument: if a device with this
+    // property set makes an IOHIDEventDriver instance appear, that is the cheap way through; if not, the
+    // honest path is an IOHIDEventService subclass (Apple's own panels do that).
+    unsigned fastPath = 0;
+    if (PE_parse_boot_argn("m2582-hid-fastpath", &fastPath, sizeof(fastPath)) && fastPath == 1) {
+        setProperty("SupportsIOFastPath", kOSBooleanTrue);
+        IOLog("m2582-hid: SupportsIOFastPath set (m2582-hid-fastpath=1)\n");
+    }
     if (!super::handleStart(provider)) {
         IOLog("m2582-hid: super::handleStart failed\n");
         return false;
@@ -155,10 +167,21 @@ M2582HidDevice::handleStart(IOService *provider)
     setProperty("DisplayIntegrated", kOSBooleanTrue);
     setProperty(kIOHIDMaxInputReportSizeKey, (uint64_t)(1 + sizeof(M2582HidTouchReport)), 32);
 
-    fLastSeq = native_touch_seq;
+    // Start one sequence behind: the first poll then publishes whatever state the transport already
+    // has. That matters for the synthetic tap, which may land before this device starts -- with the
+    // naive initialisation that update would look already-consumed and the whole chain would report
+    // nothing while the seqlock did move.
+    fLastSeq = native_touch_seq - 1u;
     fLastCount = 0;
     fActiveMask = 0;
+    fTouchesEmitted = 0;
+    fCountEmitted = 0;
     fStopping = false;
+    // Userspace-readable state. The registry is the one channel every process can read without a console,
+    // so the counters live there as properties and are refreshed as reports go out.
+    setProperty("M2582HidTransport", "gpi-or-fifo-seqlock");
+    setProperty("M2582HidTouches", (uint64_t) 0, 64);
+    setProperty("M2582HidCounts", (uint64_t) 0, 64);
 
     fTimer->enable();
     fTimer->setTimeoutMS(fPollMs);
@@ -328,7 +351,13 @@ M2582HidDevice::emitTouchReport(uint8_t contactId, uint8_t tipSwitch, uint16_t x
     wire[0] = kM2582HidReportIdTouch;
     __builtin_memcpy(wire + 1, &payload, sizeof(payload));
     fTouchBuf->writeBytes(0, wire, sizeof(wire));
-    return super::handleReport(fTouchBuf, kIOHIDReportTypeInput, 0);
+    IOReturn rc = super::handleReport(fTouchBuf, kIOHIDReportTypeInput, 0);
+    if (++fTouchesEmitted <= 8u || (fTouchesEmitted % 8u) == 0u) {
+        setProperty("M2582HidTouches", fTouchesEmitted, 64);
+        setProperty("M2582HidLast", tipSwitch ? "down" : "up");
+        setProperty("M2582HidRc", (uint64_t) (uint32_t) rc, 32);
+    }
+    return rc;
 }
 
 IOReturn
@@ -338,7 +367,13 @@ M2582HidDevice::emitCountReport(uint8_t count)
     wire[0] = kM2582HidReportIdCount;
     wire[1] = count;
     fCountBuf->writeBytes(0, wire, sizeof(wire));
-    return super::handleReport(fCountBuf, kIOHIDReportTypeInput, 0);
+    IOReturn rc = super::handleReport(fCountBuf, kIOHIDReportTypeInput, 0);
+    if (++fCountEmitted <= 8u || (fCountEmitted % 8u) == 0u) {
+        setProperty("M2582HidCounts", fCountEmitted, 64);
+        setProperty("M2582HidContacts", (uint64_t) count, 32);
+        setProperty("M2582HidRc", (uint64_t) (uint32_t) rc, 32);
+    }
+    return rc;
 }
 
 void
@@ -376,6 +411,12 @@ M2582HidDevice::pollTouch(void)
         return;
     }
     fLastSeq = seq1;
+    // Publish what the seqlock said, not just what we did with it: "publisher advanced but this device never
+    // saw a change" and "nothing advanced at all" are different failures and the counters alone cannot tell
+    // them apart.
+    setProperty("M2582HidSeq", (uint64_t) seq1, 32);
+    setProperty("M2582HidPubs", (uint64_t) native_touch_hid_reports, 64);
+    setProperty("M2582HidContactsSeen", (uint64_t) count, 32);
 
     uint8_t nextMask = 0;
     uint16_t nextX[kM2582HidMaxContacts] = {};
