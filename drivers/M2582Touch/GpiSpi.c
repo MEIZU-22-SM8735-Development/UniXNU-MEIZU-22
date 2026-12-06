@@ -478,10 +478,31 @@ int gpi_spi_transfer(struct gpi_spi *s, const uint8_t *tx, uint8_t *rx,
 
     // Poll Event Ring RP_LSB for completion on ch0 (TX).
     uint32_t tx_done = 0u, err = 0u;
+    unsigned budget = GPI_EV_RING_ENTRIES * 2u;
     for (unsigned poll = 0; poll < s->poll_limit; poll++) {
-        uint32_t hw_rp_lsb = gpi_rd(s, GPI_EV_CNTXT_OFF(g) + GPI_CNTXT_RING_RP_LSB);
-        uint32_t cur_rp_lsb = (uint32_t)(ev_phys + (uint64_t)s->ev_rp_idx * GPI_TRE_BYTES);
-        while (hw_rp_lsb != cur_rp_lsb) {
+        // Drain what the hardware has published. `hw_rp_lsb` used to be read once outside this loop, so
+        // "caught up" could only be reached by wrapping a whole lap -- draining stale slots as if they
+        // were fresh events, and spinning forever if the hardware's rptr never matched. Re-read it each
+        // pass and cap the drain at one ring, so this can never be the loop that hangs a boot.
+        for (unsigned guard = 0; guard < GPI_EV_RING_ENTRIES; ++guard) {
+            uint32_t hw_rp = gpi_rd(s, GPI_EV_CNTXT_OFF(g) + GPI_CNTXT_RING_RP_LSB);
+            uint32_t cur_rp_lsb = (uint32_t)(ev_phys + (uint64_t)s->ev_rp_idx * GPI_TRE_BYTES);
+            if (hw_rp == 0xffffffffu) {
+                // A floating bus reads as all ones; treating it as "new events" would spin here writing
+                // doorbells. Give up instead -- the caller reports a timeout.
+                break;
+            }
+            if (hw_rp == cur_rp_lsb) {
+                break;
+            }
+            if (budget == 0u) {
+                // The event ring is only ever written by the hardware; a consumer that needs more than two
+                // rings' worth of events for one transfer is out of sync, not slow. Only events actually
+                // consumed spend the budget, so an idle poll cannot exhaust it.
+                record_states (s);
+                return GENI_ERR_IO;
+            }
+            --budget;
             uint8_t *slot = ev_ring + (s->ev_rp_idx * GPI_TRE_BYTES);
             if (s->cache.inval) s->cache.inval(s->cache.ctx, slot, GPI_TRE_BYTES);
             const volatile uint32_t *ev = (const volatile uint32_t *)slot;

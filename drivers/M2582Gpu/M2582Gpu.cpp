@@ -216,6 +216,8 @@ constexpr uint32_t kSmmuIdr1          = 0x24;
 constexpr uint32_t kSmmuIdr2          = 0x28;
 constexpr uint32_t kSmmuScr0          = 0x00;
 constexpr uint32_t kSmmuGfsr          = 0x48;
+constexpr uint32_t kSmmuGfsynr0       = 0x50;
+constexpr uint32_t kSmmuGfsynr1       = 0x54;
 constexpr uint32_t kSmmuTlbAllNsnH    = 0x68;
 constexpr uint32_t kSmmuTlbAllH       = 0x6c;
 constexpr uint32_t kSmmuTlbGSync      = 0x70;
@@ -249,7 +251,12 @@ constexpr uint32_t kSmmuFsrAll        = 0xc00001feu;
 constexpr uint64_t kPteTable          = 3ULL;
 constexpr uint64_t kPtePage           = 3ULL;
 constexpr uint64_t kPteGmu            = (2ULL << 8) | (1ULL << 10) | (1ULL << 11);
-constexpr uint64_t kPteGfxRo          = kPteGmu | (2ULL << 6); // AP=2: EL1/client RO
+// (2 << 6) is 0x80 = BIT(7) = PTE_RDONLY (AP[2]) -- see arch/arm64/include/asm/pgtable-hwdef.h:167-168,
+// where PTE_USER (AP[1]) is BIT(6) and PTE_RDONLY (AP[2]) is BIT(7). So this really is a read-only
+// mapping for EL1/EL0, which is what mainline gives the SQE/AQE firmware (MSM_BO_GPU_READONLY ->
+// IOMMU_READ only). Do not "fix" it to (1 << 6): that would make the firmware pages writable and
+// EL0-accessible.
+constexpr uint64_t kPteGfxRo          = kPteGmu | (2ULL << 6);
 constexpr uint64_t kPteAddrMask       = 0x0000fffffffff000ULL;
 constexpr unsigned kMaxPtTables       = 64;
 constexpr unsigned kBwLevelsMax       = 16;
@@ -258,6 +265,16 @@ constexpr unsigned kBwLevelsMax       = 16;
 constexpr uint32_t kGfxStream         = 0;
 constexpr uint32_t kGfxMatch          = 0;
 constexpr uint32_t kGfxCtx            = 0;
+// The board's GPU node declares two iommus entries, <&gpu_smmu 0 0> and <&gpu_smmu 1 0>
+// (meizu-m2582.dts:216-217). arm-smmu gives every SID of one device the same context bank, so
+// stream 1 needs its own stream-match register pointing at the same context: an unmatched stream is
+// bypassed, and with IOVAs like 0x10000000 (the SQE firmware) a bypass means "use the IOVA as a
+// physical address", which lands in a window with no slave. On this GPU an access with no slave
+// response is not an error response, it wedges the AXI port -- the whole boot then dies silently
+// when the CPU next reads a GPU register. Stream 1 therefore gets SMR slot 2 (slot 1 belongs to the
+// GMU's stream 5).
+constexpr uint32_t kGfxStream2        = 1;
+constexpr uint32_t kGfxMatch2         = 2;
 constexpr uint32_t kGfxSqeIova        = 0x10000000u;
 constexpr uint32_t kGfxAqeIova        = 0x10100000u;
 constexpr uint32_t kGfxRbIova         = 0x10200000u;
@@ -434,9 +451,20 @@ smcCall (uint64_t fn, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64
             : "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
         session = x6;
         if (x0 == 1ULL) {
-            /* Interrupted: the session in x6 continues the call. */
+            /* QCOM_SCM_INTERRUPTED: re-issue the same call with x0=1 and the session in x6
+             * (qcom_scm-smc.c:44-54). This is the recoverable path, so keep looping. */
             resume = true;
             continue;
+        }
+        if (x0 == 2ULL) {
+            /* QCOM_SCM_WAITQ_SLEEP: the call parked in a wait queue. Continuing needs the packed wq
+             * context plus the WAITQ_RESUME svc (qcom_scm-smc.c:100-115), which this module does not
+             * implement -- say so instead of reporting it as a generic failure. */
+            IOLog ("M2582Gpu: SCM fn %#llx parked in WAITQ_SLEEP; resuming is not implemented\n", fn);
+            if (out1) {
+                *out1 = x1;
+            }
+            return 2;
         }
         int32_t ret = (int32_t) x0;
         /* QCOM_SCM_V2_EBUSY: the secure firmware is not ready yet. qcom_scm-smc.c backs off 30 ms
@@ -643,6 +671,7 @@ private:
     bool phasePower (uint32_t skip);
 
     uint32_t gpuReg (uint32_t wordReg) const;
+    uint64_t gpuReg64 (uint32_t wordRegLo) const;
     void gpuRegWrite (uint32_t wordReg, uint32_t value);
     void gpuRegWrite64 (uint32_t wordRegLo, uint64_t value);
     void setAperture (uint32_t pipe);
@@ -676,7 +705,7 @@ private:
     bool hfiSend (const char *what, uint32_t id, uint32_t *msg, uint32_t words);
     bool phaseGmuBoot (void);
     bool phaseCorePower (uint32_t speedIdx, bool bwOn);
-    bool phaseCpInit (void);
+    bool phaseCpInit (unsigned stopAt);
     void teardownPhase2 (void);
     void releasePhase2Memory (void);
 
@@ -706,6 +735,9 @@ private:
     bool fGmuRuns{false};
     bool fCorePowered{false};
     bool fCpInitialized{false};
+    // Set when the SQE was released but the GPU was deliberately left untouched afterwards. Teardown
+    // must then neither write CP registers nor free the buffers the SQE may still be reading.
+    bool fCpLeftRunning{false};
     // Sampled by unwind() just before it restores gcc_gpu_cfg_ahb -- the last thing it restores,
     // and the clock that makes reading GPUCC legal. Reading them afterwards would be the access
     // this whole module exists to avoid.
@@ -1783,6 +1815,14 @@ M2582Gpu::gpuRegWrite64 (uint32_t wordRegLo, uint64_t value)
     gpuRegWrite (wordRegLo + 1u, (uint32_t) (value >> 32));
 }
 
+uint64_t
+M2582Gpu::gpuReg64 (uint32_t wordRegLo) const
+{
+    uint64_t lo = gpuReg (wordRegLo);
+    uint64_t hi = gpuReg (wordRegLo + 1u);
+    return (hi << 32) | lo;
+}
+
 void
 M2582Gpu::setAperture (uint32_t pipe)
 {
@@ -2300,6 +2340,19 @@ M2582Gpu::gfxSpaceEnable (void)
     if (!programSmmuContext (kGfxMatch, kGfxStream, kGfxCtx, fGfxCbBase, kSmmuSctlrGfx, fGfxPt)) {
         return false;
     }
+    // Second SID of the same device -> the same context bank. Only the stream-match pair is written:
+    // the context bank is already configured by the call above.
+    uint32_t smr2 = kSmmuSmrValid | kGfxStream2;
+    mmioStore32 (fGmuSmmu.base, 0xc00u + 4u * kGfxMatch2, kGfxCtx);
+    mmioStore32 (fGmuSmmu.base, 0x800u + 4u * kGfxMatch2, smr2);
+    __asm__ volatile ("dsb sy" : : : "memory");
+    uint32_t rSmr2 = mmioLoad32 (fGmuSmmu.base, 0x800u + 4u * kGfxMatch2);
+    uint32_t rS2cr2 = mmioLoad32 (fGmuSmmu.base, 0xc00u + 4u * kGfxMatch2);
+    if (rSmr2 != smr2 || (rS2cr2 & 0x300ffu) != kGfxCtx) {
+        IOLog ("M2582Gpu: 4: SMMU rejected stream %u: smr=%08x s2cr=%08x\n",
+            kGfxStream2, rSmr2, rS2cr2);
+        return false;
+    }
     uint32_t gfsr = mmioLoad32 (fGmuSmmu.base, kSmmuGfsr);
     mmioStore32 (fGmuSmmu.base, kSmmuGfsr, gfsr);
     mmioStore32 (fGmuSmmu.base, kSmmuTlbAllNsnH, 0);
@@ -2323,6 +2376,12 @@ M2582Gpu::gfxSpaceDisable (void)
         return;
     }
     disableSmmuContext (kGfxMatch, fGfxCbBase);
+    // The second stream's match pair was added on the way in, so take it out here too: leaving
+    // SMR[2] valid after the context bank's SCTLR.M went back to 0 would leave that stream translating
+    // with no translation at all.
+    mmioStore32 (fGmuSmmu.base, 0x800u + 4u * kGfxMatch2, 0u);
+    mmioStore32 (fGmuSmmu.base, 0xc00u + 4u * kGfxMatch2, kSmmuS2crFault);
+    __asm__ volatile ("dsb sy" : : : "memory");
     fGfxSpaceOn = false;
 }
 
@@ -3015,10 +3074,15 @@ M2582Gpu::rbFlushAndIdle (const char *tag)
     uint32_t status = 0;
     bool idle = false;
     for (unsigned i = 0; i < 50000u; ++i) {
+        // Idle is judged on the hardware-written shadow copy of rptr plus RBBM_STATUS, which is what
+        // adreno_idle() does. The CP_RB_RPTR register is deliberately not part of the decision: under
+        // ADRENO_QUIRK_HAS_HW_APRIV (which gen8_6_0 has) mainline refuses to read it, with the comment
+        // "Can't read CP_RB_RPTR register reliably" (a6xx_gpu.c:2396-2403). Using it here would report a
+        // healthy CP as timed out.
         rptr = gpuReg (A6XX_CP_RB_RPTR);
         shadow = memptrs[0];
         status = gpuReg (kG8RbbmStatus);
-        if (rptr == fRbWptr && shadow == fRbWptr && (status & ~1u) == 0u) {
+        if (shadow == fRbWptr && (status & ~1u) == 0u) {
             idle = true;
             break;
         }
@@ -3038,7 +3102,7 @@ M2582Gpu::rbFlushAndIdle (const char *tag)
 }
 
 bool
-M2582Gpu::phaseCpInit (void)
+M2582Gpu::phaseCpInit (unsigned stopAt)
 {
     fPhase = 4;
     if (!fCorePowered || !fGmuRuns) {
@@ -3072,7 +3136,7 @@ M2582Gpu::phaseCpInit (void)
     gpuRegWrite (A6XX_RBBM_SECVID_TSB_CNTL, 0u);
     gpuRegWrite64 (A6XX_RBBM_SECVID_TSB_TRUSTED_BASE, 0ULL);
     gpuRegWrite (A6XX_RBBM_SECVID_TSB_TRUSTED_SIZE, 0u);
-    gpuRegWrite (A6XX_RBBM_INT_CLEAR_CMD, 0xffffffffu);
+    gpuRegWrite (A8XX_RBBM_INT_CLEAR_CMD, 0xffffffffu);
     gpuRegWrite (A8XX_RBBM_PERFCTR_GPU_BUSY_MASKED, 0xffffffffu);
 
     gpuRegWrite64 (A8XX_UCHE_CCHE_GC_GMEM_RANGE_MIN, A8XX_UCHE_GMEM_RANGE_MIN);
@@ -3149,8 +3213,21 @@ M2582Gpu::phaseCpInit (void)
     }
     setAperture (A8XX_PIPE_NONE);
 
-    gpuRegWrite (A8XX_CP_INTERRUPT_STATUS_MASK_GLOBAL, A8XX_CP_GLOBAL_INT_MASK);
-    gpuRegWrite (A8XX_RBBM_INT_0_MASK, A8XX_INT_MASK);
+    // Mask every GPU interrupt. Mainline unmasks these because it installs handlers for the GPU's
+    // GIC SPIs; this kernel has none, so an unmasked hang/fault interrupt becomes an unclaimed
+    // level-triggered line that nobody clears -- an interrupt storm, which is one way to lose a
+    // boot with no panic and no further console output. This phase only polls, so the masks go to
+    // zero and the hang detectors are left disabled until a real driver can service them.
+    gpuRegWrite (A8XX_CP_INTERRUPT_STATUS_MASK_GLOBAL, 0u);
+    gpuRegWrite (A8XX_RBBM_INT_0_MASK, 0u);
+    // Keep the hang detectors themselves enabled (BIT(30) is the enable, not a mask). Masking the IRQ
+    // output above is enough to avoid an interrupt storm, and leaving detection on preserves the one
+    // hardware indication that the GPU wedged -- which is exactly what was missing when the boot died
+    // with no panic and no output.
+    gpuRegWrite (A8XX_RBBM_INTERFACE_HANG_INT_CNTL, (1u << 30) | 0xcfffffu);
+    gpuRegWrite (A8XX_RBBM_SLICE_INTERFACE_HANG_INT_CNTL, 1u << 30);
+    IOLog ("M2582Gpu: 4: interrupts masked (cp_int=%08x rbbm_int0=%08x)\n",
+        gpuReg (A8XX_CP_INTERRUPT_STATUS_MASK_GLOBAL), gpuReg (A8XX_RBBM_INT_0_MASK));
 
     // SCM call binding context bank 0 aperture (qcom_scm_set_gpu_smmu_aperture(0)).
     uint64_t smcOut = ~0ULL;
@@ -3166,7 +3243,34 @@ M2582Gpu::phaseCpInit (void)
     // a bracket so the next run names the access instead of leaving a bare "last line". The canary
     // read first proves the block still answers before anything is written to it.
     fRbWptr = 0u;
+    // Fail-safe gate: the writes below are the ones that can stall the bus, and a stall costs the
+    // whole boot (watchdog reset, no output). RBBM_STATUS idle means `(status & ~1) == 0`, the same
+    // test a6xx_idle() and rbFlushAndIdle() use. If the block is not idle, stop here instead.
+    bool cpIdle = false;
+    for (unsigned i = 0; i < 1000u; ++i) {
+        if ((gpuReg (kG8RbbmStatus) & ~1u) == 0u) {
+            cpIdle = true;
+            break;
+        }
+        IODelay (10);
+    }
+    if (!cpIdle) {
+        IOLog ("M2582Gpu: 4: RBBM not idle (status=%08x); not touching the CP\n",
+            gpuReg (kG8RbbmStatus));
+        return false;
+    }
     IOLog ("M2582Gpu: 4: cp canary rbbm=%08x\n", gpuReg (kG8RbbmStatus));
+    {
+        // Re-programming the instruction bases while the SQE is running makes it fetch whatever the old
+        // bases point at, which is how a bring-up turns into a wedged bus. Fail closed instead.
+        uint32_t sqeCntl = gpuReg (A8XX_CP_SQE_CNTL);
+        if ((sqeCntl & 1u) != 0u) {
+            IOLog ("M2582Gpu: 4: SQE is already running (CP_SQE_CNTL=%08x); not re-programming it\n",
+                sqeCntl);
+            return false;
+        }
+        IOLog ("M2582Gpu: 4: about to write the CP bases (SQE stopped, CP_SQE_CNTL=%08x)\n", sqeCntl);
+    }
     IOLog ("M2582Gpu: 4: cp canary gbif=%08x sqe_cntl=%08x rb_cntl=%08x\n",
         gpuReg (A6XX_GBIF_HALT), gpuReg (A8XX_CP_SQE_CNTL), gpuReg (A6XX_CP_RB_CNTL));
     gpuRegWrite64 (A8XX_CP_SQE_INSTR_BASE, kGfxSqeIova);
@@ -3180,10 +3284,72 @@ M2582Gpu::phaseCpInit (void)
     gpuRegWrite64 (A6XX_CP_RB_RPTR_ADDR, kGfxMemptrsIova);
     gpuRegWrite64 (A8XX_CP_RB_RPTR_ADDR_BV, kGfxMemptrsIova + 8ULL);
     IOLog ("M2582Gpu: 4: wrote RPTR_ADDR=%#x BV=%#x\n", kGfxMemptrsIova, kGfxMemptrsIova + 8u);
+    // Read everything back before releasing the SQE. A write the block dropped (read-only while the
+    // SQE is stopped, or a reserved slot) shows up here as a mismatch instead of as a CP that never
+    // advances, which is much harder to tell apart from a hang.
+    IOLog ("M2582Gpu: 4: cp readback sqe=%#llx aqe=%#llx rb=%#llx cntl=%08x rptr=%#llx bv=%08x\n",
+        (unsigned long long) gpuReg64 (A8XX_CP_SQE_INSTR_BASE),
+        (unsigned long long) gpuReg64 (A8XX_CP_AQE_INSTR_BASE_0),
+        (unsigned long long) gpuReg64 (A6XX_CP_RB_BASE),
+        gpuReg (A6XX_CP_RB_CNTL),
+        (unsigned long long) gpuReg64 (A6XX_CP_RB_RPTR_ADDR),
+        gpuReg (A8XX_CP_RB_RPTR_ADDR_BV));
+    if (stopAt <= 4) {
+        // m2582-gpu=4 stops here on purpose: nothing above this point makes the GPU initiate a
+        // transaction, so this level cannot wedge the bus. Levels 5..7 each add one such step, which
+        // keeps every flash attributable and the recovery bounded.
+        IOLog ("M2582Gpu: 4: stopping before the SQE release (m2582-gpu=4); "
+            "use m2582-gpu=5 to release it\n");
+        return true;
+    }
+    IOLog ("M2582Gpu: 4: about to release the SQE (sqe_cntl=%08x oob_g2h=%08x)\n",
+        gpuReg (A8XX_CP_SQE_CNTL), gpuReg (kG8GmuG2hIntrInfo));
     gpuRegWrite (A8XX_CP_SQE_CNTL, 1u);
+    if (stopAt <= 5) {
+        // Release, then touch the GPU *not at all*. From this write on the SQE is a bus master of its
+        // own: if its fetch is faulted (a stream mapped to the wrong context, a wrong page table) the
+        // GPU's register port can stop answering, and the next GPU register read would stall the CPU
+        // until the watchdog resets the phone -- exactly the boot loop this level exists to break.
+        // The only post-release reads therefore go to the SMMU, a different slave: sGFSR and the
+        // context's FSR/FAR say whether the GPU's transaction was faulted without asking the GPU
+        // anything.
+        fCpLeftRunning = true;
+        // Sample twice: the first fixup is asynchronous, so one snapshot can miss it.
+        uint32_t gfsr = 0, cbFsr = 0, cbFar = 0;
+        for (unsigned sample = 0; sample < 2; ++sample) {
+            IOSleep (100);
+            gfsr |= mmioLoad32 (fGmuSmmu.base, kSmmuGfsr);
+            cbFsr |= mmioLoad32 (fGmuSmmu.base, fGfxCbBase + kSmmuCbFsr);
+            if (cbFar == 0u) {
+                cbFar = mmioLoad32 (fGmuSmmu.base, fGfxCbBase + kSmmuCbFar);
+            }
+        }
+        // sGFSYNR0/1 name the stream of a global fault; CBFRSYNRA(ctx) names the stream behind a context
+        // fault. Without these two the report cannot tell "wrong stream" from "wrong page table".
+        uint32_t gfsynr0 = mmioLoad32 (fGmuSmmu.base, kSmmuGfsynr0);
+        uint32_t gfsynr1 = mmioLoad32 (fGmuSmmu.base, kSmmuGfsynr1);
+        uint32_t cbfrsynra = mmioLoad32 (fGmuSmmu.base, fSmmuPage + 0x400u + 4u * kGfxCtx);
+        IOLog ("M2582Gpu: 4: SQE released, GPU untouched after it: smmu_gfsr=%08x "
+            "gfsynr=%08x/%08x cb%u_fsr=%08x far=%08x frsynra=%08x\n",
+            gfsr, gfsynr0, gfsynr1, kGfxCtx, cbFsr, cbFar, cbfrsynra);
+        if (gfsr != 0u) {
+            IOLog ("M2582Gpu: 4: GLOBAL SMMU fault: a stream is not matched (fsynr0 sid=%u mask=%#x); "
+                "mapped streams are %u and %u\n", gfsynr0 & 0xffffu, (gfsynr0 >> 16) & 0xffffu,
+                kGfxStream, kGfxStream2);
+        } else if ((cbFsr & kSmmuFsrAll) != 0u) {
+            IOLog ("M2582Gpu: 4: context %u faulted (sid=%u iova=%#x): the page tables or the PTE "
+                "attributes are wrong\n", kGfxCtx, cbfrsynra & 0xffffu, cbFar);
+        } else {
+            IOLog ("M2582Gpu: 4: no SMMU fault after the release; the SQE is fetching through ctx %u\n",
+                kGfxCtx);
+        }
+        IOLog ("M2582Gpu: 4: stopping after the SQE release (m2582-gpu=5); "
+            "use m2582-gpu=6 to hand it the ring\n");
+        return true;
+    }
     fCpInitialized = true;
-    IOLog ("M2582Gpu: 4: SQE released (sqe_cntl=%08x rbbm=%08x)\n",
-        gpuReg (A8XX_CP_SQE_CNTL), gpuReg (kG8RbbmStatus));
+    IOLog ("M2582Gpu: 4: SQE released (sqe_cntl=%08x rbbm=%08x oob_g2h=%08x)\n",
+        gpuReg (A8XX_CP_SQE_CNTL), gpuReg (kG8RbbmStatus), gpuReg (kG8GmuG2hIntrInfo));
 
     // CP_ME_INIT with concurrent binning disabled and zero-length pwrup_reglist (IFPC off).
     rbEmit (a8xx_pkt7 (A8XX_CP_THREAD_CONTROL, 1u));
@@ -3202,6 +3368,11 @@ M2582Gpu::phaseCpInit (void)
     }
     IOLog ("M2582Gpu: 4: ME_INIT idle (rptr=%u shadow=%u)\n",
         gpuReg (A6XX_CP_RB_RPTR), ((volatile uint32_t *) fGfxMemptrs.virt)[0]);
+    if (stopAt <= 6) {
+        IOLog ("M2582Gpu: 4: stopping after CP_ME_INIT (m2582-gpu=6); "
+            "use m2582-gpu=7 for the PM4 proof\n");
+        return true;
+    }
 
     // Leave secure mode (no zap shader on tuna) and program RB_GC_GMEM_PROTECT, then enable HWCG.
     gpuRegWrite (A6XX_RBBM_SECVID_TRUST_CNTL, 0u);
@@ -3282,10 +3453,21 @@ M2582Gpu::teardownPhase2 (void)
     if (fCpInitialized) {
         setAperture (A8XX_PIPE_NONE);
         gpuRegWrite (A8XX_CP_SQE_CNTL, 3u);
-        IODelay (100);
+        // Let the halt land before the context bank stops translating: pulling the translations out
+        // from under a CP that is still fetching only turns a clean stop into a fault.
+        IOSleep (2);
         fCpInitialized = false;
     }
-    gfxSpaceDisable ();
+    if (fCpLeftRunning) {
+        // The SQE was released and the GPU has not been touched since. Writing a CP register now would
+        // be an access that can stall if its fetch is wedged, and dropping the context bank's
+        // translations would fault a SQE that may still be fetching -- so leave both alone for the rest
+        // of this boot, together with the buffers it reads (releasePhase2Memory keeps them).
+        IOLog ("M2582Gpu: leaving the SQE running; no CP register and no SMMU context is touched at "
+            "teardown\n");
+    } else {
+        gfxSpaceDisable ();
+    }
     if (fCorePowered && fGmuRuns) {
         uint32_t empty[2] = { 0, 0 };
         gpuRegWrite (kG8GmuH2gIntrSet, 1u << 31);
@@ -3296,7 +3478,12 @@ M2582Gpu::teardownPhase2 (void)
     if (fGmuRuns) {
         gpuRegWrite (kG8GmuCm3Sysreset, 1u);
         fGmuRuns = false;
-        if (!(rsccReg (kG8RsccStatus0Drv0) & (1u << 16))) {
+        // The RSCC polls below read the GPU-core window (0x3d50004 / 0x3d50404 are inside
+        // 0x3d00000+0x60000). While a released SQE is left running that window is exactly what must not
+        // be touched, so skip the poll and leave the RSCC handshake to the next boot.
+        if (fCpLeftRunning) {
+            IOLog ("M2582Gpu: skipping the RSCC shutdown handshake (it polls the GPU-core window)\n");
+        } else if (!(rsccReg (kG8RsccStatus0Drv0) & (1u << 16))) {
             gpuRegWrite (kG8GmuRsccReq, 1u);
             (void) waitBits (fGpuCore, kRsccOffset + kG8RsccStatus0Drv0 * 4u, 1u << 16, 1u << 16, 10000);
             gpuRegWrite (kG8GmuRsccReq, 0u);
@@ -3309,6 +3496,10 @@ M2582Gpu::teardownPhase2 (void)
 void
 M2582Gpu::releasePhase2Memory (void)
 {
+    if (fCpLeftRunning) {
+        // The SQE may still be fetching from these buffers; keep them until the next boot.
+        return;
+    }
     GpuBlock *blks[] = {
         &fGmuIcache, &fGmuDummy, &fGmuLog, &fGmuHfi, &fGmuDebug,
         &fGfxSqe, &fGfxAqe, &fGfxRb, &fGfxMemptrs, &fGfxPwrup, &fGfxScratch,
@@ -3350,8 +3541,8 @@ M2582Gpu::start (IOService *provider)
     if (!PE_parse_boot_argn ("m2582-gpu", &phase, sizeof (phase))) {
         return false;
     }
-    if (phase > 4) {
-        IOLog ("M2582Gpu: m2582-gpu=%u is not a supported phase (0..4); doing nothing\n", phase);
+    if (phase > 7) {
+        IOLog ("M2582Gpu: m2582-gpu=%u is not a supported phase (0..7); doing nothing\n", phase);
         return false;
     }
     if (gRan) {
@@ -3526,7 +3717,7 @@ M2582Gpu::start (IOService *provider)
         if (ok && phase >= 3) {
             ok = phaseCorePower (speed, bw != 0);
             if (ok && phase >= 4) {
-                ok = phaseCpInit ();
+                ok = phaseCpInit (phase);
             }
         }
     }

@@ -980,7 +980,14 @@ M2582Touch::stop (IOService *provider)
         for (unsigned spin = 0; spin < 200 && !fExited; spin++) {
             IOSleep (1);
         }
-        thread_deallocate (fThread);
+        if (!fExited) {
+            // Deallocating a thread that is still inside our poll loop would free the structure under it.
+            // Leak the reference instead: the thread clears fExited and drops its own reference when the
+            // loop finally notices fRunning went false.
+            IOLog ("M2582Touch: poll thread still running at stop; leaving its reference alone\n");
+        } else {
+            thread_deallocate (fThread);
+        }
         fThread = THREAD_NULL;
     }
     if (fUseGpi) {

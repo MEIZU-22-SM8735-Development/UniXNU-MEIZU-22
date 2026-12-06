@@ -25,7 +25,7 @@ enum {
 // ---- A8XX word register indices relative to GPU core base 0x03d00000 -----------------------------------
 #define A8XX_RBBM_GBIF_HALT                         0x0000au
 #define A8XX_RBBM_INTERFACE_HANG_INT_CNTL           0x0002fu
-#define A6XX_RBBM_INT_CLEAR_CMD                     0x00037u
+#define A8XX_RBBM_INT_CLEAR_CMD                     0x00061u
 #define A8XX_RBBM_INT_0_MASK                        0x00062u
 #define A8XX_RBBM_INT_0_STATUS                      0x0006au
 #define A8XX_RBBM_CLOCK_CNTL_GLOBAL                 0x0009au
