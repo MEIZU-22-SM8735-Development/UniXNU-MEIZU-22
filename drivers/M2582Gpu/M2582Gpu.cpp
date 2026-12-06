@@ -3160,15 +3160,30 @@ M2582Gpu::phaseCpInit (void)
         aptRet, (unsigned long long) smcOut);
 
     // Program SQE/AQE & Ring 0 base/control/shadow pointers, then release SQE reset.
+    //
+    // The 2026-12-07 run ended here with no panic and no further line: the boot hung and the watchdog
+    // reset the phone, which is what a bus stall on a GPU-core access looks like. Every line below is
+    // a bracket so the next run names the access instead of leaving a bare "last line". The canary
+    // read first proves the block still answers before anything is written to it.
     fRbWptr = 0u;
+    IOLog ("M2582Gpu: 4: cp canary rbbm=%08x\n", gpuReg (kG8RbbmStatus));
+    IOLog ("M2582Gpu: 4: cp canary gbif=%08x sqe_cntl=%08x rb_cntl=%08x\n",
+        gpuReg (A6XX_GBIF_HALT), gpuReg (A8XX_CP_SQE_CNTL), gpuReg (A6XX_CP_RB_CNTL));
     gpuRegWrite64 (A8XX_CP_SQE_INSTR_BASE, kGfxSqeIova);
+    IOLog ("M2582Gpu: 4: wrote SQE_INSTR_BASE=%#x\n", kGfxSqeIova);
     gpuRegWrite64 (A8XX_CP_AQE_INSTR_BASE_0, kGfxAqeIova);
+    IOLog ("M2582Gpu: 4: wrote AQE_INSTR_BASE_0=%#x\n", kGfxAqeIova);
     gpuRegWrite64 (A6XX_CP_RB_BASE, kGfxRbIova);
     gpuRegWrite (A6XX_CP_RB_CNTL, A8XX_RB_CNTL_32K);
+    IOLog ("M2582Gpu: 4: wrote RB_BASE=%#x RB_CNTL=%#x (rbbm=%08x)\n", kGfxRbIova,
+        A8XX_RB_CNTL_32K, gpuReg (kG8RbbmStatus));
     gpuRegWrite64 (A6XX_CP_RB_RPTR_ADDR, kGfxMemptrsIova);
     gpuRegWrite64 (A8XX_CP_RB_RPTR_ADDR_BV, kGfxMemptrsIova + 8ULL);
+    IOLog ("M2582Gpu: 4: wrote RPTR_ADDR=%#x BV=%#x\n", kGfxMemptrsIova, kGfxMemptrsIova + 8u);
     gpuRegWrite (A8XX_CP_SQE_CNTL, 1u);
     fCpInitialized = true;
+    IOLog ("M2582Gpu: 4: SQE released (sqe_cntl=%08x rbbm=%08x)\n",
+        gpuReg (A8XX_CP_SQE_CNTL), gpuReg (kG8RbbmStatus));
 
     // CP_ME_INIT with concurrent binning disabled and zero-length pwrup_reglist (IFPC off).
     rbEmit (a8xx_pkt7 (A8XX_CP_THREAD_CONTROL, 1u));
@@ -3181,14 +3196,22 @@ M2582Gpu::phaseCpInit (void)
     rbEmit (kGfxPwrupIova);
     rbEmit (0u);
     rbEmit (1u << 31);
+    IOLog ("M2582Gpu: 4: ME_INIT emitted (wptr=%u), waiting for idle\n", fRbWptr);
     if (!rbFlushAndIdle ("CP_ME_INIT")) {
         return false;
     }
+    IOLog ("M2582Gpu: 4: ME_INIT idle (rptr=%u shadow=%u)\n",
+        gpuReg (A6XX_CP_RB_RPTR), ((volatile uint32_t *) fGfxMemptrs.virt)[0]);
 
     // Leave secure mode (no zap shader on tuna) and program RB_GC_GMEM_PROTECT, then enable HWCG.
     gpuRegWrite (A6XX_RBBM_SECVID_TRUST_CNTL, 0u);
+    IOLog ("M2582Gpu: 4: SECVID_TRUST_CNTL cleared (reads %08x)\n",
+        gpuReg (A6XX_RBBM_SECVID_TRUST_CNTL));
     writePipe (A8XX_PIPE_BR, A8XX_RB_GC_GMEM_PROTECT, A8XX_GMEM_PROTECT_DEFAULT);
+    IOLog ("M2582Gpu: 4: RB_GC_GMEM_PROTECT=%#x written on PIPE_BR\n",
+        (uint32_t) A8XX_GMEM_PROTECT_DEFAULT);
     setAperture (A8XX_PIPE_NONE);
+    IOLog ("M2582Gpu: 4: aperture cleared, starting HWCG\n");
 
     gpuRegWrite (A6XX_GPU_GMU_AO_GMU_CGC_MODE_CNTL, 0u);
     gpuRegWrite (A6XX_GPU_GMU_AO_GMU_CGC_DELAY_CNTL, 0x110111u);
@@ -3205,6 +3228,7 @@ M2582Gpu::phaseCpInit (void)
         IODelay (1);
     }
     gpuRegWrite (A8XX_RBBM_CLOCK_CNTL_GLOBAL, 0u);
+    IOLog ("M2582Gpu: 4: HWCG done=%u\n", hwcgDone ? 1u : 0u);
 
     // Proof PM4 submission: CP_SCRATCH_GLOBAL(2), CP_MEM_WRITE, CP_WAIT_MEM_WRITES, CP_EVENT_WRITE7.
     constexpr uint32_t kScratchRegVal = 0x4d323538u; // "M258"
@@ -3228,6 +3252,7 @@ M2582Gpu::phaseCpInit (void)
     rbEmit (kFenceVal);
     rbEmit (a8xx_pkt7 (A8XX_CP_THREAD_CONTROL, 1u));
     rbEmit (3u); // CP_SET_THREAD_BOTH
+    IOLog ("M2582Gpu: 4: PM4 proof emitted (wptr=%u), waiting for idle\n", fRbWptr);
     if (!rbFlushAndIdle ("PM4 proof")) {
         return false;
     }
