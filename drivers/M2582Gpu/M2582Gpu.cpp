@@ -37,13 +37,19 @@
 // Boot arguments, all off unless given:
 //
 //   m2582-gpu=1        report the state, then run phase 1 to the first step that fails
-//   m2582-gpu=0        report GCC, GPUCC and the command DB; nothing is written and the GMU/gxclkctl
-//                      windows are not sampled (their access clock is enabled only by phase 1)
+//   m2582-gpu=0        report GCC, GPUCC and the command DB. It makes exactly one write --
+//                      gcc_gpu_cfg_ahb_clk, the interface clock GPUCC is read through, which gcc-tuna.c
+//                      forces on at probe for the same reason -- and does not sample the GMU/gxclkctl
+//                      windows, whose access clock (GPU_CC_AHB_CLK) only phase 1 enables
+//   m2582-gpu-keep=1   keep what phase 1 lit. The default hands the block back as it was found,
+//                      because nothing in XNU owns these clocks and a lit PLL0 makes Linux's own
+//                      gpucc probe skip its configuration
 //   m2582-gpu-skip=M   1 omit the GCC block (and stop before the clock sources), 2 stop before the CX
 //                      check, 4 stop before PLL0, 8 stop before the RCGs, 16 stop before the rest of
 //                      the GPUCC clocks
-//   m2582-gpu-assume-cx=1  trust the GDSCR's power bit alone instead of requiring the status
-//                      register to agree, for a boot that is testing which of the two is truthful
+//   m2582-gpu-strict-cx=1   require the status register to agree with the GDSCR before believing
+//                      the CX domain is up (the default trusts the GDSCR, which is the only bit the
+//                      Linux code does not itself disown)
 //   m2582-gpu-cmddb=0  skip the read-only AOP command-DB scan (it runs by default: it is RAM)
 //   m2582-gpu-force-base=1  accept a window base that is not this board's
 //
@@ -104,6 +110,7 @@ constexpr uint32_t kHubRcgr          = 0x93ec;   // gpu_cc_hub_clk_src
 constexpr uint32_t kGpuccAhb         = 0x90bc;   // gpu_cc_ahb_clk
 constexpr uint32_t kGpuccDemet       = 0x9010;   // gpu_cc_demet_clk
 constexpr uint32_t kGpuccCxGmu       = 0x90d4;   // gpu_cc_cx_gmu_clk
+constexpr uint32_t kGpuccGxGmu       = 0x9060;   // gpu_cc_gx_gmu_clk (the GX-side consumer of the same source)
 constexpr uint32_t kGpuccCxo         = 0x90e4;   // gpu_cc_cxo_clk
 constexpr uint32_t kGpuccHubCxInt    = 0x90e8;   // gpu_cc_hub_cx_int_clk
 constexpr uint32_t kGpuccSmmuVote    = 0x7000;   // gpu_cc_hlos1_vote_gpu_smmu_clk
@@ -208,8 +215,9 @@ struct Change {
     uint32_t offset;
     uint32_t original;
 };
-// Room for a whole phase: 5 GCC branches + 16 PLL0 registers + 4 per RCG (force on, config, latch,
-// force off) + 7 GPUCC branches = 36. A budget that runs out mid-phase would abort a phase that was
+// Room for a whole phase: 5 GCC branches + 1 AHB + 16 PLL0 registers + 4 per RCG (force on, config,
+// latch, force off) + 5 GPUCC branches (cxo, hub_cx_int, cx_gmu, demet, smmu vote) = 35. A budget
+// that runs out mid-phase would abort a phase that was
 // otherwise working, so the count is written down here instead of being discovered at run time.
 constexpr unsigned kMaxChanges = 64;
 
@@ -228,6 +236,7 @@ private:
     uint32_t read32 (const Window &window, uint32_t offset);
     uint16_t read16 (const Window &window, uint32_t offset);
     bool writeTracked (const Window &window, uint32_t offset, uint32_t value);
+    bool touchedRcg (uint32_t command) const;
     void unwind (void);
     bool waitBits (const Window &window, uint32_t offset, uint32_t mask, uint32_t value, uint32_t us);
     bool branchRunning (const Window &window, uint32_t offset, HaltCheck check);
@@ -247,7 +256,9 @@ private:
     uint32_t fPhase{0};
     bool fTrackOverflow{false};
     bool fStoppedEarly{false};
-    bool fAssumeCx{false};
+    bool fStrictCx{false};
+    bool fGmuReadable{false};
+    bool fKeep{false};
 };
 
 OSDefineMetaClassAndStructors (M2582Gpu, IOService)
@@ -321,12 +332,31 @@ M2582Gpu::writeTracked (const Window &window, uint32_t offset, uint32_t value)
     return true;
 }
 
+// Whether this phase wrote either register of an RCG (its command word or its config word).
+bool
+M2582Gpu::touchedRcg (uint32_t command) const
+{
+    for (unsigned i = 0; i < fChangeCount; i++) {
+        if (fChanges[i].window == &fGpucc &&
+            (fChanges[i].offset == command || fChanges[i].offset == command + 4)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void
 M2582Gpu::unwind (void)
 {
     if (fChangeCount == 0) {
+        // Nothing was written, so nothing is undone -- and in particular no RCG is pulsed below: a
+        // phase that stopped at the CX gate has not touched GPUCC at all and must not start now.
         return;
     }
+    // Read the two answers before the list is consumed.
+    bool gmuTouched = touchedRcg (kGmuRcgr);
+    bool hubTouched = touchedRcg (kHubRcgr);
+
     IOLog ("M2582Gpu: undoing %u register write(s)\n", fChangeCount);
     while (fChangeCount > 0) {
         fChangeCount--;
@@ -337,16 +367,44 @@ M2582Gpu::unwind (void)
     // Restoring an RCG's config register does not re-latch the divider: the running clock keeps the
     // value the phase programmed until something asks the block to update. One pulse per command
     // register puts the restored configuration into effect, which is what clk_rcg2_shared_enable()
-    // does after writing parked_cfg.
+    // does after writing parked_cfg. Only the RCGs this phase actually wrote are pulsed, so an abort
+    // before the clock-source step leaves GPUCC untouched.
+    //
+    // The pulse has to be legal: the reverse pass has just restored `gcc_gpu_cfg_ahb` to whatever the
+    // bootloader left, which on a cold board is off. Re-assert it, pulse, then put it back.
+    uint32_t cfgAhbOriginal = read32 (fGcc, kGccGpuCfgAhbCbcr);
+    bool cfgAhbPulsed = false;
+    if (gmuTouched || hubTouched) {
+        cfgAhbPulsed = true;
+        *(volatile uint32_t *) (fGcc.base + kGccGpuCfgAhbCbcr) =
+            read32 (fGcc, kGccGpuCfgAhbCbcr) | kCbcrEnable;
+        __asm__ volatile ("dsb sy" : : : "memory");
+        IODelay (10);
+    }
     static const uint32_t rcgCommands[] = { kGmuRcgr, kHubRcgr };
+    const bool rcgTouched[2] = { gmuTouched, hubTouched };
     for (unsigned i = 0; i < sizeof (rcgCommands) / sizeof (rcgCommands[0]); i++) {
         uint32_t command = rcgCommands[i];
-        if (fGpucc.base == nullptr || command + 4 > fGpucc.bytes) {
+        if (!rcgTouched[i] || fGpucc.base == nullptr || command + 4 > fGpucc.bytes) {
             continue;
         }
-        *(volatile uint32_t *) (fGpucc.base + command) = read32 (fGpucc, command) | kRcgUpdate;
+        // Force the root on first, or the update never latches while the downstream branch is gated.
+        *(volatile uint32_t *) (fGpucc.base + command) = read32 (fGpucc, command) | kRcgRootEnable;
         __asm__ volatile ("dsb sy" : : : "memory");
-        (void) waitBits (fGpucc, command, kRcgUpdate, 0, 5000);
+        (void) waitBits (fGpucc, command, kRcgRootOff, 0, 500);
+        *(volatile uint32_t *) (fGpucc.base + command) =
+            (read32 (fGpucc, command) | kRcgRootEnable) | kRcgUpdate;
+        __asm__ volatile ("dsb sy" : : : "memory");
+        if (!waitBits (fGpucc, command, kRcgUpdate, 0, 5000)) {
+            IOLog ("M2582Gpu: restore: %s did not latch the restored configuration\n",
+                (command == kGmuRcgr) ? "gmu_clk_src" : "hub_clk_src");
+        }
+        *(volatile uint32_t *) (fGpucc.base + command) = read32 (fGpucc, command) & ~kRcgRootEnable;
+        __asm__ volatile ("dsb sy" : : : "memory");
+    }
+    if (cfgAhbPulsed) {
+        *(volatile uint32_t *) (fGcc.base + kGccGpuCfgAhbCbcr) = cfgAhbOriginal;
+        __asm__ volatile ("dsb sy" : : : "memory");
     }
 }
 
@@ -369,12 +427,17 @@ M2582Gpu::branchRunning (const Window &window, uint32_t offset, HaltCheck check)
     uint32_t value = read32 (window, offset);
 
     if (check == kHaltNoCheck) {
+        // BRANCH_HALT_DELAY has no bit to poll, but Linux still gives it 10 us before returning, and
+        // gpu_cc_ahb_clk is exactly that flavour.
+        IODelay (10);
         return true;
     }
     // A branch declared with hwcg_reg/hwcg_bit keeps its halt bit under hardware control, so the bit
     // says nothing about this clock: clk-branch.c short-circuits exactly this case.
-    if (check == kHaltHwcg) {
-        return (value & kCbcrHwcg) != 0;
+    if (check == kHaltHwcg && (value & kCbcrHwcg) != 0) {
+        // Hardware gating is on: the halt bit no longer describes this clock, so it is unobservable
+        // rather than dead.
+        return true;
     }
     if ((value & kCbcrNocFsmStatus) == kFsmStatusOn) {
         return true;
@@ -401,9 +464,10 @@ M2582Gpu::clockOn (const Window &window, uint32_t offset, const char *name, Halt
         }
         IODelay (1);
     }
+    uint32_t after = read32 (window, offset);
     IOLog ("M2582Gpu: %u: %s %s (%08x -> %08x)%s\n", fPhase, name, running ? "on" : "not running",
-        before, read32 (window, offset),
-        (check == kHaltHwcg) ? " (hardware-gated, not observable)" :
+        before, after,
+        (check == kHaltHwcg && (after & kCbcrHwcg) != 0) ? " (hardware-gated, not observable)" :
         ((!running && !must) ? ", not relied on" : ""));
     return running || !must;
 }
@@ -470,14 +534,32 @@ M2582Gpu::pll0On (void)
 
     // Recompute the frequency. l = 52 + 0x1555/65536 = 52.0833 * 19.2 MHz = 1000 MHz; a PLL the
     // bootloader left at another rate would silently give the GMU the wrong clock.
-    bool sameRate = (l == kPllLValue) && (read32 (fGpucc, kPllAlpha) == kPllAlphaValue);
+    // L carries two calibration fields in bits 16..31 that a bootloader-programmed PLL may have
+    // written differently; the divider is the low byte, so only that and the alpha are the rate.
+    bool sameRate = ((l & 0xffu) == (kPllLValue & 0xffu)) &&
+                    (read32 (fGpucc, kPllAlpha) == kPllAlphaValue);
     if ((opmode & kPllRun) && (mode & kPllOutCtrl)) {
         // "enabled" is not "usable": trion_pll_is_enabled() is a Linux convenience that says nothing
         // about the lock, and everything downstream is programmed against this output.
         bool locked = (mode & kPllLockDet) != 0;
-        IOLog ("M2582Gpu: %u: PLL0 runs already at %s rate, %s\n", fPhase,
-            sameRate ? "the expected" : "a DIFFERENT", locked ? "locked" : "NOT locked");
-        return sameRate && locked;
+        bool outputs = (user & kPllOutMask) == kPllOutMask;
+        bool evenTap = (user & kPllUserCtlVal) == kPllUserCtlVal;
+        IOLog ("M2582Gpu: %u: PLL0 runs already at %s rate, %s, outputs %s, even tap %s (user %08x)\n",
+            fPhase, sameRate ? "the expected" : "a DIFFERENT", locked ? "locked" : "NOT locked",
+            outputs ? "on" : "OFF", evenTap ? "on" : "OFF", user);
+        if (!sameRate || !locked) {
+            return false;
+        }
+        // A PLL that is locked but whose outputs or even tap are gated still gives the GMU no clock,
+        // and every check downstream would pass on a dead tap. Program the two missing bits.
+        if (!evenTap && !writeTracked (fGpucc, kPllUserCtl, user | kPllUserCtlVal)) {
+            return false;
+        }
+        if (!outputs &&
+            !writeTracked (fGpucc, kPllUserCtl, read32 (fGpucc, kPllUserCtl) | kPllOutMask)) {
+            return false;
+        }
+        return true;
     }
 
     if (!writeTracked (fGpucc, kPllL, kPllLValue) ||
@@ -545,25 +627,47 @@ M2582Gpu::reportGccGpucc (const char *when)
 // Two bits are candidates and neither has been measured on this board: gdsc.c reads the status
 // through gds_hw_ctrl (0x9094) while the reference implementation's own check used the GDSCR's power
 // bit (0x9080). The gate therefore wants *both*, because a false "powered" is the direction that walks
-// into a block whose register interface may not be clocked. `m2582-gpu-assume-cx=1` relaxes it to the
-// GDSCR bit alone for a boot where the 0x9094 bit is the thing being doubted, and says so loudly.
+// into a block whose register interface may not be clocked. The default gate is the GDSCR's own power
+// bit; `m2582-gpu-strict-cx=1` additionally demands 0x9094's, for a boot that is testing which of the
+// two is truthful.
 bool
 M2582Gpu::cXPowered (uint32_t *gdscr, uint32_t *status)
 {
     *gdscr = read32 (fGpucc, kCxGdscr);
     *status = read32 (fGpucc, kCxGdsHwCtrl);
-    bool gdscrOn = (*gdscr & kGdscPowerOn) != 0;
-    bool statusOn = (*status & kGdscPowerOn) != 0;
-    if (*gdscr & kGdscCollapse) {
-        // Someone is asking the domain down; touching anything below it is the one thing not to do.
+    // An unbacked read answers all ones, and all ones has the power bit set: refuse the two values that
+    // can only mean "this did not come from the block" rather than reading them as "powered".
+    if (*gdscr == 0xffffffffu || *gdscr == 0 || *status == 0xffffffffu) {
+        IOLog ("M2582Gpu: CX registers read %08x/%08x, which is not a state: treating CX as down\n",
+            *gdscr, *status);
         return false;
     }
-    if (fAssumeCx) {
-        IOLog ("M2582Gpu: assuming CX from the GDSCR alone (m2582-gpu-assume-cx=1): gdscr=%d "
-            "status=%d\n", gdscrOn ? 1 : 0, statusOn ? 1 : 0);
-        return gdscrOn;
+    bool gdscrOn = (*gdscr & kGdscPowerOn) != 0;
+    bool statusOn = (*status & kGdscPowerOn) != 0;
+
+    // The GDSCR's own power bit decides by default. It is the bit the reference port gates on
+    // (hakios_dada_gpu.c), and it is the only one left: gdsc.c reads this domain's status through
+    // gds_hw_ctrl (0x9094) and then says in as many words that "the status bit never comes good for
+    // this domain on this SoC", so requiring it would make the gate impossible to open on a domain that
+    // is genuinely powered. It is reported, not required; --strict-cx requires it for a boot whose
+    // purpose is to settle which of the two is truthful.
+    //
+    // SW_COLLAPSE is *this* master's request bit on a VOTABLE domain (gpucc-tuna.c's .flags), so it can
+    // read 1 while another master holds the domain up. It is logged, not treated as "down".
+    if (*gdscr & kGdscCollapse) {
+        // Someone asked this domain down. A VOTABLE GDSC can be held up by another master, but that
+        // master can also collapse it at any moment, so a snapshot of the power bit taken under this
+        // bit is not a state worth building a clock tree on.
+        IOLog ("M2582Gpu: CX SW_COLLAPSE is set: the domain is being asked down, refusing to build "
+            "under it\n");
+        return false;
     }
-    return gdscrOn && statusOn;
+    if (fStrictCx) {
+        IOLog ("M2582Gpu: strict CX (m2582-gpu-strict-cx=1): gdscr=%d status=%d -> %s\n",
+            gdscrOn ? 1 : 0, statusOn ? 1 : 0, (gdscrOn && statusOn) ? "powered" : "NOT powered");
+        return gdscrOn && statusOn;
+    }
+    return gdscrOn;
 }
 
 // The GMU and gxclkctl halves, which are only meaningful (and only safe to touch) once CX is up.
@@ -669,6 +773,9 @@ M2582Gpu::reportCmdDb (void)
 
 // Phase 1. The skip bits follow the reference: bit 1 leaves out the GCC block, the others stop the
 // phase *before* their step, so a step never runs without the one it depends on.
+// Phase 1. The skip bits stop the phase *before* their step, so a step never runs without the one it
+// depends on. The order below is Linux's (a6xx_gmu_resume): the hub clock source first, then the bus
+// clock whose parent it is, and only then any GMU register -- an enable bit proves a gate, not a clock.
 bool
 M2582Gpu::phasePower (uint32_t skip)
 {
@@ -679,21 +786,27 @@ M2582Gpu::phasePower (uint32_t skip)
         IOLog ("M2582Gpu: 1: skip mask %#x\n", skip);
     }
 
+    // Bit 1 is not "omit the GCC block and carry on": the hub source's parent is the GPU's GPLL0 tap,
+    // `GPU_CC_AHB_CLK` hangs off the hub divider, and the GMU's register interface hangs off that.
     if (skip & 1) {
-        IOLog ("M2582Gpu: 1: GCC block skipped: the GPU's GPLL0 taps stay as they are\n");
-    } else {
-        IOLog ("M2582Gpu: 1: GCC: the GPU's config AHB, GPLL0 taps and bus clocks\n");
-        IODelay (20000);   // let the line reach the console before the first write
-        uint32_t cfgAhb = read32 (fGcc, kGccGpuCfgAhbCbcr);
-        IOLog ("M2582Gpu: 1: gcc gpu_cfg_ahb was %08x\n", cfgAhb);
-        if (!clockOn (fGcc, kGccGpuCfgAhbCbcr, "gcc gpu_cfg_ahb", kHaltNoCheck, false) ||
-            // gpu_gpll0_cph is BRANCH_HALT_ENABLE: the halt bit *sets* when the clock runs.
-            !clockOn (fGcc, kGccGpuGpll0CphCbcr, "gcc gpu_gpll0_cph", kHaltSets, true) ||
-            !clockOn (fGcc, kGccGpuGpll0DivCphCbcr, "gcc gpu_gpll0_div_cph", kHaltSets, false) ||
-            !clockOn (fGcc, kGccGpuGemnocGfxCbcr, "gcc gpu_gemnoc_gfx", kHaltClears, false) ||
-            !clockOn (fGcc, kGccDdrssGpuAxiCbcr, "gcc ddrss_gpu_axi", kHaltNoCheck, false)) {
-            return false;
-        }
+        IOLog ("M2582Gpu: 1: GCC block skipped as asked, and the rest of the phase depends on it\n");
+        IOLog ("M2582Gpu: 1: (hub_clk_src <- gcc gpu_gpll0_cph <- GPU_CC_AHB_CLK <- the GMU's "
+            "registers): stopping before the CX check\n");
+        fStoppedEarly = true;
+        return true;
+    }
+
+    IOLog ("M2582Gpu: 1: GCC: the GPU's config AHB, GPLL0 taps and bus clocks\n");
+    IODelay (20000);
+    IOLog ("M2582Gpu: 1: gcc gpu_cfg_ahb was %08x\n", read32 (fGcc, kGccGpuCfgAhbCbcr));
+    if (!clockOn (fGcc, kGccGpuCfgAhbCbcr, "gcc gpu_cfg_ahb", kHaltNoCheck, false) ||
+        // gpu_gpll0_cph is BRANCH_HALT_ENABLE: the halt bit *sets* when the clock runs.
+        !clockOn (fGcc, kGccGpuGpll0CphCbcr, "gcc gpu_gpll0_cph", kHaltSets, true) ||
+        !clockOn (fGcc, kGccGpuGpll0DivCphCbcr, "gcc gpu_gpll0_div_cph", kHaltSets, false) ||
+        // gemnoc declares hwcg_reg/hwcg_bit, so its halt bit is hardware gating, not a halt.
+        !clockOn (fGcc, kGccGpuGemnocGfxCbcr, "gcc gpu_gemnoc_gfx", kHaltHwcg, false) ||
+        !clockOn (fGcc, kGccDdrssGpuAxiCbcr, "gcc ddrss_gpu_axi", kHaltNoCheck, false)) {
+        return false;
     }
 
     if (skip & 2) {
@@ -702,8 +815,7 @@ M2582Gpu::phasePower (uint32_t skip)
         return true;
     }
 
-    // The CX domain is not ours to switch: gdsc.c would need an cx.lvl vote first and XNU has no
-    // voter. So this is a check, not a request, and a negative answer ends the phase before any write.
+    // The CX domain is not ours to switch: gdsc.c would need an cx.lvl vote first and XNU has no voter.
     bool cxUp = cXPowered (&gdscr, &status);
     IOLog ("M2582Gpu: 1: CX GDSCR=%08x status=%08x -> %s\n", gdscr, status,
         cxUp ? "powered" : "NOT powered");
@@ -714,9 +826,16 @@ M2582Gpu::phasePower (uint32_t skip)
         return false;
     }
 
-    // GPU_CC_AHB_CLK is the access clock of this whole block: the board's own GMU node names it as the
-    // GMU's "ahb", and Linux enables it (a6xx_gmu_resume's bulk clocks) before any GMU register is
-    // read. So it goes on *before* anything in the GPU's windows is sampled, not after.
+    // The hub clock source, before the bus clock that divides from it. Its parent is GCC's GPLL0 tap,
+    // which is already running, so nothing here waits for PLL0.
+    IOLog ("M2582Gpu: 1: hub clock from GPLL0\n");
+    IODelay (20000);
+    if (!rcgSet (kHubRcgr, kRcgHubCfg, "hub_clk_src")) {
+        return false;
+    }
+
+    // GPU_CC_AHB_CLK is the access clock of the whole block: the board's GMU node names it as the GMU's
+    // "ahb", and Linux enables its clock list before the first GMU register access.
     if (!clockOn (fGpucc, kGpuccAhb, "ahb", kHaltNoCheck, false)) {
         return false;
     }
@@ -725,24 +844,24 @@ M2582Gpu::phasePower (uint32_t skip)
             read32 (fGpucc, kGpuccAhb));
         return false;
     }
+    // From here the GMU and gxclkctl windows may be sampled, and only from here.
+    fGmuReadable = true;
 
     reportGpuBlock ("1: before");
 
     // GX belongs to the GMU firmware: the OS only votes its rail (gdsc_gx_do_nothing_enable), so a
     // powered GX means someone else is driving the core and this phase must not start under it. The
-    // GX completion bit is one of the two gdsc.c calls unreliable on this SoC, so a second, independent
-    // symptom is checked too: a GMU clock branch that is already enabled and already sourced from PLL0
-    // means something else owns this PLL.
+    // GX completion bit is one gdsc.c calls unreliable on this SoC, so the GX-side branch that a live
+    // owner would hold (gpu_cc_gx_gmu_clk) is checked as a second, independent symptom.
     uint32_t gx = read32 (fGxClk, kGxGdscr);
     uint32_t gxCfg = read32 (fGxClk, kGxCfgGdscr);
-    uint32_t gmuBranch = read32 (fGpucc, kGpuccCxGmu);
-    uint32_t gmuSource = (read32 (fGpucc, kGmuRcgr + 4) >> 8) & 0x7u;
-    bool gmuOwned = ((gmuBranch & kCbcrEnable) != 0) && (gmuSource == 2 || gmuSource == 3);
-    if ((gx & kGdscPowerOn) || (gxCfg & kGdscPowerUpDone) || gmuOwned) {
-        IOLog ("M2582Gpu: 1: THE 3D CORE HAS POWER ALREADY (gdscr %08x cfg %08x): not starting over "
-            "it\n", gx, gxCfg);
-        IOLog ("M2582Gpu: 1: gx gdscr=%08x cfg=%08x, cx_gmu=%08x, gmu_clk_src=%08x (source %u)\n", gx,
-            gxCfg, gmuBranch, read32 (fGpucc, kGmuRcgr + 4), gmuSource);
+    uint32_t gxGmu = read32 (fGpucc, kGpuccGxGmu);
+    if ((gx & kGdscPowerOn) || (gxCfg & kGdscPowerUpDone) ||
+        (((gxGmu & kCbcrEnable) != 0) && ((gxGmu & kCbcrOff) == 0))) {
+        IOLog ("M2582Gpu: 1: THE 3D CORE LOOKS OWNED BY SOMEONE ELSE (gx gdscr %08x cfg %08x "
+            "gx_gmu %08x): not starting over it\n", gx, gxCfg, gxGmu);
+        IOLog ("M2582Gpu: 1: cx_gmu=%08x gmu_clk_src=%08x\n", read32 (fGpucc, kGpuccCxGmu),
+            read32 (fGpucc, kGmuRcgr + 4));
         return false;
     }
     // The canary the board's own device tree names for a missing GX rail vote: with no rail,
@@ -762,33 +881,24 @@ M2582Gpu::phasePower (uint32_t skip)
         return false;
     }
 
-    // With the GCC block left out, the hub source's parent (GPLL0's tap) is not running, so programming
-    // the hub divider would only produce a promise the hardware cannot keep.
     if (skip & 8) {
-        IOLog ("M2582Gpu: 1: stopping before the clock sources as asked\n");
+        IOLog ("M2582Gpu: 1: stopping before the GMU clock source as asked\n");
         fStoppedEarly = true;
         return true;
     }
-    if (skip & 1) {
-        IOLog ("M2582Gpu: 1: stopping before the clock sources: their parents were skipped\n");
-        fStoppedEarly = true;
-        return true;
-    }
-    IOLog ("M2582Gpu: 1: GMU clock from PLL0's even tap, hub clock from GPLL0\n");
+    IOLog ("M2582Gpu: 1: GMU clock from PLL0's even tap\n");
     IODelay (20000);
-    if (!rcgSet (kGmuRcgr, kRcgGmuCfg, "gmu_clk_src") ||
-        !rcgSet (kHubRcgr, kRcgHubCfg, "hub_clk_src")) {
+    if (!rcgSet (kGmuRcgr, kRcgGmuCfg, "gmu_clk_src")) {
         return false;
     }
 
     if (skip & 16) {
-        IOLog ("M2582Gpu: 1: stopping before the GPUCC clocks as asked\n");
+        IOLog ("M2582Gpu: 1: stopping before the rest of the GPUCC clocks as asked\n");
         fStoppedEarly = true;
         return true;
     }
-    IOLog ("M2582Gpu: 1: GPUCC clocks (the set the board's GMU node declares)\n");
+    IOLog ("M2582Gpu: 1: the rest of the GPUCC clocks (the set the board's GMU node declares)\n");
     IODelay (20000);
-    // ahb was enabled before the GMU was read; the rest of the set follows here.
     if (!clockOn (fGpucc, kGpuccCxo, "cxo", kHaltClears, true) ||
         !clockOn (fGpucc, kGpuccHubCxInt, "hub_cx_int", kHaltClears, true) ||
         !clockOn (fGpucc, kGpuccCxGmu, "cx_gmu", kHaltClears, true) ||
@@ -800,33 +910,39 @@ M2582Gpu::phasePower (uint32_t skip)
 
     // The always-on counter is a liveness check of the GMU's always-on domain, not of the 500 MHz
     // source this phase sets up: it is clocked by bi_tcxo, so a dead gmu_clk_src would leave it ticking.
-    // What proves the source is the branch check above (cx_gmu must report running) plus the RCG
-    // read-back below; the counter only says the domain is alive and on the rate it claims.
     uint32_t before = read32 (fGmu, kGmuAlwaysOnLo);
     IODelay (kCounterWindowUs);
     uint32_t after = read32 (fGmu, kGmuAlwaysOnLo);
-    IOLog ("M2582Gpu: 1: GMU crystal counter %u -> %u (%u ticks in %u us, %u expected)\n", before,
-        after, after - before, kCounterWindowUs, kCounterExpected);
-    if (after == before) {
+    uint32_t ticks = after - before;
+    IOLog ("M2582Gpu: 1: GMU crystal counter %u -> %u (%u ticks in %u us, %u a 19.2 MHz crystal "
+        "implies)\n", before, after, ticks, kCounterWindowUs, kCounterExpected);
+    if (ticks == 0) {
         IOLog ("M2582Gpu: 1: the counter did not move: the GMU's always-on domain has no clock\n");
         return false;
     }
-    uint32_t ticks = after - before;
-    if (ticks + kCounterExpected / 10 < kCounterExpected || ticks > kCounterExpected + kCounterExpected / 10) {
-        IOLog ("M2582Gpu: 1: %u ticks is not within 10%% of the %u bi_tcxo would give\n", ticks,
+    if (ticks + kCounterExpected / 10 < kCounterExpected ||
+        ticks > kCounterExpected + kCounterExpected / 10) {
+        // Reported, not fatal: 19.2 MHz is this board's timebase rather than something this driver
+        // measured, and the source checks below are what decide the phase.
+        IOLog ("M2582Gpu: 1: %u ticks is outside 10%% of the %u such a crystal implies\n", ticks,
             kCounterExpected);
-        return false;
     }
-    // The two clock sources were written above; read them back so the log carries what the hardware
-    // actually latched rather than what was asked for.
+
+    // What actually decides the phase: the branch that consumes PLL0 reports running (it is `must`),
+    // PLL0 is locked, and both clock sources read back as programmed. The last one is a write echo --
+    // it proves the mux and divider latched, not that the muxed parent toggles -- so it is stated as
+    // exactly that and the two GMU bus clocks, which cannot be observed, are not claimed.
     uint32_t gmuCfg = read32 (fGpucc, kGmuRcgr + 4);
     uint32_t hubCfg = read32 (fGpucc, kHubRcgr + 4);
     bool sources = ((gmuCfg & kRcgCfgMask) == kRcgGmuCfg) && ((hubCfg & kRcgCfgMask) == kRcgHubCfg);
-    IOLog ("M2582Gpu: 1: clock sources read back gmu=%08x hub=%08x -> %s\n", gmuCfg, hubCfg,
+    IOLog ("M2582Gpu: 1: clock sources latched gmu=%08x hub=%08x -> %s (a register echo, not a "
+        "measurement of the parent)\n", gmuCfg, hubCfg,
         sources ? "as programmed" : "NOT as programmed");
+    IOLog ("M2582Gpu: 1: gcc ddrss_gpu_axi=%08x and gemnoc=%08x are not observable here "
+        "(BRANCH_HALT_SKIP and hardware-gated); phase 1 does not claim them\n",
+        read32 (fGcc, kGccDdrssGpuAxiCbcr), read32 (fGcc, kGccGpuGemnocGfxCbcr));
     return sources;
 }
-
 bool
 M2582Gpu::start (IOService *provider)
 {
@@ -834,7 +950,8 @@ M2582Gpu::start (IOService *provider)
     uint32_t skip = 0;
     unsigned cmddb = 1;
     unsigned force = 0;
-    unsigned assumeCx = 0;
+    unsigned strictCx = 0;
+    unsigned keep = 0;
     unsigned long long gcc = 0, gpucc = 0, gmu = 0, gxclk = 0, cmddbBase = 0;
 
     // Default off: no argument, no MMIO at all.
@@ -861,8 +978,20 @@ M2582Gpu::start (IOService *provider)
     (void) PE_parse_boot_argn ("m2582-gpu-cmddb-base", &cmddbBase, sizeof (cmddbBase));
     (void) PE_parse_boot_argn ("m2582-gpu-skip", &skip, sizeof (skip));
     (void) PE_parse_boot_argn ("m2582-gpu-force-base", &force, sizeof (force));
-    (void) PE_parse_boot_argn ("m2582-gpu-assume-cx", &assumeCx, sizeof (assumeCx));
-    fAssumeCx = assumeCx != 0;
+    (void) PE_parse_boot_argn ("m2582-gpu-strict-cx", &strictCx, sizeof (strictCx));
+    fStrictCx = strictCx != 0;
+    (void) PE_parse_boot_argn ("m2582-gpu-keep", &keep, sizeof (keep));
+    fKeep = keep != 0;
+
+    // The flags are range-checked too, for the same reason as the phase: `m2582-gpu-cmddb=off` parses
+    // as the string "off" (0x66666f), which would leave the scan ON while reading like a request to
+    // turn it off. Only the exact values below are accepted.
+    if (cmddb > 1 || force > 1 || strictCx > 1 || keep > 1 || (skip & ~0x1fu) != 0) {
+        IOLog ("M2582Gpu: m2582-gpu-cmddb=%u force-base=%u strict-cx=%u skip=%#x; cmddb/force/strict "
+            "take 0 or 1 and skip takes the low five bits only. Doing nothing\n", cmddb, force,
+            strictCx, skip);
+        return false;
+    }
 
     if (gcc == 0) {
         gcc = kGccBase;
@@ -900,9 +1029,27 @@ M2582Gpu::start (IOService *provider)
         return false;
     }
 
+    // GPUCC is read on both paths, and gcc_gpu_cfg_ahb_clk is the interface clock that makes those
+    // reads legal -- gcc-tuna.c forces this same bit on at probe for that reason. It is the one write
+    // the read-only mode makes, it is made before the first GPUCC access, and it is what the log
+    // reports so the value is not mistaken for the bootloader's.
+    uint32_t cfgAhbBefore = read32 (fGcc, kGccGpuCfgAhbCbcr);
+    (void) writeTracked (fGcc, kGccGpuCfgAhbCbcr, cfgAhbBefore | kCbcrEnable);
+    IODelay (10);
+    IOLog ("M2582Gpu: gcc gpu_cfg_ahb %08x -> %08x (the interface clock GPUCC is read through)\n",
+        cfgAhbBefore, read32 (fGcc, kGccGpuCfgAhbCbcr));
+
     reportGccGpucc ("before");
-    if (cmddb != 0 && mapWindow (fCmdDb, "cmd_db", cmddbBase, kCmdDbBytes)) {
-        reportCmdDb ();
+    if (cmddb == 0) {
+        IOLog ("M2582Gpu: command DB scan disabled (m2582-gpu-cmddb=0); no rail data reported\n");
+    } else {
+        if (mapWindow (fCmdDb, "cmd_db", cmddbBase, kCmdDbBytes)) {
+            reportCmdDb ();
+        } else {
+            // Silence here would read as "the command DB has no rails", which is a different finding.
+            IOLog ("M2582Gpu: could not map the command DB at %llx; no rail data reported\n",
+                cmddbBase);
+        }
     }
 
     // The read-only mode stops here on purpose. It has sampled GCC, GPUCC and the command DB, all of
@@ -926,12 +1073,28 @@ M2582Gpu::start (IOService *provider)
 
     bool ok = phasePower (skip);
     if (ok) {
-        reportGpuBlock ("after");
+        // Only if this run actually made the GMU's register interface reachable: a phase that stopped
+        // at a requested skip has not, and reading those four registers would be the exact access the
+        // CX gate exists to prevent.
+        if (fGmuReadable) {
+            reportGpuBlock ("after");
+        }
         if (fStoppedEarly) {
-            IOLog ("M2582Gpu: phase 1 stopped at the requested step; what it lit stays lit until a "
-                "reboot\n");
+            IOLog ("M2582Gpu: phase 1 stopped at the requested step\n");
         } else {
-            IOLog ("M2582Gpu: phase 1 done; everything it lit stays lit until a reboot\n");
+            IOLog ("M2582Gpu: phase 1 verified: the clock tree could be lit and the GMU's domain is "
+                "alive\n");
+        }
+        // Nothing in XNU owns these clocks, and a lit PLL0 makes Linux's own gpucc probe skip its
+        // configuration (clk_lucid_ole_pll_configure returns early when the PLL is already enabled).
+        // So the default is to hand the block back exactly as it was found; m2582-gpu-keep=1 is for
+        // when the next phase is being developed in the same boot.
+        if (!fKeep) {
+            unwind ();
+            IOLog ("M2582Gpu: phase 1 left the block as it found it (m2582-gpu-keep=1 keeps it)\n");
+        } else {
+            IOLog ("M2582Gpu: phase 1 kept what it lit (m2582-gpu-keep=1); only a power cycle is "
+                "known to clear it\n");
         }
     } else {
         unwind ();

@@ -74,6 +74,16 @@ def main():
     staged.mkdir(parents=True, exist_ok=True)
     output = staged / 'M2582Gpu.o'
     command = build.compile_command(compile_record, source, output, ['-I', str(source.parent)], [])
+    if sys.platform == 'linux':
+        # Linux's XNU toolchain injects its own Darwin deployment target, which collides with the OS
+        # profile minimum copied from the compile record (the same clash build-m2582-source-storage.py
+        # works around). XNU's own OSDefineMetaClassAndStructors expansion also trips
+        # -Wmissing-designated-field-initializers, which Apple's clang does not enable; both are
+        # toolchain differences rather than anything this file can fix, so only those two are excused
+        # and -Werror stays on for everything else.
+        command = [arg for arg in command
+                   if not arg.startswith(('-mios-version-min=', '-miphoneos-version-min='))]
+        command.append('-Wno-missing-designated-field-initializers')
     result = subprocess.run(command, cwd=compile_record['directory'], text=True,
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     if result.returncode:
