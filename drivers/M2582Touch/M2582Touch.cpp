@@ -70,12 +70,21 @@ static const uint32_t kGccSe4Vote = 0x52008;
 static const uint32_t kGccSe4Halt = 0x183cc;
 static const uint32_t kGccSe4VoteBit = 1u << 26;
 static const uint32_t kGccHaltBit = 1u << 31;
+static const uint32_t kGccNocFsmMask = 0x70000000u;   // CBCR_NOC_FSM_STATUS, GENMASK(30,28)
+static const uint32_t kGccNocFsmOn = 0x20000000u;     // FSM_STATUS_ON
+static const uint32_t kGccGpll0Cbcr = 0x52020;        // gcc_gpll0's own enable (bit 0)
 static const uint32_t kGccRcgUpdate = 1u << 0;
+static const uint32_t kGccRcgRootEnable = 1u << 1;
+static const uint32_t kGccRcgRootOff = 1u << 31;
 static const uint32_t kGccRcgCfgMask = 0x371fu | (1u << 20);  // source, divider, mode, hw_clk_ctrl
 static const uint32_t kGccSe4Cfg = (1u << 8) | 11u | (1u << 20);  // source 1 (GPLL0 main), /6, hw ctrl
 
 static const uint64_t kTlmmBase = 0xf000000;
-static const uint32_t kTlmmBytes = 0x14000;                 // covers gpio 19's control register
+static const uint32_t kTlmmBytes = 0x114004;                // through gpio 19's control register
+// pinctrl-tuna.c: ctl_reg = REG_BASE + REG_SIZE * id with REG_BASE 0x100000 -- unlike sm8750/sm8650,
+// which start at zero. Omitting REG_BASE writes a megabyte below every pin's control register, and the
+// read-back below would happily confirm the wrong word.
+static const uint32_t kTlmmRegBase = 0x100000;
 static const uint32_t kTlmmCtlStride = 0x1000;
 static const uint32_t kTlmmMuxShift = 2;
 static const uint32_t kTlmmMuxMask = 0xfu << kTlmmMuxShift;
@@ -272,9 +281,22 @@ M2582Touch::seBringUp (void)
     uint32_t cfgBefore = *(volatile uint32_t *) (gcc + kGccSe4Rcgr + 4);
     uint32_t cmdBefore = *(volatile uint32_t *) (gcc + kGccSe4Rcgr);
     IOLog ("M2582Touch: se4 rcg was cmd=%08x cfg=%08x\n", cmdBefore, cfgBefore);
-    *(volatile uint32_t *) (gcc + kGccSe4Rcgr) = cmdBefore | kGccRcgUpdate;
-    *(volatile uint32_t *) (gcc + kGccSe4Rcgr + 4) =
-        (cfgBefore & ~kGccRcgCfgMask) | kGccSe4Cfg;
+    // clk_rcg2_configure()'s order: force the root on (the downstream branch is still gated), wait for
+    // it, write the config, then pulse the update. Pulsing first -- which an earlier version did --
+    // latches the bootloader's word and leaves this one in the shadow.
+    *(volatile uint32_t *) (gcc + kGccSe4Rcgr) = cmdBefore | kGccRcgRootEnable;
+    __asm__ volatile ("dsb sy" : : : "memory");
+    bool rootOn = false;
+    for (unsigned i = 0; i < 500; i++) {
+        if ((*(volatile uint32_t *) (gcc + kGccSe4Rcgr) & kGccRcgRootOff) == 0) {
+            rootOn = true;
+            break;
+        }
+        IODelay (1);
+    }
+    *(volatile uint32_t *) (gcc + kGccSe4Rcgr + 4) = (cfgBefore & ~kGccRcgCfgMask) | kGccSe4Cfg;
+    *(volatile uint32_t *) (gcc + kGccSe4Rcgr) =
+        *(volatile uint32_t *) (gcc + kGccSe4Rcgr) | kGccRcgRootEnable | kGccRcgUpdate;
     __asm__ volatile ("dsb sy" : : : "memory");
     bool latched = false;
     for (unsigned i = 0; i < 5000; i++) {
@@ -283,6 +305,14 @@ M2582Touch::seBringUp (void)
             break;
         }
         IODelay (1);
+    }
+    *(volatile uint32_t *) (gcc + kGccSe4Rcgr) =
+        *(volatile uint32_t *) (gcc + kGccSe4Rcgr) & ~kGccRcgRootEnable;
+    __asm__ volatile ("dsb sy" : : : "memory");
+    if (!rootOn || !latched) {
+        IOLog ("M2582Touch: se4 rcg did not take the new divider (root %s, latch %s)\n",
+            rootOn ? "on" : "never came on", latched ? "ok" : "timed out");
+        return false;
     }
     IOLog ("M2582Touch: se4 rcg now cmd=%08x cfg=%08x (%s)\n",
         *(volatile uint32_t *) (gcc + kGccSe4Rcgr),
@@ -300,7 +330,8 @@ M2582Touch::seBringUp (void)
         IOLog ("M2582Touch: cannot map TLMM; pins are whatever the firmware set\n");
     } else {
         for (uint32_t pin = kSe4FirstPin; pin < kSe4FirstPin + kSe4Pins; pin++) {
-            volatile uint32_t *ctl = (volatile uint32_t *) (tlmm + kTlmmCtlStride * pin);
+            volatile uint32_t *ctl =
+                (volatile uint32_t *) (tlmm + kTlmmRegBase + kTlmmCtlStride * pin);
             uint32_t before = *ctl;
             *ctl = (before & ~kTlmmMuxMask) | (kTlmmSe4Mux << kTlmmMuxShift);
             __asm__ volatile ("dsb sy" : : : "memory");
@@ -310,9 +341,15 @@ M2582Touch::seBringUp (void)
     }
 
     // The clock is only real once the halt bit clears; that read is the gate for everything after.
+    // clk_branch2_check_halt accepts either the halt bit clearing or the NoC FSM reporting ON, so a
+    // branch that came up the second way is not called dead here.
+    uint32_t gpll0 = *(volatile uint32_t *) (gcc + kGccGpll0Cbcr);
+    IOLog ("M2582Touch: gcc gpll0 %08x (%s); the 100 MHz divider assumes it runs at 600 MHz\n", gpll0,
+        (gpll0 & 1u) ? "on" : "OFF");
     bool running = false;
     for (unsigned i = 0; i < 2000; i++) {
-        if ((*(volatile uint32_t *) (gcc + kGccSe4Halt) & kGccHaltBit) == 0) {
+        uint32_t value = *(volatile uint32_t *) (gcc + kGccSe4Halt);
+        if ((value & kGccHaltBit) == 0 || (value & kGccNocFsmMask) == kGccNocFsmOn) {
             running = true;
             break;
         }

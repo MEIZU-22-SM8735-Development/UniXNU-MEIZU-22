@@ -644,39 +644,6 @@ M2582Gpu::pll0On (void)
         IOLog ("M2582Gpu: %u: PLL0 is in FSM/vote mode (user %08x); not reprogramming it\n", fPhase, user);
         return false;
     }
-    // This SoC's PLL0 is handed over with PCAL_NOT_DONE set (measured: mode 0x00000100), which is the
-    // cold-PLL case. Linux does not refuse it: _alpha_pll_lucid_evo_prepare() runs one enable/disable
-    // cycle to let the hardware calibrate and only then programs the rate. Do the same, and say so,
-    // because the difference between "calibrated" and "skipped" is invisible in the later logs.
-    if (mode & kPllPcalNotDone) {
-        IOLog ("M2582Gpu: %u: PLL0 needs calibration (mode %08x); running the prepare cycle\n", fPhase,
-            mode);
-        if (!writeTracked (fGpucc, kPllMode, read32 (fGpucc, kPllMode) | kPllResetN) ||
-            !writeTracked (fGpucc, kPllOpmode, kPllRun) ||
-            !waitBits (fGpucc, kPllMode, kPllLockDet, kPllLockDet, 1500)) {
-            IOLog ("M2582Gpu: %u: PLL0 did not lock during calibration (mode %08x opmode %08x)\n",
-                fPhase, read32 (fGpucc, kPllMode), read32 (fGpucc, kPllOpmode));
-            return false;
-        }
-        if (!writeTracked (fGpucc, kPllUserCtl, read32 (fGpucc, kPllUserCtl) | kPllOutMask) ||
-            !writeTracked (fGpucc, kPllMode, read32 (fGpucc, kPllMode) | kPllOutCtrl)) {
-            return false;
-        }
-        // ... and back down, which is what leaves the calibration value latched.
-        if (!writeTracked (fGpucc, kPllMode, read32 (fGpucc, kPllMode) & ~kPllOutCtrl) ||
-            !writeTracked (fGpucc, kPllUserCtl, read32 (fGpucc, kPllUserCtl) & ~kPllOutMask) ||
-            !writeTracked (fGpucc, kPllOpmode, kPllStandby) ||
-            !writeTracked (fGpucc, kPllMode, read32 (fGpucc, kPllMode) & ~kPllResetN)) {
-            return false;
-        }
-        mode = read32 (fGpucc, kPllMode);
-        IOLog ("M2582Gpu: %u: after the calibration cycle mode=%08x (%s)\n", fPhase, mode,
-            (mode & kPllPcalNotDone) ? "still not calibrated" : "calibrated");
-        if (mode & kPllPcalNotDone) {
-            return false;
-        }
-    }
-
     // Recompute the frequency. l = 52 + 0x1555/65536 = 52.0833 * 19.2 MHz = 1000 MHz; a PLL the
     // bootloader left at another rate would silently give the GMU the wrong clock.
     // L carries two calibration fields in bits 16..31 that a bootloader-programmed PLL may have
@@ -729,6 +696,42 @@ M2582Gpu::pll0On (void)
         !writeTracked (fGpucc, kPllTestCtlU1, kPllTestCtlU1Val) ||
         !writeTracked (fGpucc, kPllTestCtlU2, kPllTestCtlU2Val)) {
         return false;
+    }
+
+    // This SoC's PLL0 is handed over with PCAL_NOT_DONE set (measured: mode 0x00000100), which is the
+    // cold-PLL case. Linux does not refuse it: _alpha_pll_lucid_evo_prepare() runs one enable/disable
+    // cycle to let the hardware calibrate and only then programs the rate. Do the same, and say so,
+    // because the difference between "calibrated" and "skipped" is invisible in the later logs.
+    mode = read32 (fGpucc, kPllMode);
+    if (mode & kPllPcalNotDone) {
+        IOLog ("M2582Gpu: %u: PLL0 needs calibration (mode %08x after programming); running the prepare "
+            "cycle\n", fPhase, mode);
+        if (!writeTracked (fGpucc, kPllMode, read32 (fGpucc, kPllMode) | kPllResetN) ||
+            !writeTracked (fGpucc, kPllOpmode, kPllRun) ||
+            !waitBits (fGpucc, kPllMode, kPllLockDet, kPllLockDet, 1500)) {
+            IOLog ("M2582Gpu: %u: PLL0 did not lock during calibration (mode %08x opmode %08x)\n",
+                fPhase, read32 (fGpucc, kPllMode), read32 (fGpucc, kPllOpmode));
+            return false;
+        }
+        if (!writeTracked (fGpucc, kPllUserCtl, read32 (fGpucc, kPllUserCtl) | kPllOutMask) ||
+            !writeTracked (fGpucc, kPllMode, read32 (fGpucc, kPllMode) | kPllOutCtrl)) {
+            return false;
+        }
+        // ... and back down, which is what leaves the calibration value latched. Reset is NOT
+        // re-asserted: the evo prepare this PLL uses runs the non-reset disable, and re-arming the
+        // reset domain is what would throw the calibration away and fail the phase one line later.
+        if (!writeTracked (fGpucc, kPllMode, read32 (fGpucc, kPllMode) & ~kPllOutCtrl) ||
+            !writeTracked (fGpucc, kPllUserCtl, read32 (fGpucc, kPllUserCtl) & ~kPllOutMask) ||
+            !writeTracked (fGpucc, kPllOpmode, kPllStandby) ||
+            !writeTracked (fGpucc, kPllOpmode, kPllStandby)) {
+            return false;
+        }
+        mode = read32 (fGpucc, kPllMode);
+        IOLog ("M2582Gpu: %u: after the calibration cycle mode=%08x (%s)\n", fPhase, mode,
+            (mode & kPllPcalNotDone) ? "still not calibrated" : "calibrated");
+        if (mode & kPllPcalNotDone) {
+            return false;
+        }
     }
 
     if (!writeTracked (fGpucc, kPllMode, read32 (fGpucc, kPllMode) & ~kPllOutCtrl) ||
@@ -1326,19 +1329,21 @@ M2582Gpu::restoreCx (void)
 {
     if (fVotedMxc && fMxcLevelAddr != 0) {
         IOLog ("M2582Gpu: releasing the mxc.lvl vote (was corner %u, now 0)\n", fMxcVoteCorner);
-        if (!rscVote (fMxcLevelAddr, 0, "mxc.lvl release")) {
+        if (rscVote (fMxcLevelAddr, 0, "mxc.lvl release")) {
+            fVotedMxc = false;
+        } else {
             IOLog ("M2582Gpu: the mxc.lvl release was refused; the GX rail stays voted\n");
         }
-        fVotedMxc = false;
     }
     if (!fVotedCx || fCxLevelAddr == 0) {
         return;
     }
     IOLog ("M2582Gpu: releasing the cx.lvl vote (was %#x, now 0: no vote)\n", fCxVoteLevel);
-    if (!rscVote (fCxLevelAddr, 0, "cx.lvl release")) {
+    if (rscVote (fCxLevelAddr, 0, "cx.lvl release")) {
+        fVotedCx = false;
+    } else {
         IOLog ("M2582Gpu: the cx.lvl release was refused; the rail stays voted at %#x\n", fCxVoteLevel);
     }
-    fVotedCx = false;
 }
 
 bool
@@ -1526,6 +1531,7 @@ M2582Gpu::start (IOService *provider)
         // The one write this mode makes was the interface clock; put it back so "read-only" means what
         // it says. The value it reads back is printed rather than assumed.
         unwind ();
+        restoreCx ();
         IOLog ("M2582Gpu: read-only: gpu_cfg_ahb reads %08x after the restore\n",
             read32 (fGcc, kGccGpuCfgAhbCbcr));
         return false;
@@ -1533,6 +1539,8 @@ M2582Gpu::start (IOService *provider)
 
     if (!gmuOk || !gxOk) {
         IOLog ("M2582Gpu: the GMU and gxclkctl windows are required for a phase; stopping\n");
+        unwind ();
+        restoreCx ();
         return false;
     }
 
