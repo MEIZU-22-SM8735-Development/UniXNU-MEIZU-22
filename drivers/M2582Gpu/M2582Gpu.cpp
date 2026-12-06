@@ -294,6 +294,26 @@ cleanCache (const void *ptr, uint32_t bytes)
     __asm__ volatile ("dsb sy" : : : "memory");
 }
 
+// bzero() cannot be used on an uncached block. The kernel's bzero issues `dc zva`, which is only
+// defined on cacheable Normal memory; for a kIOMapInhibitCache block this core raises an alignment
+// fault (ESR 0x96000061, far = the zva operand) instead of zeroing. The phase-2 measurement died
+// exactly there: pc = _bzero+0x48, the `dc zva` itself, called from phaseGmuBoot while clearing the
+// 16 KiB ITCM block. Store through a volatile pointer instead -- the same access shape the firmware
+// load already uses -- so the loop cannot be turned back into a bulk memset.
+static void
+zeroBlock (void *ptr, uint32_t bytes)
+{
+    volatile uint32_t *words = (volatile uint32_t *) ptr;
+    volatile uint8_t *bytesPtr = (volatile uint8_t *) ptr;
+    uint32_t wordCount = bytes >> 2;
+    for (uint32_t i = 0; i < wordCount; ++i) {
+        words[i] = 0;
+    }
+    for (uint32_t i = wordCount << 2; i < bytes; ++i) {
+        bytesPtr[i] = 0;
+    }
+}
+
 static voidpf
 addonZalloc (voidpf /*opaque*/, uInt items, uInt size)
 {
@@ -1858,7 +1878,7 @@ M2582Gpu::spaceMapPage (uint32_t iova, uint64_t phys)
             d->release ();
             return -1;
         }
-        bzero (v, 4096);
+        zeroBlock (v, 4096);
         unsigned idx = fPtCount++;
         fPt[idx] = { d, v, p, true };
         return (int) idx;
@@ -1934,7 +1954,9 @@ M2582Gpu::allocGpuBlock (GpuBlock &blk, uint32_t iova, uint32_t bytes, bool unca
         d->release ();
         return false;
     }
-    bzero (v, aligned);
+    IOLog ("M2582Gpu: %u: block iova=%#x bytes=%u uncached=%d\n", fPhase, iova, aligned,
+        uncached ? 1 : 0);
+    zeroBlock (v, aligned);
     if (!uncached) {
         cleanCache (v, aligned);
     } else {
