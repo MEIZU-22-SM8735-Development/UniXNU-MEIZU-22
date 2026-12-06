@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
 """
-Build libM2582Gpu.a for the Meizu 22 (the read-only Adreno 825 probe).
+Build libM2582Gpu.a for the Meizu 22 (the Adreno 825 power-up module).
 
-The module writes nothing: it maps the GPUCC, GMU and GPU windows and reports what it finds, so a
-single boot produces the three facts the 22-step power-up sequence needs (docs/FEATURES.md §4) that
-cannot be obtained offline.
+The module maps the GPUCC, GCC and GPU windows and reports the state it finds there; with
+`m2582-gpu=1` it then runs phase 1 of the bring-up (GCC's GPU branches, the CX power request, PLL0,
+the GMU and hub clock sources, the GPUCC branches), and stops at the first step that fails.
+`m2582-gpu=0` keeps it read-only. Register offsets and their provenance are in the source; the
+sequence is hakios' redwood_adreno.c, which is what the same generation uses without Linux.
 
 Staging: build/m2582-gpu/libM2582Gpu.a. The KernelConfigTables entry that lets IOKit match it is
-behind XNU_M2582_GPU, which this board's defconfig does not define, and start() needs
-m2582-gpu-probe=N plus the window addresses on the command line: an image that ships the archive
-still behaves exactly like one that does not.
+behind XNU_M2582_GPU, and the archive only reaches the link line through
+CONFIG_XNU_EXTRA_LD_ARCHIVES: a boot with neither of those behaves exactly like one without the
+module, and without the m2582-gpu argument start() returns before it touches any window.
 """
 import argparse
 import importlib.util

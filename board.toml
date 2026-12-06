@@ -98,9 +98,10 @@ archives = [
   # So the default image has neither the symbols nor the table entry; start() would still need
   # m2582-handoff=1. Enable recipe: docs/FEATURES.md §3.0 + §3.1.
   "build-m2582-handoff.py",
-  # The read-only Adreno 825 probe (drivers/M2582Gpu): it writes no register and exists to collect
-  # the three facts the power-up sequence still needs. Same dormancy: the KernelConfigTables entry
-  # is behind XNU_M2582_GPU and start() needs m2582-gpu-probe=N plus the window addresses.
+  # The Adreno 825 power-up module (drivers/M2582Gpu). Read-only unless `m2582-gpu=1` asks for phase
+  # 1, and this list only *builds* it: it reaches the link line through CONFIG_XNU_EXTRA_LD_ARCHIVES
+  # (see configs/m2582_defconfig) while the KernelConfigTables entry stays behind XNU_M2582_GPU, which
+  # that defconfig now defines alongside the force_load.
   "build-m2582-gpu.py",
 ]
 
