@@ -72,7 +72,11 @@ fi
 # tree's scripts/ directory -- the only pre-build location a defconfig can name, exactly as the USB
 # console's public header is handled above. This is a copy of Apple's source, so it is never written
 # back into the device repository and never linked: the bridge links against the kernel's IOHIDFamily.
-hid_feed=$(ls -d "$CORE"/out/feeds/IOHIDFamily-*/IOHIDFamily 2>/dev/null | head -n 1)
+# `set -euo pipefail` is on, so an unmatched glob must not abort the install: collect first, then test.
+hid_feed=
+for candidate in "$CORE"/out/feeds/IOHIDFamily-*/IOHIDFamily; do
+  [ -d "$candidate" ] && { hid_feed=$candidate; break; }
+done
 if [ -n "$hid_feed" ] && [ -f "$hid_feed/IOHIDDevice.h" ]; then
   mkdir -p "$CORE/scripts/m2582-hid"
   rm -rf "$CORE/scripts/m2582-hid/include"
