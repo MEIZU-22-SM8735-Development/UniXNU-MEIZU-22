@@ -295,6 +295,21 @@ mmioStore32 (volatile uint8_t *base, uint32_t off, uint32_t val)
     __asm__ volatile ("str %w0, [%1]" : : "r"(val), "r"(base + off) : "memory");
 }
 
+// arm-smmu.c:1735-1748 arm_smmu_id_size_to_bits: IDR2 encodes an address size class, not a width.
+static uint32_t
+smmuIdSizeToBits (uint32_t code)
+{
+    switch (code) {
+    case 0: return 32;
+    case 1: return 36;
+    case 2: return 40;
+    case 3: return 42;
+    case 4: return 44;
+    case 5: return 48;
+    default: return 0;
+    }
+}
+
 static void
 cleanCache (const void *ptr, uint32_t bytes)
 {
@@ -2080,20 +2095,12 @@ M2582Gpu::spaceEnable (void)
     mmioStore32 (fGmuSmmu.base, kSmmuTlbAllH, 0);
     mmioStore32 (fGmuSmmu.base, kSmmuTlbAllNsnH, 0);
     mmioStore32 (fGmuSmmu.base, kSmmuTlbGSync, 0);
-    for (unsigned i = 0; i < 1000; ++i) {
+    for (unsigned i = 0; i < 100000; ++i) {
         if ((mmioLoad32 (fGmuSmmu.base, kSmmuTlbGStatus) & 1u) == 0) {
             break;
         }
         IODelay (10);
     }
-    // sCR0: GFRE|GFIE|GCFGFRE|GCFGFIE, VMIDPNE|PTM, USFCFG; clear CLIENTPD|FB|BSU.
-    uint32_t scr0 = mmioLoad32 (fGmuSmmu.base, kSmmuScr0);
-    scr0 |= (1u << 1) | (1u << 2) | (1u << 4) | (1u << 5) |
-            (1u << 10) | (1u << 11) | (1u << 12);
-    scr0 &= ~((1u << 0) | (1u << 13) | (3u << 14));
-    mmioStore32 (fGmuSmmu.base, kSmmuScr0, scr0);
-    __asm__ volatile ("dsb sy" : : : "memory");
-    IOLog ("M2582Gpu: 2: space: gfsr=%08x cleared, sCR0 -> %08x\n", gfsr, scr0);
     uint32_t ctxOff = fSmmuCbBase;
     uint64_t ttbr0 = fPt[0].phys | ((uint64_t) kGmuCtx << 48);
     uint32_t smr = kSmmuSmrValid | kGmuStream;
@@ -2114,7 +2121,7 @@ M2582Gpu::spaceEnable (void)
     mmioStore32 (fGmuSmmu.base, ctxOff + kSmmuCbTlbsync, 1);
     IOLog ("M2582Gpu: 2: space: ctx%u registers written (ctxOff=%#x)\n", kGmuCtx, ctxOff);
     bool synced = false;
-    for (unsigned i = 0; i < 10000; ++i) {
+    for (unsigned i = 0; i < 100000; ++i) {
         if ((mmioLoad32 (fGmuSmmu.base, ctxOff + kSmmuCbTlbstatus) & 1u) == 0) {
             synced = true;
             break;
@@ -2129,6 +2136,27 @@ M2582Gpu::spaceEnable (void)
     mmioStore32 (fGmuSmmu.base, 0xc00u + 4u * kGmuMatch, kGmuCtx);
     mmioStore32 (fGmuSmmu.base, 0x800u + 4u * kGmuMatch, smr);
     __asm__ volatile ("dsb sy" : : : "memory");
+
+    // sCR0 last, exactly as arm-smmu.c:1731-1732 does ("Push the button"): the stream match and the
+    // context bank are in place before clients start being translated. sGFSR is cleared again first so
+    // a fault taken while the SMMU was half configured is not mistaken for ours later.
+    uint32_t gfsrNow = mmioLoad32 (fGmuSmmu.base, kSmmuGfsr);
+    mmioStore32 (fGmuSmmu.base, kSmmuGfsr, gfsrNow);
+    mmioStore32 (fGmuSmmu.base, kSmmuTlbGSync, 0);
+    for (unsigned i = 0; i < 100000; ++i) {
+        if ((mmioLoad32 (fGmuSmmu.base, kSmmuTlbGStatus) & 1u) == 0) {
+            break;
+        }
+        IODelay (10);
+    }
+    uint32_t scr0 = mmioLoad32 (fGmuSmmu.base, kSmmuScr0);
+    scr0 |= (1u << 1) | (1u << 2) | (1u << 4) | (1u << 5) |
+            (1u << 10) | (1u << 11) | (1u << 12);
+    scr0 &= ~((1u << 0) | (1u << 13) | (3u << 14));
+    mmioStore32 (fGmuSmmu.base, kSmmuScr0, scr0);
+    __asm__ volatile ("dsb sy" : : : "memory");
+    IOLog ("M2582Gpu: 2: space: gfsr=%08x (cleared early), %08x (cleared here), sCR0 -> %08x\n",
+        gfsr, gfsrNow, scr0);
     IOLog ("M2582Gpu: 2: space: sctlr on, stream %u banked\n", kGmuMatch);
 
     uint32_t rSmr = mmioLoad32 (fGmuSmmu.base, 0x800u + 4u * kGmuMatch);
@@ -2155,6 +2183,19 @@ M2582Gpu::spaceDisable (void)
     mmioStore32 (fGmuSmmu.base, 0x800u + 4u * kGmuMatch, 0);
     mmioStore32 (fGmuSmmu.base, 0xc00u + 4u * kGmuMatch, kSmmuS2crFault);
     mmioStore32 (fGmuSmmu.base, ctxOff + kSmmuCbSctlr, 0);
+    // Drop the translations we installed, or a later enable would start from a stale TLB; and put the
+    // global fault status back to a known state so the next phase reads only its own faults.
+    mmioStore32 (fGmuSmmu.base, kSmmuTlbAllH, 0);
+    mmioStore32 (fGmuSmmu.base, kSmmuTlbAllNsnH, 0);
+    mmioStore32 (fGmuSmmu.base, kSmmuTlbGSync, 0);
+    for (unsigned i = 0; i < 100000; ++i) {
+        if ((mmioLoad32 (fGmuSmmu.base, kSmmuTlbGStatus) & 1u) == 0) {
+            break;
+        }
+        IODelay (10);
+    }
+    uint32_t gfsr = mmioLoad32 (fGmuSmmu.base, kSmmuGfsr);
+    mmioStore32 (fGmuSmmu.base, kSmmuGfsr, gfsr);
     __asm__ volatile ("dsb sy" : : : "memory");
     fGmuSpaceOn = false;
 }
@@ -2297,8 +2338,15 @@ M2582Gpu::phaseGmuBoot (void)
     IOLog ("M2582Gpu: 2: gpu_smmu idr0=%08x idr1=%08x idr2=%08x scr0=%08x page=%#x numpage=%u "
         "numcb=%u cb%u=%#x ias=%u oas=%u\n",
         idr0, idr1, idr2, scr0, fSmmuPage, fSmmuPages, fSmmuNumCb, kGmuCtx, fSmmuCbBase,
-        ((idr2 >> 0) & 0xfu) ? (32u + 4u * (((idr2 >> 0) & 0xfu) - 1u)) : 32u,
-        ((idr2 >> 4) & 0xfu) ? (32u + 4u * (((idr2 >> 4) & 0xfu) - 1u)) : 32u);
+        smmuIdSizeToBits (idr2 & 0xfu), smmuIdSizeToBits ((idr2 >> 4) & 0xfu));
+    // arm-smmu.c:1865-1870 checks the mapped region against the geometry IDR1 reports; the difference
+    // can only be a device tree window that is too small, which would put the context banks outside
+    // the registers the hardware actually decodes -- the same external abort shape we just fixed.
+    if (2u * fSmmuPages * fSmmuPage != kGmuSmmuBytes) {
+        IOLog ("M2582Gpu: 2: gpu_smmu geometry covers %#x but the window is %#x; not writing it\n",
+            2u * fSmmuPages * fSmmuPage, kGmuSmmuBytes);
+        return false;
+    }
     if (fSmmuNumCb <= kGmuCtx || fSmmuPage != 0x1000u ||
         fSmmuCbBase + fSmmuPage > kGmuSmmuBytes) {
         IOLog ("M2582Gpu: 2: unexpected gpu_smmu geometry; stopping before writing SMMU\n");
