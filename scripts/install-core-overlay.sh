@@ -73,9 +73,16 @@ fi
 # console's public header is handled above. This is a copy of Apple's source, so it is never written
 # back into the device repository and never linked: the bridge links against the kernel's IOHIDFamily.
 # `set -euo pipefail` is on, so an unmatched glob must not abort the install: collect first, then test.
+# Match the exact commit pinned by this board's OS profile (IOHIDFamily-2238.120.5).
+hid_pinned="e31e90a24c27ad6cbe981650d12a1a4124065b03"
 hid_feed=
 for candidate in "$CORE"/out/feeds/IOHIDFamily-*/IOHIDFamily; do
-  [ -d "$candidate" ] && { hid_feed=$candidate; break; }
+  [ -d "$candidate" ] || continue
+  feed_root=$(dirname "$candidate")
+  if [ -d "$feed_root/.git" ] && [ "$(git -C "$feed_root" rev-parse HEAD 2>/dev/null || true)" = "$hid_pinned" ]; then
+    hid_feed=$candidate
+    break
+  fi
 done
 if [ -n "$hid_feed" ] && [ -f "$hid_feed/IOHIDDevice.h" ]; then
   mkdir -p "$CORE/scripts/m2582-hid"

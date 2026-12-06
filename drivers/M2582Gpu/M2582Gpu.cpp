@@ -110,10 +110,12 @@ constexpr uint32_t kRscV3CmdMsgId  = 0x34;
 constexpr uint32_t kRscV3CmdAddr   = 0x38;
 constexpr uint32_t kRscV3CmdData   = 0x3c;
 constexpr uint32_t kRscV3CmdStatus = 0x40;
+constexpr uint32_t kRscV3CmdRespData = 0x44;
 constexpr uint32_t kRscV2CmdMsgId  = 0x30;
 constexpr uint32_t kRscV2CmdAddr   = 0x34;
 constexpr uint32_t kRscV2CmdData   = 0x38;
 constexpr uint32_t kRscV2CmdStatus = 0x3c;
+constexpr uint32_t kRscV2CmdRespData = 0x40;
 // CMD_MSGID_LEN (8 bytes) | CMD_MSGID_WRITE | CMD_MSGID_RESP_REQ, as rpmh-rsc.c builds it for a request
 // that wants a completion.
 constexpr uint32_t kRscMsgIdWriteAck = 8u | (1u << 8) | (1u << 16);
@@ -163,13 +165,19 @@ constexpr uint32_t kCxGdsHwCtrl      = 0x9094;   // ...gds_hw_ctrl: where gdsc.c
 constexpr uint32_t kGmuRcgr          = 0x9318;   // gpu_cc_gmu_clk_src: command at +0, config at +4
 constexpr uint32_t kHubRcgr          = 0x93ec;   // gpu_cc_hub_clk_src
 
-constexpr uint32_t kGpuccAhb         = 0x90bc;   // gpu_cc_ahb_clk
+constexpr uint32_t kGpuccAhb         = 0x90bc;   // gpu_cc_ahb_clk (BRANCH_HALT_DELAY; RAZ on tuna even when active)
 constexpr uint32_t kGpuccDemet       = 0x9010;   // gpu_cc_demet_clk
 constexpr uint32_t kGpuccCxGmu       = 0x90d4;   // gpu_cc_cx_gmu_clk
 constexpr uint32_t kGpuccGxGmu       = 0x9060;   // gpu_cc_gx_gmu_clk (the GX-side consumer of the same source)
 constexpr uint32_t kGpuccCxo         = 0x90e4;   // gpu_cc_cxo_clk
 constexpr uint32_t kGpuccHubCxInt    = 0x90e8;   // gpu_cc_hub_cx_int_clk
 constexpr uint32_t kGpuccSmmuVote    = 0x7000;   // gpu_cc_hlos1_vote_gpu_smmu_clk
+// Five always-on branches set unconditionally by gpucc-tuna.c probe():
+constexpr uint32_t kGpuccRsccXoAon   = 0x9004;   // gpu_cc_rscc_xo_aon_clk
+constexpr uint32_t kGpuccCxoAon      = 0x9008;   // gpu_cc_cxo_aon_clk
+constexpr uint32_t kGpuccSleep       = 0x90cc;   // gpu_cc_sleep_clk
+constexpr uint32_t kGpuccCb          = 0x93a4;   // gpu_cc_cb_clk
+constexpr uint32_t kGpuccRsccHubAon  = 0x93a8;   // gpu_cc_rscc_hub_aon_clk
 
 // gpucc-tuna.c's gpu_cc_pll0_config. l = 0x34 + 0x1555/65536 times the 19.2 MHz crystal is 1 GHz;
 // the even tap the GMU takes is half of that. The L word carries two calibration fields, and
@@ -277,11 +285,11 @@ struct Change {
     uint32_t offset;
     uint32_t original;
 };
-// Room for a whole phase: 1 gcc_gpu_cfg_ahb (in start()) + 4 GCC branches + 1 AHB + 1 cxo + 16 PLL0
-// registers + 4 per RCG (force on, config, latch, force off) + 4 more GPUCC branches (hub_cx_int,
-// cx_gmu, demet, smmu vote) = 35. A budget that runs out mid-phase would abort a phase that was
-// otherwise working, so the count is written down here instead of being discovered at run time.
-constexpr unsigned kMaxChanges = 64;
+// Room for a whole phase: 1 gcc_gpu_cfg_ahb (in start()) + 4 GCC branches + 5 gpucc probe CBCRs +
+// 1 AHB + 1 cxo + ~19 PLL0 writes + 4 per RCG (force on, config, latch, force off) + 4 more GPUCC
+// branches (hub_cx_int, cx_gmu, demet, smmu vote) = ~43. A budget that runs out mid-phase would
+// abort a phase that was otherwise working, so keep comfortable headroom.
+constexpr unsigned kMaxChanges = 80;
 
 } // namespace
 
@@ -695,7 +703,11 @@ M2582Gpu::pll0On (void)
         // clk_alpha_pll_write_config() skips a zero, so Linux never clears TEST_CTL and neither do we.
         !writeTracked (fGpucc, kPllTestCtlU, kPllTestCtlUVal) ||
         !writeTracked (fGpucc, kPllTestCtlU1, kPllTestCtlU1Val) ||
-        !writeTracked (fGpucc, kPllTestCtlU2, kPllTestCtlU2Val)) {
+        !writeTracked (fGpucc, kPllTestCtlU2, kPllTestCtlU2Val) ||
+        // Match clk_lucid_ole_pll_configure() tail before checking PCAL_NOT_DONE.
+        !writeTracked (fGpucc, kPllMode, read32 (fGpucc, kPllMode) & ~kPllOutCtrl) ||
+        !writeTracked (fGpucc, kPllOpmode, kPllStandby) ||
+        !writeTracked (fGpucc, kPllMode, read32 (fGpucc, kPllMode) | kPllResetN)) {
         return false;
     }
 
@@ -1002,6 +1014,14 @@ M2582Gpu::phasePower (uint32_t skip)
         return false;
     }
 
+    // gpucc-tuna.c probe() keeps these five always-on CBCRs enabled (cb, cxo_aon, rscc_hub_aon,
+    // rscc_xo_aon, sleep) before any GPUCC consumer clock starts.
+    (void) clockOn (fGpucc, kGpuccCb, "cb_clk", kHaltNoCheck, false);
+    (void) clockOn (fGpucc, kGpuccCxoAon, "cxo_aon", kHaltNoCheck, false);
+    (void) clockOn (fGpucc, kGpuccRsccHubAon, "rscc_hub_aon", kHaltNoCheck, false);
+    (void) clockOn (fGpucc, kGpuccRsccXoAon, "rscc_xo_aon", kHaltNoCheck, false);
+    (void) clockOn (fGpucc, kGpuccSleep, "sleep_clk", kHaltNoCheck, false);
+
     // The hub clock source, before the bus clock that divides from it. Its parent is GCC's GPLL0 tap,
     // which is already running, so nothing here waits for PLL0.
     IOLog ("M2582Gpu: 1: hub clock from GPLL0\n");
@@ -1011,14 +1031,18 @@ M2582Gpu::phasePower (uint32_t skip)
     }
 
     // GPU_CC_AHB_CLK is the access clock of the whole block: the board's GMU node names it as the GMU's
-    // "ahb", and Linux enables its clock list before the first GMU register access.
+    // "ahb", and Linux enables its clock list before the first GMU register access. On SM8735 (tuna),
+    // gpucc-tuna.c marks it BRANCH_HALT_DELAY (write BIT(0), wait 10 us, never poll/read back), and
+    // hardware dumps under mainline Linux (with GPU active and gpu_cc_ahb_clk en=2) also read
+    // 0x90bc == 00000000. So a 0 readback is logged honestly rather than treated as a failure gate.
     if (!clockOn (fGpucc, kGpuccAhb, "ahb", kHaltNoCheck, false)) {
         return false;
     }
-    if ((read32 (fGpucc, kGpuccAhb) & kCbcrEnable) == 0) {
-        IOLog ("M2582Gpu: 1: ahb did not take its enable bit (%08x); refusing to read the GMU\n",
-            read32 (fGpucc, kGpuccAhb));
-        return false;
+    uint32_t ahbReadback = read32 (fGpucc, kGpuccAhb);
+    if ((ahbReadback & kCbcrEnable) == 0) {
+        IOLog ("M2582Gpu: 1: ahb readback is %08x after BIT(0) write (expected on tuna: "
+            "BRANCH_HALT_DELAY, 0x90bc also reads 0 when GPU is active on Linux); continuing\n",
+            ahbReadback);
     }
     // cxo before the first GMU register, not after it. The board's GMU node declares cxo as one of its
     // seven clocks and a6xx_gmu_resume enables the whole list (rates first, then the branches) before it
@@ -1132,8 +1156,8 @@ M2582Gpu::phasePower (uint32_t skip)
 //   2. how many TCSes exist and what they currently look like.
 //
 // The TCS that carries an active-only vote is not a register the AP can pick freely: it is assigned by the
-// vendor's qcom,tcs-config, whose five (type, count) pairs on this board are (2,3) (0,2) (1,2) (3,0) (4,1).
-// Walking them in order and skipping CONTROL_TCS leaves WAKE 0..2, MASTER 3..4, SLEEP 5..6 and ACTIVE 7 --
+// vendor's qcom,tcs-config, which on this board's live DT is <ACTIVE 3, SLEEP 2, WAKE 2, CONTROL 0, SOLVER 1>.
+// Walking them in order and skipping CONTROL_TCS leaves ACTIVE 0..2, SLEEP 3..4, WAKE 5..6, SOLVER 7 --
 // the derivation is printed so a wrong assumption is visible in the log instead of being a surprise in the
 // write path.
 void
@@ -1219,15 +1243,16 @@ M2582Gpu::rscVote (uint32_t address, uint32_t corner, const char *name)
     uint32_t cmdAddr = v3 ? kRscV3CmdAddr : kRscV2CmdAddr;
     uint32_t cmdData = v3 ? kRscV3CmdData : kRscV2CmdData;
     uint32_t cmdStatus = v3 ? kRscV3CmdStatus : kRscV2CmdStatus;
+    uint32_t cmdRespData = v3 ? kRscV3CmdRespData : kRscV2CmdRespData;
     uint32_t config = read32 (fRsc, kRscPrtnChld);
     uint32_t tcsCount = (config >> (kRscNumTcsShift * kRscDrvId)) & 0x3fu;
     uint32_t tcs = kRscTcsOff + kRscTcsStride * kRscActiveTcs;
     uint32_t ctl = read32 (fRsc, tcs + control);
     uint32_t enabled = read32 (fRsc, tcs + cmdEnable);
 
-    if (kRscActiveTcs >= tcsCount) {
-        IOLog ("M2582Gpu: vote %s: TCS%u is past the %u TCSes drv%u reports; the pair order is not what "
-            "this module assumed\n", name, kRscActiveTcs, tcsCount, kRscDrvId);
+    if (kRscActiveTcs >= tcsCount || tcsCount < 3) {
+        IOLog ("M2582Gpu: vote %s: TCS%u / count %u on drv%u does not match this board's "
+            "ACTIVE(0..2) layout; refusing\n", name, kRscActiveTcs, tcsCount, kRscDrvId);
         return false;
     }
     if ((ctl & (kRscAmcEnable | kRscAmcTrigger)) || enabled != 0) {
@@ -1282,6 +1307,7 @@ M2582Gpu::rscVote (uint32_t address, uint32_t corner, const char *name)
     }
     uint32_t cmdStatusValue = read32 (fRsc, tcs + cmdStatus);
     uint32_t statusValue = read32 (fRsc, tcs + status);
+    uint32_t respDataValue = read32 (fRsc, tcs + cmdRespData);
 
     if (done) {
         // Only a finished transfer may be taken down: clear the command, then the trigger and the enable.
@@ -1298,8 +1324,8 @@ M2582Gpu::rscVote (uint32_t address, uint32_t corner, const char *name)
         // running AMC is how the RSC is left wedged.
         IOLog ("M2582Gpu: vote %s: no completion after 1 s; the TCS is left as it is on purpose\n", name);
     }
-    IOLog ("M2582Gpu: vote %s: %s (cmd_status %08x status %08x control %08x)\n", name,
-        done ? "completed" : "did NOT complete", cmdStatusValue, statusValue,
+    IOLog ("M2582Gpu: vote %s: %s (cmd_status %08x resp %08x status %08x control %08x)\n", name,
+        done ? "completed" : "did NOT complete", cmdStatusValue, respDataValue, statusValue,
         read32 (fRsc, tcs + control));
     return done;
 }
@@ -1482,8 +1508,8 @@ M2582Gpu::start (IOService *provider)
             // The vote is opt-in and named: m2582-gpu-vote=<level>, a value from the cx.lvl table the scan
             // above printed. Nothing votes by default.
             if (vote != 0) {
-                if (fCxLevelCount != 0 && (uint32_t) vote >= fCxLevelCount) {
-                    IOLog ("M2582Gpu: -vote=%llu is past the %u corners cx.lvl has; nothing voted\n",
+                if (vote > 0xffffffffULL || (fCxLevelCount != 0 && vote >= fCxLevelCount)) {
+                    IOLog ("M2582Gpu: -vote=%llu is out of range for cx.lvl (%u corners); nothing voted\n",
                         vote, fCxLevelCount);
                 } else if (fCxLevelAddr == 0) {
                     IOLog ("M2582Gpu: vote requested but the command DB did not report cx.lvl\n");
