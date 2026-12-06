@@ -3293,16 +3293,22 @@ M2582Gpu::phaseCpInit (unsigned stopAt)
     uint64_t rbRb = gpuReg64 (A6XX_CP_RB_BASE);
     uint32_t rbCntl = gpuReg (A6XX_CP_RB_CNTL);
     uint64_t rbRptr = gpuReg64 (A6XX_CP_RB_RPTR_ADDR);
-    uint32_t rbBv = gpuReg (A8XX_CP_RB_RPTR_ADDR_BV);
-    IOLog ("M2582Gpu: 4: cp readback sqe=%#llx aqe=%#llx rb=%#llx cntl=%08x rptr=%#llx bv=%08x\n",
+    uint64_t rbBv = gpuReg64 (A8XX_CP_RB_RPTR_ADDR_BV);
+    IOLog ("M2582Gpu: 4: cp readback sqe=%#llx aqe=%#llx rb=%#llx cntl=%08x rptr=%#llx bv=%#llx\n",
         (unsigned long long) rbSqe, (unsigned long long) rbAqe, (unsigned long long) rbRb, rbCntl,
-        (unsigned long long) rbRptr, rbBv);
+        (unsigned long long) rbRptr, (unsigned long long) rbBv);
     // Compare instead of just printing: a base the block refused to take means the SQE would fetch from
-    // wherever the old value points, and that is the write that turns a bring-up into a wedged bus. This
-    // also proves the halt above actually landed, which no status register would tell us.
-    if (rbSqe != (uint64_t) kGfxSqeIova || rbAqe != (uint64_t) kGfxAqeIova ||
-        rbRb != (uint64_t) kGfxRbIova || rbCntl != A8XX_RB_CNTL_32K ||
-        rbRptr != (uint64_t) kGfxMemptrsIova || rbBv != (uint32_t) (kGfxMemptrsIova + 8u)) {
+    // wherever the old value points, and that is the write that turns a bring-up into a wedged bus.
+    //
+    // Only the low half of each 64-bit base is checked. Every IOVA used here is below 4 GiB, the register
+    // file declares these as plain reg64 without a bitfield contract, and mainline never reads them back --
+    // so an unimplemented high half would turn a correct write into a false failure and cost the run.
+    // CP_RB_CNTL is masked to BUFSZ|BLKSZ (bits [4:0] and [9:8]) for the same reason: the rest of the word
+    // has no documented write mask.
+    constexpr uint32_t kRbCntlMask = 0x31fu;
+    if ((uint32_t) rbSqe != kGfxSqeIova || (uint32_t) rbAqe != kGfxAqeIova ||
+        (uint32_t) rbRb != kGfxRbIova || (rbCntl & kRbCntlMask) != A8XX_RB_CNTL_32K ||
+        (uint32_t) rbRptr != kGfxMemptrsIova || (uint32_t) rbBv != (uint32_t) (kGfxMemptrsIova + 8u)) {
         IOLog ("M2582Gpu: 4: a CP base did not take; not releasing the SQE\n");
         return false;
     }

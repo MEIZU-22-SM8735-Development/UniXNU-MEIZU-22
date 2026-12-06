@@ -107,6 +107,8 @@ static const uint32_t kTlmmMuxMask = 0xfu << kTlmmMuxShift;
 // the ctl register's oe_bit (pinctrl-msm.c:576-602). For this SoC those are bit 1 and bit 9.
 static const uint32_t kTlmmOutBit = 1;
 static const uint32_t kTlmmOeBit = 9;
+static const uint32_t kTlmmEgpioPresent = 1u << 11;
+static const uint32_t kTlmmEgpioEnable = 1u << 12;
 static const uint32_t kTlmmSe4Mux = 1u;                     // index of qup1_se4_lX in the pin's funcs
 static const uint32_t kSe4FirstPin = 16;                    // CLK, MOSI, MISO, CS
 static const uint32_t kSe4Pins = 4;
@@ -246,6 +248,7 @@ private:
     uint64_t fErrors;
     uint64_t fNoCfgReports;
     unsigned fRawDumps;
+    uint64_t fEomBad;
 };
 
 OSDefineMetaClassAndStructors (M2582Touch, IOService)
@@ -314,6 +317,12 @@ touchResetPulse (uintptr_t tlmm, uint32_t pin, bool assertLow)
     uint32_t beforeIo = ctl[1];
     // Function 0 is plain GPIO; the pull/drive settings stay as the firmware left them.
     ctl[0] = (beforeCtl & ~kTlmmMuxMask) | (0u << kTlmmMuxShift);
+    // pinctrl-msm takes a pin back from the eGPIO block when it muxes to a non-egpio function: it sets
+    // egpio_enable when the group has an egpio_present bit (pinctrl-msm.c:228-245; tuna: 11 -> 12,
+    // pinctrl-tuna.c:29-30).
+    if ((beforeCtl & kTlmmEgpioPresent) != 0u) {
+        ctl[0] |= kTlmmEgpioEnable;
+    }
     ctl[1] = assertLow ? (beforeIo & ~(1u << kTlmmOutBit)) : (beforeIo | (1u << kTlmmOutBit));
     ctl[0] |= (1u << kTlmmOeBit);
     __asm__ volatile ("dsb sy" : : : "memory");
@@ -505,6 +514,7 @@ M2582Touch::start (IOService *provider)
     fErrors = 0;
     fNoCfgReports = 0;
     fRawDumps = 0;
+    fEomBad = 0;
     fSclkHz = kDefaultSclkHz;
     fSpeedHz = kDefaultSpiSpeedHz;
 
@@ -767,9 +777,18 @@ M2582Touch::bringUpGpi (uint64_t gpiPhys, uintptr_t seBase, uintptr_t qupBase)
     }
     // The SE clock-source index that CONFIG0 carries. Reference derives it from the SE rate table; until
     // that is ported, keep 0 and let m2582-touch-clksrc=1|5 probe the alternatives on hardware.
+    // CONFIG0's clock-source field is a DFS index of the SE clock, and the SE register that consumes it keeps
+    // only three bits (CLK_SEL_MSK = GENMASK(2,0), geni-se.h:151). Keep 0 -- the value the FIFO path sends
+    // too -- and treat an override as a paired experiment: the divider comes from fSclkHz, so a different
+    // DFS step only means something together with the frequency that step actually produces.
     unsigned clkSrcArg = 0;
-    if (PE_parse_boot_argn ("m2582-touch-clksrc", &clkSrcArg, sizeof (clkSrcArg)) && clkSrcArg <= 0xfu) {
+    unsigned sclkHzArg = 0;
+    if (PE_parse_boot_argn ("m2582-touch-clksrc", &clkSrcArg, sizeof (clkSrcArg)) && clkSrcArg <= 0x7u) {
         fGpiSpi.clk_src = clkSrcArg;
+    }
+    if (PE_parse_boot_argn ("m2582-touch-sclk", &sclkHzArg, sizeof (sclkHzArg)) &&
+        sclkHzArg >= 1000000u && sclkHzArg <= 500000000u) {
+        fSclkHz = sclkHzArg;
     }
     rc = gpi_spi_setup (&fGpiSpi, fSpeedHz, fSclkHz, 0 /* mode */, 0 /* cs */, 8 /* bpw */);
     if (rc != 0) {
@@ -816,6 +835,12 @@ M2582Touch::tcmV1ReadFrame (uint8_t *msgBuf, size_t capacity, uint8_t *codeOut, 
     }
 
     const bool hasMarker = (hdrRx[0] == TCM_MESSAGE_MARKER);
+    if (!hasMarker && fRawDumps++ < 4u) {
+        // A frame with no marker is the most informative thing a wrong clock phase or word length produces, so
+        // log it instead of returning silently (bounded to the first four).
+        IOLog ("M2582Touch: no 0xa5 marker, header=%02x%02x%02x%02x\n",
+            hdrRx[0], hdrRx[1], hdrRx[2], hdrRx[3]);
+    }
     const uint8_t code = hdrRx[1];
     const uint16_t length = (uint16_t) ((uint16_t) hdrRx[2] | ((uint16_t) hdrRx[3] << 8));
     int verdict = 1;
@@ -889,14 +914,23 @@ M2582Touch::tcmV1Command (uint8_t cmd, const uint8_t *payload, uint16_t payloadL
         // One raw dump per command: whether the controller appends a CRC is decided by the firmware (the
         // vendor driver sniffs the IDENTIFY reply for the 0x5a5a marker and switches modes), so the only
         // way to know which mode we are in is to look at the bytes and at whether the trailer is 0x5a.
+        if (!eomOk) {
+            fEomBad++;
+        }
         if (fRawDumps++ < 4u) {
             uint8_t first[8] = { 0 };
             unsigned n = len < sizeof (first) ? len : (unsigned) sizeof (first);
             for (unsigned i = 0; i < n; i++) {
                 first[i] = fBuffer[TCM_MESSAGE_HEADER + i];
             }
-            IOLog ("M2582Touch: cmd 0x%02x -> code 0x%02x len=%u eom=%u raw=%02x%02x%02x%02x\n",
-                cmd, code, len, eomOk ? 1u : 0u, first[0], first[1], first[2], first[3]);
+            // The trailer separates the two modes without guessing a CRC variant: with no CRC the EOM byte
+            // sits at HEADER+len, with a two-byte payload CRC it sits at HEADER+len+2.
+            unsigned t = TCM_MESSAGE_HEADER + len;
+            IOLog ("M2582Touch: cmd 0x%02x -> code 0x%02x len=%u eom=%u raw=%02x%02x%02x%02x "
+                "tail[%u..]=%02x%02x%02x%02x eom_bad=%llu\n", cmd, code, len, eomOk ? 1u : 0u,
+                first[0], first[1], first[2], first[3], t,
+                fBuffer[t > 0u ? t - 1u : 0u], fBuffer[t], fBuffer[t + 1u], fBuffer[t + 2u],
+                (unsigned long long) fEomBad);
         }
         if (code >= TCM_REPORT_IDENTIFY) {
             if (cmd == TCM_CMD_IDENTIFY && code == TCM_REPORT_IDENTIFY) {
