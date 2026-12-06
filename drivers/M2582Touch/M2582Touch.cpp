@@ -49,16 +49,37 @@ volatile uint32_t native_touch_hid_reports;
 volatile int native_touch_xs[12], native_touch_ys[12], native_touch_ids[12];
 }
 
-// gcc-tuna.c: gcc_qupv3_wrap1_s4_clk is voted in at 0x52008 bit 26 and its halt status lives at
-// 0x183cc (BRANCH_HALT_VOTED, so bit 31 clear means running). Nothing on this side enables it: there is
-// no TLMM or GCC driver in XNU, so the firmware has to have left QUPv3_1 SE4 clocked. Reading gcc is
-// always safe; reading the SE is not, which is the whole reason this check comes first.
+// SE4's clock and pins, all of it derived from this device's own Linux drivers:
+//
+//   gcc-tuna.c  gcc_qupv3_wrap1_s4_clk_src   cmd_rcgr 0x183dc, hid_width 5, mnd_width 16, .hw_clk_ctrl
+//               gcc_qupv3_wrap1_s4_clk       enable_reg 0x52008 bit 26, halt_reg 0x183cc, HALT_VOTED
+//               ftbl_gcc_qupv3_wrap1_s0_clk_src  100 MHz = GPLL0 main / 6  -> source 1, divider field 11
+//   pinctrl-tuna.c  ctl_reg = 0x1000 * pin, mux_bit 2 (a 4-bit function field); for gpio 16..19 the
+//               function qup1_se4_l0..l3 is funcs[1], i.e. mux value 1
+//   meizu-m2582-touch.dtsi  SPI4 on gpio 16/17/18/19, INT gpio 176, RESET gpio 189
+//
+// So the SE does not have to be left running by the firmware: this side can light it, exactly the way it
+// already lights GPU clocks. Reading gcc and TLMM is safe; reading the SE is not, which is why all of this
+// happens before the GENI window is mapped.
 static const uint32_t kGccBase = 0x100000;
-static const uint32_t kGccBytes = 0x20000;
-static const uint32_t kGccQuPv3Wrap1S4Vote = 0x52008;
-static const uint32_t kGccQuPv3Wrap1S4Halt = 0x183cc;
-static const uint32_t kGccS4VoteBit = 1u << 26;
+static const uint32_t kGccBytes = 0x60000;                  // covers 0x183dc and 0x52008
+static const uint32_t kGccSe4Rcgr = 0x183dc;                // RCG command register; config is +4
+static const uint32_t kGccSe4Vote = 0x52008;
+static const uint32_t kGccSe4Halt = 0x183cc;
+static const uint32_t kGccSe4VoteBit = 1u << 26;
 static const uint32_t kGccHaltBit = 1u << 31;
+static const uint32_t kGccRcgUpdate = 1u << 0;
+static const uint32_t kGccRcgCfgMask = 0x371fu | (1u << 20);  // source, divider, mode, hw_clk_ctrl
+static const uint32_t kGccSe4Cfg = (1u << 8) | 11u | (1u << 20);  // source 1 (GPLL0 main), /6, hw ctrl
+
+static const uint64_t kTlmmBase = 0xf000000;
+static const uint32_t kTlmmBytes = 0x14000;                 // covers gpio 19's control register
+static const uint32_t kTlmmCtlStride = 0x1000;
+static const uint32_t kTlmmMuxShift = 2;
+static const uint32_t kTlmmMuxMask = 0xfu << kTlmmMuxShift;
+static const uint32_t kTlmmSe4Mux = 1u;                     // index of qup1_se4_lX in the pin's funcs
+static const uint32_t kSe4FirstPin = 16;                    // CLK, MOSI, MISO, CS
+static const uint32_t kSe4Pins = 4;
 
 static const unsigned kDefaultSpiSpeedHz = 1000000;     // [measured] meizu-m2582-touch.dtsi, the child node
 static const unsigned kDefaultSclkHz = 100000000;       // gcc se-clk; overridable, see the header comment
@@ -164,7 +185,7 @@ private:
     static void writeQUP (void *context, uint32_t reg, uint32_t value);
     static void delayUS (void *context, unsigned us);
     bool mapWindow (uint64_t physical, uint64_t bytes, OSSharedPtr<IOMemoryMap> &map, uintptr_t *base);
-    bool seClockRunning (void);
+    bool seBringUp (void);
     void sendEnableReport (void);
 
     struct geni_spi fSpi;
@@ -230,23 +251,74 @@ M2582Touch::mapWindow (uint64_t physical, uint64_t bytes, OSSharedPtr<IOMemoryMa
     return *base != 0;
 }
 
-// Whether QUPv3_1 SE4 is clocked, from gcc alone. A halted branch means the GENI window at 0xa90000 has no
-// clock behind it, and touching it then is the access that hangs the AXI bus on this board.
+// Light SE4 and mux its four pins, then verify the clock from gcc's halt bit. Everything here is a
+// register this device's own Linux drivers describe; nothing is guessed, and every value read is printed
+// so a wrong offset shows up as nonsense rather than as a silent no-op.
 bool
-M2582Touch::seClockRunning (void)
+M2582Touch::seBringUp (void)
 {
-    OSSharedPtr<IOMemoryMap> map;
-    uintptr_t base = 0;
+    OSSharedPtr<IOMemoryMap> gccMap, tlmmMap;
+    uintptr_t gcc = 0, tlmm = 0;
 
-    if (!mapWindow (kGccBase, kGccBytes, map, &base)) {
-        IOLog ("M2582Touch: cannot map gcc to verify the SE clock\n");
+    if (!mapWindow (kGccBase, kGccBytes, gccMap, &gcc)) {
+        IOLog ("M2582Touch: cannot map gcc; the SE cannot be brought up\n");
         return false;
     }
-    uint32_t vote = *(volatile uint32_t *) (base + kGccQuPv3Wrap1S4Vote);
-    uint32_t halt = *(volatile uint32_t *) (base + kGccQuPv3Wrap1S4Halt);
-    IOLog ("M2582Touch: gcc qupv3_wrap1_s4 vote=%08x (bit26 %u) halt=%08x (bit31 %u)\n", vote,
-        (vote & kGccS4VoteBit) ? 1u : 0u, halt, (halt & kGccHaltBit) ? 1u : 0u);
-    return (halt & kGccHaltBit) == 0;
+
+    // The clock source: GPLL0 main divided by six. Same read-modify-write the GPU module uses, including
+    // the hardware-control bit this RCG declares.
+    uint32_t cfgBefore = *(volatile uint32_t *) (gcc + kGccSe4Rcgr + 4);
+    uint32_t cmdBefore = *(volatile uint32_t *) (gcc + kGccSe4Rcgr);
+    IOLog ("M2582Touch: se4 rcg was cmd=%08x cfg=%08x\n", cmdBefore, cfgBefore);
+    *(volatile uint32_t *) (gcc + kGccSe4Rcgr) = cmdBefore | kGccRcgUpdate;
+    *(volatile uint32_t *) (gcc + kGccSe4Rcgr + 4) =
+        (cfgBefore & ~kGccRcgCfgMask) | kGccSe4Cfg;
+    __asm__ volatile ("dsb sy" : : : "memory");
+    bool latched = false;
+    for (unsigned i = 0; i < 5000; i++) {
+        if ((*(volatile uint32_t *) (gcc + kGccSe4Rcgr) & kGccRcgUpdate) == 0) {
+            latched = true;
+            break;
+        }
+        IODelay (1);
+    }
+    IOLog ("M2582Touch: se4 rcg now cmd=%08x cfg=%08x (%s)\n",
+        *(volatile uint32_t *) (gcc + kGccSe4Rcgr),
+        *(volatile uint32_t *) (gcc + kGccSe4Rcgr + 4), latched ? "latched" : "did not latch");
+
+    // The branch: a vote bit here, not a plain enable.
+    uint32_t vote = *(volatile uint32_t *) (gcc + kGccSe4Vote);
+    *(volatile uint32_t *) (gcc + kGccSe4Vote) = vote | kGccSe4VoteBit;
+    __asm__ volatile ("dsb sy" : : : "memory");
+    IOLog ("M2582Touch: se4 vote %08x -> %08x\n", vote, *(volatile uint32_t *) (gcc + kGccSe4Vote));
+
+    // Pins: mux value 1 selects qup1_se4_lX on each of the four, and the rest of the control register
+    // (pull, drive strength, OE) is left as the firmware left it.
+    if (!mapWindow (kTlmmBase, kTlmmBytes, tlmmMap, &tlmm)) {
+        IOLog ("M2582Touch: cannot map TLMM; pins are whatever the firmware set\n");
+    } else {
+        for (uint32_t pin = kSe4FirstPin; pin < kSe4FirstPin + kSe4Pins; pin++) {
+            volatile uint32_t *ctl = (volatile uint32_t *) (tlmm + kTlmmCtlStride * pin);
+            uint32_t before = *ctl;
+            *ctl = (before & ~kTlmmMuxMask) | (kTlmmSe4Mux << kTlmmMuxShift);
+            __asm__ volatile ("dsb sy" : : : "memory");
+            IOLog ("M2582Touch: gpio%u ctl %08x -> %08x (mux %u)\n", pin, before, *ctl,
+                (unsigned) ((*ctl & kTlmmMuxMask) >> kTlmmMuxShift));
+        }
+    }
+
+    // The clock is only real once the halt bit clears; that read is the gate for everything after.
+    bool running = false;
+    for (unsigned i = 0; i < 2000; i++) {
+        if ((*(volatile uint32_t *) (gcc + kGccSe4Halt) & kGccHaltBit) == 0) {
+            running = true;
+            break;
+        }
+        IODelay (1);
+    }
+    IOLog ("M2582Touch: se4 halt=%08x -> %s\n", *(volatile uint32_t *) (gcc + kGccSe4Halt),
+        running ? "clocked" : "still halted");
+    return running;
 }
 
 bool
@@ -288,18 +360,17 @@ M2582Touch::start (IOService *provider)
     }
     fReportEnabled = report == 1;
 
-    // The SE is only touched once gcc says it is clocked. m2582-touch-force=1 is for a boot where the
-    // halt bit is being doubted, not for skipping the check routinely.
+    // Light SE4's clock and mux its pins before anything reads the GENI window. m2582-touch-force=1
+    // continues even if the halt bit stays set, for a boot where that bit is the thing being doubted.
     unsigned touchForce = 0;
     (void) PE_parse_boot_argn ("m2582-touch-force", &touchForce, sizeof (touchForce));
-    if (!seClockRunning ()) {
+    if (!seBringUp ()) {
         if (touchForce != 1) {
-            IOLog ("M2582Touch: QUPv3_1 SE4 has no clock (gcc halt bit still set): the firmware has to\n");
-            IOLog ("M2582Touch: enable it first. Not reading the GENI window. Use m2582-touch-force=1 to\n");
-            IOLog ("M2582Touch: override if the halt bit is the thing being doubted.\n");
+            IOLog ("M2582Touch: SE4 did not come up; not reading the GENI window (m2582-touch-force=1 "
+                "overrides)\n");
             return false;
         }
-        IOLog ("M2582Touch: SE clock check failed but m2582-touch-force=1; continuing\n");
+        IOLog ("M2582Touch: SE4 did not report clocked but m2582-touch-force=1; continuing\n");
     }
 
     uintptr_t seBase = 0, qupBase = 0;

@@ -643,10 +643,37 @@ M2582Gpu::pll0On (void)
         IOLog ("M2582Gpu: %u: PLL0 is in FSM/vote mode (user %08x); not reprogramming it\n", fPhase, user);
         return false;
     }
+    // This SoC's PLL0 is handed over with PCAL_NOT_DONE set (measured: mode 0x00000100), which is the
+    // cold-PLL case. Linux does not refuse it: _alpha_pll_lucid_evo_prepare() runs one enable/disable
+    // cycle to let the hardware calibrate and only then programs the rate. Do the same, and say so,
+    // because the difference between "calibrated" and "skipped" is invisible in the later logs.
     if (mode & kPllPcalNotDone) {
-        IOLog ("M2582Gpu: %u: PLL0 reports calibration not done (mode %08x); not reprogramming it\n",
-            fPhase, mode);
-        return false;
+        IOLog ("M2582Gpu: %u: PLL0 needs calibration (mode %08x); running the prepare cycle\n", fPhase,
+            mode);
+        if (!writeTracked (fGpucc, kPllMode, read32 (fGpucc, kPllMode) | kPllResetN) ||
+            !writeTracked (fGpucc, kPllOpmode, kPllRun) ||
+            !waitBits (fGpucc, kPllMode, kPllLockDet, kPllLockDet, 1500)) {
+            IOLog ("M2582Gpu: %u: PLL0 did not lock during calibration (mode %08x opmode %08x)\n",
+                fPhase, read32 (fGpucc, kPllMode), read32 (fGpucc, kPllOpmode));
+            return false;
+        }
+        if (!writeTracked (fGpucc, kPllUserCtl, read32 (fGpucc, kPllUserCtl) | kPllOutMask) ||
+            !writeTracked (fGpucc, kPllMode, read32 (fGpucc, kPllMode) | kPllOutCtrl)) {
+            return false;
+        }
+        // ... and back down, which is what leaves the calibration value latched.
+        if (!writeTracked (fGpucc, kPllMode, read32 (fGpucc, kPllMode) & ~kPllOutCtrl) ||
+            !writeTracked (fGpucc, kPllUserCtl, read32 (fGpucc, kPllUserCtl) & ~kPllOutMask) ||
+            !writeTracked (fGpucc, kPllOpmode, kPllStandby) ||
+            !writeTracked (fGpucc, kPllMode, read32 (fGpucc, kPllMode) & ~kPllResetN)) {
+            return false;
+        }
+        mode = read32 (fGpucc, kPllMode);
+        IOLog ("M2582Gpu: %u: after the calibration cycle mode=%08x (%s)\n", fPhase, mode,
+            (mode & kPllPcalNotDone) ? "still not calibrated" : "calibrated");
+        if (mode & kPllPcalNotDone) {
+            return false;
+        }
     }
 
     // Recompute the frequency. l = 52 + 0x1555/65536 = 52.0833 * 19.2 MHz = 1000 MHz; a PLL the
@@ -1275,9 +1302,11 @@ M2582Gpu::requestCxUp (void)
     if (!writeTracked (fGpucc, kCxGdscr, (gdscr | kGdscRetainFf) & ~kGdscCollapse)) {
         return false;
     }
-    // gdsc.c polls this twice and then gives up; 50 ms is generous for a domain the RSC has just been told
-    // to keep alive.
-    bool up = waitBits (fGpucc, kCxGdscr, kGdscPowerOn, kGdscPowerOn, 50000);
+    // The vendor's own wake path allows up to 1250 ms for this domain and gdsc.c deliberately gives up
+    // early because this SoC's status bit "never comes good". So: wait a long time, and on failure leave
+    // the domain requested rather than collapsing it again -- re-collapsing a domain that is still
+    // sequencing is the one sequence this module's header says must not happen.
+    bool up = waitBits (fGpucc, kCxGdscr, kGdscPowerOn, kGdscPowerOn, 1250000);
     IOLog ("M2582Gpu: CX request: GDSCR now %08x, status %08x -> %s\n", read32 (fGpucc, kCxGdscr),
         read32 (fGpucc, kCxGdsHwCtrl), up ? "powered" : "still not reporting powered");
     return up;
@@ -1290,6 +1319,13 @@ M2582Gpu::requestCxUp (void)
 void
 M2582Gpu::restoreCx (void)
 {
+    if (fVotedMxc && fMxcLevelAddr != 0) {
+        IOLog ("M2582Gpu: releasing the mxc.lvl vote (was corner %u, now 0)\n", fMxcVoteCorner);
+        if (!rscVote (fMxcLevelAddr, 0, "mxc.lvl release")) {
+            IOLog ("M2582Gpu: the mxc.lvl release was refused; the GX rail stays voted\n");
+        }
+        fVotedMxc = false;
+    }
     if (!fVotedCx || fCxLevelAddr == 0) {
         return;
     }
@@ -1429,7 +1465,10 @@ M2582Gpu::start (IOService *provider)
             // The vote is opt-in and named: m2582-gpu-vote=<level>, a value from the cx.lvl table the scan
             // above printed. Nothing votes by default.
             if (vote != 0) {
-                if (fCxLevelAddr == 0) {
+                if (fCxLevelCount != 0 && (uint32_t) vote >= fCxLevelCount) {
+                    IOLog ("M2582Gpu: -vote=%llu is past the %u corners cx.lvl has; nothing voted\n",
+                        vote, fCxLevelCount);
+                } else if (fCxLevelAddr == 0) {
                     IOLog ("M2582Gpu: vote requested but the command DB did not report cx.lvl\n");
                 } else if (!rscVote (fCxLevelAddr, (uint32_t) vote, "cx.lvl")) {
                     IOLog ("M2582Gpu: the cx.lvl vote was refused; not treating CX as reachable\n");
