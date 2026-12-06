@@ -2030,12 +2030,19 @@ M2582Gpu::spaceFaulted (void) const
 bool
 M2582Gpu::spaceEnable (void)
 {
+    // Phase 2 died once with an SError (pc = _sleh_serror + 0x268, XNU reports only "Unhandled
+    // implementation specific error") somewhere between the firmware load and the SCM call, and an
+    // SError is asynchronous: it can surface at any later instruction, so the last line printed is
+    // the only attribution available. Bracket each group of device writes with one.
+    IOLog ("M2582Gpu: 2: space: idr0=%08x scr0=%08x page=%#x pages=%u\n",
+        mmioLoad32 (fGmuSmmu.base, 0), mmioLoad32 (fGmuSmmu.base, 0x14), fSmmuPage, fSmmuPages);
     for (unsigned i = 0; i < fPtCount; ++i) {
         if (fPt[i].dirty) {
             cleanCache (fPt[i].virt, 4096);
             fPt[i].dirty = false;
         }
     }
+    IOLog ("M2582Gpu: 2: space: %u page tables cleaned\n", fPtCount);
     uint32_t ctxOff = (fSmmuPages + kGmuCtx) * fSmmuPage;
     uint64_t ttbr0 = fPt[0].phys | ((uint64_t) kGmuCtx << 48);
     uint32_t smr = kSmmuSmrValid | kGmuStream;
@@ -2054,6 +2061,7 @@ M2582Gpu::spaceEnable (void)
     mmioStore32 (fGmuSmmu.base, ctxOff + kSmmuCbFsr, kSmmuFsrAll);
     mmioStore32 (fGmuSmmu.base, ctxOff + kSmmuCbTlbiasid, kGmuCtx);
     mmioStore32 (fGmuSmmu.base, ctxOff + kSmmuCbTlbsync, 1);
+    IOLog ("M2582Gpu: 2: space: ctx%u registers written (ctxOff=%#x)\n", kGmuCtx, ctxOff);
     bool synced = false;
     for (unsigned i = 0; i < 10000; ++i) {
         if ((mmioLoad32 (fGmuSmmu.base, ctxOff + kSmmuCbTlbstatus) & 1u) == 0) {
@@ -2070,6 +2078,7 @@ M2582Gpu::spaceEnable (void)
     mmioStore32 (fGmuSmmu.base, 0xc00u + 4u * kGmuMatch, kGmuCtx);
     mmioStore32 (fGmuSmmu.base, 0x800u + 4u * kGmuMatch, smr);
     __asm__ volatile ("dsb sy" : : : "memory");
+    IOLog ("M2582Gpu: 2: space: sctlr on, stream %u banked\n", kGmuMatch);
 
     uint32_t rSmr = mmioLoad32 (fGmuSmmu.base, 0x800u + 4u * kGmuMatch);
     uint32_t rS2cr = mmioLoad32 (fGmuSmmu.base, 0xc00u + 4u * kGmuMatch);
@@ -2328,13 +2337,19 @@ M2582Gpu::phaseGmuBoot (void)
         words, wrong, inMem, gpuReg (kG8GmuCoreFwVer), kGmuNmiPatchAddr, origInsn,
         origInsn == 0x6008u ? nopInsn : origInsn);
 
+    // The 16 MiB icache block reaches DRAM for the first time here: zeroBlock and the firmware copy
+    // only filled cache lines, so this writeback is the first bus traffic to those pages.
+    IOLog ("M2582Gpu: 2: cleaning icache (%u bytes)\n", fGmuIcache.size);
     cleanCache (fGmuIcache.virt, fGmuIcache.size);
+    IOLog ("M2582Gpu: 2: icache writeback done\n");
     cleanCache (fGmuDebug.virt, fGmuDebug.size);
     __asm__ volatile ("dsb sy" : : : "memory");
+    IOLog ("M2582Gpu: 2: cleanCache done (debug %u)\n", fGmuDebug.size);
 
     if (!spaceEnable ()) {
         return false;
     }
+    IOLog ("M2582Gpu: 2: spaceEnable returned\n");
 
     volatile HfiTableHeader *tbl = (volatile HfiTableHeader *) fGmuHfi.virt;
     tbl->version = 0;
@@ -2371,6 +2386,7 @@ M2582Gpu::phaseGmuBoot (void)
     g11Q[0] = 8u;
     g11Q[2] = kGmuDummyIova + 0x2000u;
     __asm__ volatile ("dsb sy" : : : "memory");
+    IOLog ("M2582Gpu: 2: HFI table and GENERAL_11 queue placed\n");
 
     uint64_t smcOut = ~0ULL;
     int32_t smcRet = smcCall ((1ULL << 30) | (2ULL << 24) | (0x28ULL << 8) | 1ULL,
