@@ -57,8 +57,11 @@
 //                      the TCS that would carry a cx.lvl vote is derived from measured state before
 //                      anything is written to the block that stalls the board when a vote is refused
 //   m2582-gpu-vote=L   issue one cx.lvl vote at level L (hex or decimal, one of the values the command-DB
-//                      scan prints). Off by default: this is the only write in the module aimed at a block
-//                      whose refusal resets the phone, so it is named explicitly every time
+//                      scan prints), and then request the CX domain -- clearing SW_COLLAPSE is only a
+//                      backed request once this kernel holds the rail. Off by default: this is the only
+//                      write in the module aimed at a block whose refusal resets the phone
+//   m2582-gpu-vote-gfx=L  the same for gfx.lvl, which the board's device tree says the GMU's clock HAL
+//                      needs (without it GMU_PWR_CLK_STATUS reads 3 and the firmware gives up)
 //   m2582-gpu-force-base=1  accept a window base that is not this board's
 //
 // Every argument is validated: an unparsable value is refused rather than read as a number, and a
@@ -210,6 +213,7 @@ constexpr uint32_t kCbcrOff          = 1u << 31;   // halt bit, polarity depends
 
 constexpr uint32_t kGdscCollapse     = 1u << 0;    // SW_COLLAPSE: 1 asks for power off
 constexpr uint32_t kGdscPowerOn      = 1u << 31;   // PWR_ON status bit
+constexpr uint32_t kGdscRetainFf     = 1u << 11;   // RETAIN_FF, set by gdsc_retain_ff_on()
 
 // ---- gxclkctl and the GMU, both children of the CX domain -------------------------------------------
 constexpr uint32_t kGxGdscr          = 0x4024;   // gx_clkctl_gx_gdsc.gdscr, base 0x3d64000 -> 0x3d68024
@@ -305,6 +309,8 @@ private:
     void reportRsc (void);
     bool rscActiveTcsIdle (void);
     bool rscVote (uint32_t address, uint32_t value, const char *name);
+    bool requestCxUp (void);
+    void restoreCx (void);
     bool phasePower (uint32_t skip);
 
     Window fGcc{}, fGpucc{}, fGmu{}, fGxClk{}, fCmdDb{}, fRsc{};
@@ -323,6 +329,9 @@ private:
     bool fRestoredValid{false};
     uint32_t fCxLevelAddr{0};
     uint32_t fGfxLevelAddr{0};
+    bool fCxRequested{false};
+    bool fVotedCx{false};
+    uint32_t fCxVoteLevel{0};
     unsigned fLatchFailures{0};
 };
 
@@ -1209,6 +1218,45 @@ M2582Gpu::rscVote (uint32_t address, uint32_t value, const char *name)
     return done;
 }
 
+// Bring CX up once this module holds its rail vote. gdsc.c's own enable path is: get the rail, then clear
+// SW_COLLAPSE with RETAIN_FF set, and do not trust the status bit to come good. We can now do the first
+// part because the vote above is ours, so the second part is no longer the "unqualified write" it was
+// before: it is backed by a level this kernel put there.
+bool
+M2582Gpu::requestCxUp (void)
+{
+    uint32_t gdscr = read32 (fGpucc, kCxGdscr);
+
+    IOLog ("M2582Gpu: CX request: GDSCR was %08x (collapse %u, retain_ff %u)\n", gdscr,
+        (gdscr & kGdscCollapse) ? 1u : 0u, (gdscr & kGdscRetainFf) ? 1u : 0u);
+    if (!writeTracked (fGpucc, kCxGdscr, (gdscr | kGdscRetainFf) & ~kGdscCollapse)) {
+        return false;
+    }
+    // gdsc.c polls this twice and then gives up; 50 ms is generous for a domain the RSC has just been told
+    // to keep alive.
+    bool up = waitBits (fGpucc, kCxGdscr, kGdscPowerOn, kGdscPowerOn, 50000);
+    IOLog ("M2582Gpu: CX request: GDSCR now %08x, status %08x -> %s\n", read32 (fGpucc, kCxGdscr),
+        read32 (fGpucc, kCxGdsHwCtrl), up ? "powered" : "still not reporting powered");
+    return up;
+}
+
+// Give the rail back. The GDSCR is not touched here: requestCxUp() wrote it through writeTracked, so the
+// rollback already puts the collapse bit back where it was found. What the rollback cannot undo is the
+// RPMh vote, which is not a register in any window this module tracks -- level 0 is a real "no vote" entry
+// in this board's cx.lvl table, and releasing it is what a later phase would have to do anyway.
+void
+M2582Gpu::restoreCx (void)
+{
+    if (!fVotedCx || fCxLevelAddr == 0) {
+        return;
+    }
+    IOLog ("M2582Gpu: releasing the cx.lvl vote (was %#x, now 0: no vote)\n", fCxVoteLevel);
+    if (!rscVote (fCxLevelAddr, 0, "cx.lvl release")) {
+        IOLog ("M2582Gpu: the cx.lvl release was refused; the rail stays voted at %#x\n", fCxVoteLevel);
+    }
+    fVotedCx = false;
+}
+
 bool
 M2582Gpu::start (IOService *provider)
 {
@@ -1219,7 +1267,7 @@ M2582Gpu::start (IOService *provider)
     unsigned strictCx = 0;
     unsigned keep = 0;
     unsigned rsc = 1;
-    unsigned long long vote = 0;
+    unsigned long long vote = 0, voteGfx = 0;
     unsigned long long gcc = 0, gpucc = 0, gmu = 0, gxclk = 0, cmddbBase = 0;
 
     // Default off: no argument, no MMIO at all.
@@ -1256,6 +1304,7 @@ M2582Gpu::start (IOService *provider)
     fKeep = keep != 0;
     (void) PE_parse_boot_argn ("m2582-gpu-rsc", &rsc, sizeof (rsc));
     (void) PE_parse_boot_argn ("m2582-gpu-vote", &vote, sizeof (vote));
+    (void) PE_parse_boot_argn ("m2582-gpu-vote-gfx", &voteGfx, sizeof (voteGfx));
 
     // The flags are range-checked too, for the same reason as the phase: `m2582-gpu-cmddb=off` parses
     // as the string "off" (0x66666f), which would leave the scan ON while reading like a request to
@@ -1328,10 +1377,24 @@ M2582Gpu::start (IOService *provider)
                 if (fCxLevelAddr == 0) {
                     IOLog ("M2582Gpu: vote requested but the command DB did not report cx.lvl\n");
                 } else if (!rscVote (fCxLevelAddr, (uint32_t) vote, "cx.lvl")) {
-                    IOLog ("M2582Gpu: the cx.lvl vote was refused; not continuing as if it had landed\n");
+                    IOLog ("M2582Gpu: the cx.lvl vote was refused; not treating CX as reachable\n");
                 } else {
-                    IOLog ("M2582Gpu: cx.lvl is now voted at %#llx; a later phase may find CX up\n", vote);
+                    fVotedCx = true;
+                    fCxVoteLevel = (uint32_t) vote;
+                    IOLog ("M2582Gpu: cx.lvl voted at %#x; CX may now be requested\n", fCxVoteLevel);
                 }
+            }
+            if (voteGfx != 0) {
+                if (fGfxLevelAddr == 0) {
+                    IOLog ("M2582Gpu: gfx.lvl vote requested but the command DB did not report it\n");
+                } else if (!rscVote (fGfxLevelAddr, (uint32_t) voteGfx, "gfx.lvl")) {
+                    IOLog ("M2582Gpu: the gfx.lvl vote was refused\n");
+                }
+            }
+            // Only with the rail voted is clearing SW_COLLAPSE a backed request rather than the unqualified
+            // write the earlier phase deliberately refused to make.
+            if (fVotedCx) {
+                fCxRequested = requestCxUp ();
             }
         } else {
             IOLog ("M2582Gpu: could not map the APSS RSC at %llx; no RSC state reported\n",
@@ -1398,6 +1461,7 @@ M2582Gpu::start (IOService *provider)
         // m2582-gpu-keep=1 is for developing the next phase inside one boot.
         if (!fKeep) {
             unwind ();
+            restoreCx ();
             IOLog ("M2582Gpu: teardown wrote back every register it changed; %u clock source(s) did not "
                 "re-latch\n", fLatchFailures);
             if (fRestoredValid) {
@@ -1417,6 +1481,7 @@ M2582Gpu::start (IOService *provider)
         reportGccGpucc ("the state the phase reached");
         unsigned written = fChangeCount;
         unwind ();
+        restoreCx ();
         IOLog ("M2582Gpu: phase 1 stopped; %u register(s) written back, %u clock source(s) did not "
             "re-latch\n", written, fLatchFailures);
         if (fRestoredValid) {
