@@ -49,6 +49,17 @@ volatile uint32_t native_touch_hid_reports;
 volatile int native_touch_xs[12], native_touch_ys[12], native_touch_ids[12];
 }
 
+// gcc-tuna.c: gcc_qupv3_wrap1_s4_clk is voted in at 0x52008 bit 26 and its halt status lives at
+// 0x183cc (BRANCH_HALT_VOTED, so bit 31 clear means running). Nothing on this side enables it: there is
+// no TLMM or GCC driver in XNU, so the firmware has to have left QUPv3_1 SE4 clocked. Reading gcc is
+// always safe; reading the SE is not, which is the whole reason this check comes first.
+static const uint32_t kGccBase = 0x100000;
+static const uint32_t kGccBytes = 0x20000;
+static const uint32_t kGccQuPv3Wrap1S4Vote = 0x52008;
+static const uint32_t kGccQuPv3Wrap1S4Halt = 0x183cc;
+static const uint32_t kGccS4VoteBit = 1u << 26;
+static const uint32_t kGccHaltBit = 1u << 31;
+
 static const unsigned kDefaultSpiSpeedHz = 1000000;     // [measured] meizu-m2582-touch.dtsi, the child node
 static const unsigned kDefaultSclkHz = 100000000;       // gcc se-clk; overridable, see the header comment
 static const unsigned kDefaultPollMs = 4;               // 120 Hz input, four polls per frame
@@ -153,6 +164,7 @@ private:
     static void writeQUP (void *context, uint32_t reg, uint32_t value);
     static void delayUS (void *context, unsigned us);
     bool mapWindow (uint64_t physical, uint64_t bytes, OSSharedPtr<IOMemoryMap> &map, uintptr_t *base);
+    bool seClockRunning (void);
     void sendEnableReport (void);
 
     struct geni_spi fSpi;
@@ -218,6 +230,25 @@ M2582Touch::mapWindow (uint64_t physical, uint64_t bytes, OSSharedPtr<IOMemoryMa
     return *base != 0;
 }
 
+// Whether QUPv3_1 SE4 is clocked, from gcc alone. A halted branch means the GENI window at 0xa90000 has no
+// clock behind it, and touching it then is the access that hangs the AXI bus on this board.
+bool
+M2582Touch::seClockRunning (void)
+{
+    OSSharedPtr<IOMemoryMap> map;
+    uintptr_t base = 0;
+
+    if (!mapWindow (kGccBase, kGccBytes, map, &base)) {
+        IOLog ("M2582Touch: cannot map gcc to verify the SE clock\n");
+        return false;
+    }
+    uint32_t vote = *(volatile uint32_t *) (base + kGccQuPv3Wrap1S4Vote);
+    uint32_t halt = *(volatile uint32_t *) (base + kGccQuPv3Wrap1S4Halt);
+    IOLog ("M2582Touch: gcc qupv3_wrap1_s4 vote=%08x (bit26 %u) halt=%08x (bit31 %u)\n", vote,
+        (vote & kGccS4VoteBit) ? 1u : 0u, halt, (halt & kGccHaltBit) ? 1u : 0u);
+    return (halt & kGccHaltBit) == 0;
+}
+
 bool
 M2582Touch::start (IOService *provider)
 {
@@ -256,6 +287,20 @@ M2582Touch::start (IOService *provider)
         fSpeedHz = (unsigned) speed;
     }
     fReportEnabled = report == 1;
+
+    // The SE is only touched once gcc says it is clocked. m2582-touch-force=1 is for a boot where the
+    // halt bit is being doubted, not for skipping the check routinely.
+    unsigned touchForce = 0;
+    (void) PE_parse_boot_argn ("m2582-touch-force", &touchForce, sizeof (touchForce));
+    if (!seClockRunning ()) {
+        if (touchForce != 1) {
+            IOLog ("M2582Touch: QUPv3_1 SE4 has no clock (gcc halt bit still set): the firmware has to\n");
+            IOLog ("M2582Touch: enable it first. Not reading the GENI window. Use m2582-touch-force=1 to\n");
+            IOLog ("M2582Touch: override if the halt bit is the thing being doubted.\n");
+            return false;
+        }
+        IOLog ("M2582Touch: SE clock check failed but m2582-touch-force=1; continuing\n");
+    }
 
     uintptr_t seBase = 0, qupBase = 0;
     if (!mapWindow (se, 0x4000, fSeMap, &seBase)) {
@@ -357,7 +402,7 @@ M2582Touch::pollLoop (void *argument, wait_result_t)
             // 1 is "no marker": the controller is idle between reports. Anything else is a real error.
             if ((self->fErrors++ & 0xff) == 0) {
                 IOLog ("M2582Touch: poll error %d (frames=%llu, errors=%llu)\n", result,
-                    self->fFrames, self->fErrors);
+                    (unsigned long long) self->fFrames, (unsigned long long) self->fErrors);
             }
         }
         IOSleep (kDefaultPollMs);

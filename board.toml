@@ -36,7 +36,7 @@ example = false
 # component — it has to be vendored as a board module, and its storage-class/kext-binding
 # builders must come with it. Same for RamBlock/VerifiedRoot, which only matter once a root
 # filesystem exists.
-include = ["ArmDTPlatform", "ArmCpu", "SoftwareAES", "AppleKeyStoreState", "XnuPrelink", "DarwinBoot", "RamBlock", "VerifiedRoot", "GopFramebuffer"]
+include = ["ArmDTPlatform", "ArmCpu", "SoftwareAES", "AppleKeyStoreState", "XnuPrelink", "DarwinBoot", "RamBlock", "VerifiedRoot", "GopFramebuffer", "QcomGeniSpi"]
 
 [userdata]
 # [measured] THIS DEVICE HAS NO userdata PARTITION: the mainline Linux install replaced it with
@@ -98,6 +98,13 @@ archives = [
   # So the default image has neither the symbols nor the table entry; start() would still need
   # m2582-handoff=1. Enable recipe: docs/FEATURES.md §3.0 + §3.1.
   "build-m2582-handoff.py",
+  # The Synaptics TCM touch transport over QUPv3_1 SE4 (drivers/M2582Touch plus the GeniSpi component's
+  # controller code). Built here; it reaches the link line through CONFIG_XNU_EXTRA_LD_ARCHIVES together
+  # with -DXNU_M2582_TOUCH=1, and start() then needs m2582-touch=1. Its first action is to read gcc to
+  # check that the SE has a clock, because this board has no TLMM/GCC driver and touching an unclocked
+  # GENI window hangs the AXI bus.
+  "component:QcomGeniSpi",
+  "build-m2582-touch.py",
   # The Adreno 825 power-up module (drivers/M2582Gpu). Read-only unless `m2582-gpu=1` asks for phase
   # 1, and this list only *builds* it: it reaches the link line through CONFIG_XNU_EXTRA_LD_ARCHIVES
   # (see configs/m2582_defconfig) while the KernelConfigTables entry stays behind XNU_M2582_GPU, which
