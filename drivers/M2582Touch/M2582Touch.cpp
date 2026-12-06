@@ -103,6 +103,10 @@ static const uint32_t kTlmmRegBase = 0x100000;
 static const uint32_t kTlmmCtlStride = 0x1000;
 static const uint32_t kTlmmMuxShift = 2;
 static const uint32_t kTlmmMuxMask = 0xfu << kTlmmMuxShift;
+// pinctrl-msm: msm_gpio_direction_output() writes the level into the io register's out_bit and then sets
+// the ctl register's oe_bit (pinctrl-msm.c:576-602). For this SoC those are bit 1 and bit 9.
+static const uint32_t kTlmmOutBit = 1;
+static const uint32_t kTlmmOeBit = 9;
 static const uint32_t kTlmmSe4Mux = 1u;                     // index of qup1_se4_lX in the pin's funcs
 static const uint32_t kSe4FirstPin = 16;                    // CLK, MOSI, MISO, CS
 static const uint32_t kSe4Pins = 4;
@@ -241,6 +245,7 @@ private:
     uint64_t fFrames;
     uint64_t fErrors;
     uint64_t fNoCfgReports;
+    unsigned fRawDumps;
 };
 
 OSDefineMetaClassAndStructors (M2582Touch, IOService)
@@ -295,6 +300,32 @@ M2582Touch::mapWindow (uint64_t physical, uint64_t bytes, OSSharedPtr<IOMemoryMa
 // Light SE4 and mux its four pins, then verify the clock from gcc's halt bit. Everything here is a
 // register this device's own Linux drivers describe; nothing is guessed, and every value read is printed
 // so a wrong offset shows up as nonsense rather than as a silent no-op.
+// The controller is held in reset until someone drives its reset line, and the vendor tree gives the
+// sequence: assert for reset-active-ms (20), release, then wait reset-delay-ms (200) before the first
+// command (vendor-ref/runtime-dt/live-fdt.dts:20864-20866; it also says reset-on-state = 0, i.e. reset is
+// asserted low, which matches reset-gpios = <&tlmm 189 GPIO_ACTIVE_LOW> in meizu-m2582-touch.dtsi:104).
+// Nothing in this kernel can touch the vdd/avdd rails (no PMIC driver), so if the rails are off this pulse
+// changes nothing and the ATTN line will simply stay high -- which is the judgement line to look at.
+static void
+touchResetPulse (uintptr_t tlmm, uint32_t pin, bool assertLow)
+{
+    volatile uint32_t *ctl = (volatile uint32_t *) (tlmm + kTlmmRegBase + kTlmmCtlStride * pin);
+    uint32_t beforeCtl = ctl[0];
+    uint32_t beforeIo = ctl[1];
+    // Function 0 is plain GPIO; the pull/drive settings stay as the firmware left them.
+    ctl[0] = (beforeCtl & ~kTlmmMuxMask) | (0u << kTlmmMuxShift);
+    ctl[1] = assertLow ? (beforeIo & ~(1u << kTlmmOutBit)) : (beforeIo | (1u << kTlmmOutBit));
+    ctl[0] |= (1u << kTlmmOeBit);
+    __asm__ volatile ("dsb sy" : : : "memory");
+    IOLog ("M2582Touch: reset gpio%u asserted (ctl %08x -> %08x, io %08x -> %08x)\n",
+        pin, beforeCtl, ctl[0], beforeIo, ctl[1]);
+    IOSleep (20);
+    ctl[1] = assertLow ? (ctl[1] | (1u << kTlmmOutBit)) : (ctl[1] & ~(1u << kTlmmOutBit));
+    __asm__ volatile ("dsb sy" : : : "memory");
+    IOLog ("M2582Touch: reset gpio%u released (io=%08x); waiting 200 ms\n", pin, ctl[1]);
+    IOSleep (200);
+}
+
 bool
 M2582Touch::seBringUp (void)
 {
@@ -388,6 +419,19 @@ M2582Touch::seBringUp (void)
                 pin, pin == kGpioTouchAttn ? "ATTN" : "RESET", ctlVal, ioVal,
                 ioVal & 1u, (ioVal >> 1) & 1u, (ctlVal >> 9) & 1u);
         }
+        // Drive the reset line ourselves: without this the controller may never leave reset, and every
+        // command would time out with nothing in the log to say why. m2582-touch-noreset=1 skips it.
+        unsigned noreset = 0;
+        if (PE_parse_boot_argn ("m2582-touch-noreset", &noreset, sizeof (noreset)) && noreset == 1) {
+            IOLog ("M2582Touch: reset pulse skipped (m2582-touch-noreset=1)\n");
+        } else {
+            touchResetPulse (tlmm, kGpioTouchReset, true);
+            volatile uint32_t *rstCtl =
+                (volatile uint32_t *) (tlmm + kTlmmRegBase + kTlmmCtlStride * kGpioTouchReset);
+            IOLog ("M2582Touch: after reset gpio%u ctl=%08x io=%08x; ATTN in=%u\n", kGpioTouchReset,
+                rstCtl[0], rstCtl[1],
+                *(volatile uint32_t *) (tlmm + kTlmmRegBase + kTlmmCtlStride * kGpioTouchAttn + 4) & 1u);
+        }
     }
 
     // The clock is only real once the halt bit clears; that read is the gate for everything after.
@@ -460,6 +504,7 @@ M2582Touch::start (IOService *provider)
     fFrames = 0;
     fErrors = 0;
     fNoCfgReports = 0;
+    fRawDumps = 0;
     fSclkHz = kDefaultSclkHz;
     fSpeedHz = kDefaultSpiSpeedHz;
 
@@ -720,6 +765,12 @@ M2582Touch::bringUpGpi (uint64_t gpiPhys, uintptr_t seBase, uintptr_t qupBase)
         fGpiSlab = nullptr;
         return false;
     }
+    // The SE clock-source index that CONFIG0 carries. Reference derives it from the SE rate table; until
+    // that is ported, keep 0 and let m2582-touch-clksrc=1|5 probe the alternatives on hardware.
+    unsigned clkSrcArg = 0;
+    if (PE_parse_boot_argn ("m2582-touch-clksrc", &clkSrcArg, sizeof (clkSrcArg)) && clkSrcArg <= 0xfu) {
+        fGpiSpi.clk_src = clkSrcArg;
+    }
     rc = gpi_spi_setup (&fGpiSpi, fSpeedHz, fSclkHz, 0 /* mode */, 0 /* cs */, 8 /* bpw */);
     if (rc != 0) {
         IOLog ("M2582Touch: gpi_spi_setup(%u,%u) failed rc=%d\n", fSpeedHz, fSclkHz, rc);
@@ -727,9 +778,10 @@ M2582Touch::bringUpGpi (uint64_t gpiPhys, uintptr_t seBase, uintptr_t qupBase)
         fGpiSlab = nullptr;
         return false;
     }
-    IOLog ("M2582Touch: GPI SPI ready gpii=%u proto=%u fw=%x qup=%x slab=%llx div=%u ch0=%u ch1=%u ev=%u\n",
+    IOLog ("M2582Touch: GPI SPI ready gpii=%u proto=%u fw=%x qup=%x slab=%llx div=%u clk_src=%u "
+        "ch0=%u ch1=%u ev=%u\n",
         fGpiSpi.gpii, fGpiSpi.info.protocol, fGpiSpi.info.fw_revision, fGpiSpi.info.qup_hw_version,
-        (unsigned long long) slabPhys, fGpiSpi.clk_div,
+        (unsigned long long) slabPhys, fGpiSpi.clk_div, fGpiSpi.clk_src,
         fGpiSpi.last_ch0_state, fGpiSpi.last_ch1_state, fGpiSpi.last_ev_state);
     return true;
 }
@@ -833,6 +885,18 @@ M2582Touch::tcmV1Command (uint8_t cmd, const uint8_t *payload, uint16_t payloadL
         }
         if (code == TCM_STATUS_BUSY) {
             continue;
+        }
+        // One raw dump per command: whether the controller appends a CRC is decided by the firmware (the
+        // vendor driver sniffs the IDENTIFY reply for the 0x5a5a marker and switches modes), so the only
+        // way to know which mode we are in is to look at the bytes and at whether the trailer is 0x5a.
+        if (fRawDumps++ < 4u) {
+            uint8_t first[8] = { 0 };
+            unsigned n = len < sizeof (first) ? len : (unsigned) sizeof (first);
+            for (unsigned i = 0; i < n; i++) {
+                first[i] = fBuffer[TCM_MESSAGE_HEADER + i];
+            }
+            IOLog ("M2582Touch: cmd 0x%02x -> code 0x%02x len=%u eom=%u raw=%02x%02x%02x%02x\n",
+                cmd, code, len, eomOk ? 1u : 0u, first[0], first[1], first[2], first[3]);
         }
         if (code >= TCM_REPORT_IDENTIFY) {
             if (cmd == TCM_CMD_IDENTIFY && code == TCM_REPORT_IDENTIFY) {

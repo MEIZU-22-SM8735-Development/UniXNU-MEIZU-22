@@ -383,6 +383,9 @@ int gpi_spi_setup(struct gpi_spi *s, unsigned speed_hz, unsigned sclk_hz,
     }
     s->speed_hz = speed_hz;
     s->sclk_hz = sclk_hz;
+    // CONFIG0 carries the SE clock-source index; the reference derives it from the SE rate table
+    // (spi-geni-qcom.c:403-437). Left to the caller (gpi_spi.clk_src) so a bring-up can try another index
+    // without a rebuild of this layer.
     s->clk_div = (unsigned)div;
     s->mode = mode;
     s->cs = cs;
@@ -446,7 +449,7 @@ int gpi_spi_transfer(struct gpi_spi *s, const uint8_t *tx, uint8_t *rx,
 
     if (s->config_dirty) {
         uint32_t c0[4];
-        gpi_build_spi_config0_tre(c0, s->cur_bpw, s->mode, 0u, s->clk_div);
+        gpi_build_spi_config0_tre(c0, s->cur_bpw, s->mode, s->clk_src, s->clk_div);
         ring_write_tre(tx_ring, &s->tx_wp_idx, c0);
         s->config_dirty = 0;
     }

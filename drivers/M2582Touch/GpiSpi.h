@@ -143,6 +143,7 @@ struct gpi_spi {
     unsigned sclk_hz;
     unsigned speed_hz;
     unsigned clk_div;
+    unsigned clk_src;       // CONFIG0 clock-source index; 0 unless the bring-up overrides it
     unsigned cur_bpw;
     unsigned mode;
     unsigned cs;
