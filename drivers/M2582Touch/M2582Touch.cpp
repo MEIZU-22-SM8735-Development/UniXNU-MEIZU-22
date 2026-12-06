@@ -8,10 +8,10 @@
 //   this file                      -> SE4 mapping, TCM2 message loop, report decode
 //   HID glue (sheng's NativeInput) -> reads the seqlock below
 //
-// Default off, twice over. The archive is not in this board's `archives` list and the
-// KernelConfigTables entry that lets IOKit match it is behind XNU_M2582_TOUCH (see
-// docs/FEATURES.md); even when both are on, start() returns false unless the command line carries
-// m2582-touch=1.
+// Built and linked by this board now: build-m2582-touch.py is in [kernel] archives,
+// CONFIG_XNU_EXTRA_LD_ARCHIVES force-loads the result, and the KernelConfigTables entry is compiled in
+// because configs/m2582_defconfig defines XNU_M2582_TOUCH=1. It still does nothing without
+// m2582-touch=1 on the command line: start() returns before its first MMIO.
 //
 // The controller's address cannot come from the device tree: the ADT converter refuses to export
 // spi@a90000 (0xa90000 sits below the 16 MiB arm-io window base, see dts/m2582.dts), so the two
@@ -23,6 +23,8 @@
 //   m2582-touch-sclk=100000000     input clock of the SE (gcc's se-clk; not derivable offline)
 //   m2582-touch-speed=1000000      SPI clock to request (the mainline node asks for 1 MHz)
 //   m2582-touch-report=1           also send ENABLE_REPORT and consume touch reports
+//   m2582-touch-force=1            continue even if SE4 never reports clocked (for a boot whose purpose
+//                                  is to doubt that halt bit)
 //
 // Probe-only (the default once enabled) reads frames and logs what it sees. That is deliberate: the
 // SET_REPORT_CONFIG opcode is *not* one of the verified constants in TcmFrame.h, and a controller

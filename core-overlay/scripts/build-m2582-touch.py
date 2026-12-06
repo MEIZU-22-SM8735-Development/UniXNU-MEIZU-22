@@ -14,8 +14,9 @@ Staging, because a defconfig may only name paths inside the build tree:
 
   build/m2582-touch/libM2582Touch.a
 
-The module is *not* in board.toml's archives by default, and QcomGeniSpi is not in the component
-list either: see docs/FEATURES.md §3.2 for the enable recipe. Nothing here touches hardware; the
+The module is in board.toml's [kernel] archives and QcomGeniSpi is in [components] include; the
+defconfig force-loads the archive and defines XNU_M2582_TOUCH, so the class matches at boot and then
+does nothing without m2582-touch=1. See docs/FEATURES.md §3.2 for the arguments. Nothing here touches hardware; the
 service itself returns false without m2582-touch=1.
 """
 import argparse
@@ -97,6 +98,15 @@ def main():
         record = json.loads(record_path.read_text().strip().rstrip(','))
         output = staged / (source.stem + '.o')
         command = build.compile_command(record, source, output, includes, [])
+        if sys.platform == 'linux':
+            # Linux's XNU toolchain injects its own Darwin deployment target, which collides with the OS
+            # profile minimum in the compile record; XNU's own OSDefineMetaClassAndStructors expansion also
+            # trips -Wmissing-designated-field-initializers, which Apple's clang does not enable. Both are
+            # toolchain differences, so only those two are excused and -Werror stays on for everything else.
+            # The GPU and source-storage recipes carry the same shim for the same reason.
+            command = [arg for arg in command
+                       if not arg.startswith(('-mios-version-min=', '-miphoneos-version-min='))]
+            command.append('-Wno-missing-designated-field-initializers')
         result = subprocess.run(command, cwd=record['directory'], text=True,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         if result.returncode:
