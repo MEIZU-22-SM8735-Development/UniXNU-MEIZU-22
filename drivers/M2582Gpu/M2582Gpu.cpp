@@ -52,6 +52,10 @@
 //                      the CX domain is up (the default trusts the GDSCR, which is the only bit the
 //                      Linux code does not itself disown)
 //   m2582-gpu-cmddb=0  skip the read-only AOP command-DB scan (it runs by default: it is RAM)
+//   m2582-gpu-rsc=0    skip the read-only APSS RSC probe (also on by default). It reports the
+//                      controller version, the TCS count and every TCS's control/status word, so
+//                      the TCS that would carry a cx.lvl vote is derived from measured state before
+//                      anything is written to the block that stalls the board when a vote is refused
 //   m2582-gpu-force-base=1  accept a window base that is not this board's
 //
 // Every argument is validated: an unparsable value is refused rather than read as a number, and a
@@ -75,6 +79,29 @@ constexpr uint64_t kGpuccBase   = 0x3d90000;   // gpucc: clock-controller@3d9000
 constexpr uint64_t kGmuBase     = 0x3d37000;   // gmu: gmu@3d37000, 0x68000
 constexpr uint64_t kGxClkBase   = 0x3d64000;   // gxclkctl: clock-controller@3d64000, 0x6000
 constexpr uint64_t kCmdDbBase   = 0x81c60000;  // aop_cmd_db_region@81c60000, 0x20000, no-map
+
+// The APSS RSC's drv@2, which is the channel the AP uses for active-only votes
+// (live device tree: apps_rsc@17a00000, drv@2 with qcom,tcs-offset 0xd00 and qcom,tcs-distance 0x2a0).
+// Reading it is how the next step is de-risked: the RSC is the block that stalls the board when a vote is
+// refused, so its version, TCS count and per-TCS state are measured before anything is written.
+constexpr uint64_t kRscBase     = 0x17a20000;
+constexpr uint32_t kRscBytes    = 0x10000;
+constexpr uint32_t kRscTcsOff   = 0xd00;
+constexpr uint32_t kRscTcsStride = 0x2a0;
+constexpr uint32_t kRscId       = 0x00;    // RSC_DRV_ID: major in bits 16..23, minor in 8..15
+constexpr uint32_t kRscPrtnChld = 0x0c;    // DRV_PRNT_CHLD_CONFIG: TCS count and commands per TCS
+constexpr uint32_t kRscNumTcsShift = 6;    // per drv id, 6 bits
+constexpr uint32_t kRscNcptShift   = 27;   // 5 bits
+// Register offsets inside a TCS, as rpmh-rsc.c lays them out for a version >= 3 controller.
+constexpr uint32_t kRscV3Control   = 0x24;
+constexpr uint32_t kRscV3Status    = 0x28;
+constexpr uint32_t kRscV3CmdEnable = 0x2c;
+constexpr uint32_t kRscV2Control   = 0x14;
+constexpr uint32_t kRscV2Status    = 0x18;
+constexpr uint32_t kRscV2CmdEnable = 0x1c;
+constexpr uint32_t kRscAmcEnable   = 1u << 16;
+constexpr uint32_t kRscAmcTrigger  = 1u << 24;
+constexpr uint32_t kRscMaxTcs      = 16;
 
 constexpr uint32_t kGccBytes    = 0x80000;
 constexpr uint32_t kGpuccBytes  = 0x9800;
@@ -256,9 +283,11 @@ private:
     bool cXPowered (uint32_t *gdscr, uint32_t *status);
     void reportGpuBlock (const char *when);
     void reportCmdDb (void);
+    void reportRsc (void);
+    bool rscActiveTcsIdle (void);
     bool phasePower (uint32_t skip);
 
-    Window fGcc{}, fGpucc{}, fGmu{}, fGxClk{}, fCmdDb{};
+    Window fGcc{}, fGpucc{}, fGmu{}, fGxClk{}, fCmdDb{}, fRsc{};
     Change fChanges[kMaxChanges]{};
     unsigned fChangeCount{0};
     uint32_t fPhase{0};
@@ -1008,6 +1037,73 @@ M2582Gpu::phasePower (uint32_t skip)
         read32 (fGcc, kGccDdrssGpuAxiCbcr), read32 (fGcc, kGccGpuGemnocGfxCbcr));
     return sources;
 }
+
+// The APSS RSC, read only. Two things this establishes before anything is written to it:
+//
+//   1. the controller version, which decides whether a TCS register is at 0x14/0x18/0x1c or 0x24/0x28/0x2c
+//      (rpmh-rsc.c reads RSC_DRV_ID and picks the table by major version);
+//   2. how many TCSes exist and what they currently look like.
+//
+// The TCS that carries an active-only vote is not a register the AP can pick freely: it is assigned by the
+// vendor's qcom,tcs-config, whose five (type, count) pairs on this board are (2,3) (0,2) (1,2) (3,0) (4,1).
+// Walking them in order and skipping CONTROL_TCS leaves WAKE 0..2, MASTER 3..4, SLEEP 5..6 and ACTIVE 7 --
+// the derivation is printed so a wrong assumption is visible in the log instead of being a surprise in the
+// write path.
+void
+M2582Gpu::reportRsc (void)
+{
+    if (fRsc.base == nullptr) {
+        return;
+    }
+    uint32_t id = read32 (fRsc, kRscId);
+    uint32_t major = (id >> 16) & 0xffu;
+    uint32_t minor = (id >> 8) & 0xffu;
+    uint32_t control = (major >= 3) ? kRscV3Control : kRscV2Control;
+    uint32_t status = (major >= 3) ? kRscV3Status : kRscV2Status;
+    uint32_t cmdEnable = (major >= 3) ? kRscV3CmdEnable : kRscV2CmdEnable;
+    uint32_t config = read32 (fRsc, kRscPrtnChld);
+    uint32_t tcsCount = (config >> kRscNumTcsShift) & 0x3fu;
+    uint32_t ncpt = (config >> kRscNcptShift) & 0x1fu;
+
+    IOLog ("M2582Gpu: rsc id=%08x (v%u.%u) config=%08x tcs=%u cmds_per_tcs=%u\n", id, major, minor,
+        config, tcsCount, ncpt);
+    IOLog ("M2582Gpu: rsc offsets taken from the v%u table: control=%#x status=%#x cmd_enable=%#x\n",
+        (major >= 3) ? 3u : 2u, control, status, cmdEnable);
+    if (tcsCount == 0 || tcsCount > kRscMaxTcs) {
+        IOLog ("M2582Gpu: rsc reports %u TCSes, which is not a usable count; not reading them\n",
+            tcsCount);
+        return;
+    }
+    for (uint32_t tcs = 0; tcs < tcsCount; tcs++) {
+        uint32_t base = kRscTcsOff + kRscTcsStride * tcs;
+        uint32_t ctl = read32 (fRsc, base + control);
+        uint32_t st = read32 (fRsc, base + status);
+        uint32_t en = read32 (fRsc, base + cmdEnable);
+        IOLog ("M2582Gpu: rsc tcs%u control=%08x status=%08x cmd_enable=%08x%s\n", tcs, ctl, st, en,
+            (ctl & (kRscAmcEnable | kRscAmcTrigger)) ? " (amc busy/enabled)" : "");
+    }
+    // From this board's qcom,tcs-config, in the vendor's five-type enumeration.
+    IOLog ("M2582Gpu: rsc active-only TCS is derived as id 7 (WAKE 0-2, MASTER 3-4, SLEEP 5-6, "
+        "CONTROL none, ACTIVE 7); nothing has been written to it\n");
+}
+
+// Is the RSC's active-only TCS idle, i.e. is there a state where a vote could be issued at all? Reported
+// only: a write here is the step that can stall the RSC, so it stays gated on a boot argument of its own.
+bool
+M2582Gpu::rscActiveTcsIdle (void)
+{
+    if (fRsc.base == nullptr) {
+        return false;
+    }
+    uint32_t id = read32 (fRsc, kRscId);
+    uint32_t major = (id >> 16) & 0xffu;
+    uint32_t control = (major >= 3) ? kRscV3Control : kRscV2Control;
+    uint32_t base = kRscTcsOff + kRscTcsStride * 7u;
+    uint32_t ctl = read32 (fRsc, base + control);
+
+    return (ctl & (kRscAmcEnable | kRscAmcTrigger)) == 0;
+}
+
 bool
 M2582Gpu::start (IOService *provider)
 {
@@ -1017,6 +1113,7 @@ M2582Gpu::start (IOService *provider)
     unsigned force = 0;
     unsigned strictCx = 0;
     unsigned keep = 0;
+    unsigned rsc = 1;
     unsigned long long gcc = 0, gpucc = 0, gmu = 0, gxclk = 0, cmddbBase = 0;
 
     // Default off: no argument, no MMIO at all.
@@ -1051,14 +1148,15 @@ M2582Gpu::start (IOService *provider)
     fStrictCx = strictCx != 0;
     (void) PE_parse_boot_argn ("m2582-gpu-keep", &keep, sizeof (keep));
     fKeep = keep != 0;
+    (void) PE_parse_boot_argn ("m2582-gpu-rsc", &rsc, sizeof (rsc));
 
     // The flags are range-checked too, for the same reason as the phase: `m2582-gpu-cmddb=off` parses
     // as the string "off" (0x66666f), which would leave the scan ON while reading like a request to
     // turn it off. Only the exact values below are accepted.
-    if (cmddb > 1 || force > 1 || strictCx > 1 || keep > 1 || (skip & ~0x1fu) != 0) {
+    if (cmddb > 1 || force > 1 || strictCx > 1 || keep > 1 || rsc > 1 || (skip & ~0x1fu) != 0) {
         IOLog ("M2582Gpu: refusing to run. As parsed: m2582-gpu=%u m2582-gpu-cmddb=%u "
-            "m2582-gpu-force-base=%u m2582-gpu-strict-cx=%u m2582-gpu-keep=%u m2582-gpu-skip=%#x\n",
-            phase, cmddb, force, strictCx, keep, skip);
+            "m2582-gpu-rsc=%u m2582-gpu-force-base=%u m2582-gpu-strict-cx=%u m2582-gpu-keep=%u "
+            "m2582-gpu-skip=%#x\n", phase, cmddb, rsc, force, strictCx, keep, skip);
         IOLog ("M2582Gpu: cmddb/force-base/strict-cx/keep take 0 or 1; skip takes the low five bits. "
             "A non-numeric value is copied in as text, so check the ones you meant to pass\n");
         return false;
@@ -1111,6 +1209,19 @@ M2582Gpu::start (IOService *provider)
         cfgAhbBefore, read32 (fGcc, kGccGpuCfgAhbCbcr));
 
     reportGccGpucc ("before");
+    if (rsc != 0) {
+        if (mapWindow (fRsc, "rsc", kRscBase, kRscBytes)) {
+            reportRsc ();
+            IOLog ("M2582Gpu: rsc active-only TCS is %s; no vote is issued by this module yet\n",
+                rscActiveTcsIdle () ? "idle (a vote would be accepted)" : "BUSY (a vote now would be "
+                "refused)");
+        } else {
+            IOLog ("M2582Gpu: could not map the APSS RSC at %llx; no RSC state reported\n",
+                (unsigned long long) kRscBase);
+        }
+    } else {
+        IOLog ("M2582Gpu: RSC probe disabled (m2582-gpu-rsc=0)\n");
+    }
     if (cmddb == 0) {
         IOLog ("M2582Gpu: command DB scan disabled (m2582-gpu-cmddb=0); no rail data reported\n");
     } else {
