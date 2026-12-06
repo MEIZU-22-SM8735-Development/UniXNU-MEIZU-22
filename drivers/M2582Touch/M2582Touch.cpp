@@ -444,6 +444,18 @@ M2582Touch::start (IOService *provider)
     fSpi.poll_limit = 100000;
     fSpi.poll_only = 1;
 
+    // The one read that decides whether SPI on this SE can work at all: GENI_IF_DISABLE_RO's
+    // FIFO_IF_DISABLE bit. Linux measured this SE reporting it set, which makes FIFO mode impossible and
+    // leaves GPI DMA as the only transport. Reading it here turns that into our own measurement, and it
+    // is safe now because seBringUp() has established the clock.
+    {
+        uint32_t ifDisable = *(volatile uint32_t *) (seBase + 0x64);
+        IOLog ("M2582Touch: GENI_IF_DISABLE_RO=%08x fifo_if_disable=%u -> %s\n", ifDisable,
+            ifDisable & 1u,
+            (ifDisable & 1u) ? "FIFO mode is unavailable; this SE needs GPI DMA"
+                             : "FIFO mode is available");
+    }
+
     int result = geni_spi_init (&fSpi);
     if (result != 0) {
         IOLog ("M2582Touch: geni_spi_init failed: %d\n", result);
