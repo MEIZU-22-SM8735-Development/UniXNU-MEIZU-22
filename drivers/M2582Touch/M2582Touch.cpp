@@ -56,7 +56,8 @@ volatile int native_touch_xs[12], native_touch_ys[12], native_touch_ids[12];
 //   gcc-tuna.c  gcc_qupv3_wrap1_s4_clk_src   cmd_rcgr 0x183dc, hid_width 5, mnd_width 16, .hw_clk_ctrl
 //               gcc_qupv3_wrap1_s4_clk       enable_reg 0x52008 bit 26, halt_reg 0x183cc, HALT_VOTED
 //               ftbl_gcc_qupv3_wrap1_s0_clk_src  100 MHz = GPLL0 main / 6  -> source 1, divider field 11
-//   pinctrl-tuna.c  ctl_reg = 0x1000 * pin, mux_bit 2 (a 4-bit function field); for gpio 16..19 the
+//   pinctrl-tuna.c  ctl_reg = 0x100000 + 0x1000 * pin (this SoC has a non-zero REG_BASE), mux_bit
+//              2 (a 4-bit function field); for gpio 16..19 the
 //               function qup1_se4_l0..l3 is funcs[1], i.e. mux value 1
 //   meizu-m2582-touch.dtsi  SPI4 on gpio 16/17/18/19, INT gpio 176, RESET gpio 189
 //
@@ -69,6 +70,9 @@ static const uint32_t kGccSe4Rcgr = 0x183dc;                // RCG command regis
 static const uint32_t kGccSe4Vote = 0x52008;
 static const uint32_t kGccSe4Halt = 0x183cc;
 static const uint32_t kGccSe4VoteBit = 1u << 26;
+static const uint32_t kGccWrapperCoreBit = 1u << 19;   // gcc_qupv3_wrap1_core_clk
+static const uint32_t kGccWrapperAhbBits = (1u << 18) | (1u << 17);  // M_AHB / S_AHB
+static const uint32_t kGccWrapperHalt = 0x23008;       // gcc_qupv3_wrap1_core_clk halt
 static const uint32_t kGccHaltBit = 1u << 31;
 static const uint32_t kGccNocFsmMask = 0x70000000u;   // CBCR_NOC_FSM_STATUS, GENMASK(30,28)
 static const uint32_t kGccNocFsmOn = 0x20000000u;     // FSM_STATUS_ON
@@ -206,6 +210,7 @@ private:
     volatile bool fRunning;
     volatile bool fReportEnabled;
     volatile bool fExited;
+    bool fGccMapped;
     thread_t fThread;
     unsigned fSclkHz;
     unsigned fSpeedHz;
@@ -271,10 +276,12 @@ M2582Touch::seBringUp (void)
     OSSharedPtr<IOMemoryMap> gccMap, tlmmMap;
     uintptr_t gcc = 0, tlmm = 0;
 
+    fGccMapped = false;
     if (!mapWindow (kGccBase, kGccBytes, gccMap, &gcc)) {
         IOLog ("M2582Touch: cannot map gcc; the SE cannot be brought up\n");
         return false;
     }
+    fGccMapped = true;
 
     // The clock source: GPLL0 main divided by six. Same read-modify-write the GPU module uses, including
     // the hardware-control bit this RCG declares.
@@ -318,11 +325,18 @@ M2582Touch::seBringUp (void)
         *(volatile uint32_t *) (gcc + kGccSe4Rcgr),
         *(volatile uint32_t *) (gcc + kGccSe4Rcgr + 4), latched ? "latched" : "did not latch");
 
-    // The branch: a vote bit here, not a plain enable.
+    // The branch: a vote bit here, not a plain enable. The wrapper needs its own core clock voted in the
+    // same register (bit 19) or the SE registers are not reachable even with the SE branch running, and
+    // the board's DT also names the wrapper's M/S AHB clocks (bits 18 and 17).
     uint32_t vote = *(volatile uint32_t *) (gcc + kGccSe4Vote);
-    *(volatile uint32_t *) (gcc + kGccSe4Vote) = vote | kGccSe4VoteBit;
+    uint32_t wanted = kGccSe4VoteBit | kGccWrapperCoreBit | kGccWrapperAhbBits;
+    *(volatile uint32_t *) (gcc + kGccSe4Vote) = vote | wanted;
     __asm__ volatile ("dsb sy" : : : "memory");
-    IOLog ("M2582Touch: se4 vote %08x -> %08x\n", vote, *(volatile uint32_t *) (gcc + kGccSe4Vote));
+    IOLog ("M2582Touch: se4/wrapper vote %08x -> %08x (se4 bit26, wrapper core bit19, ahb bits %#x)\n",
+        vote, *(volatile uint32_t *) (gcc + kGccSe4Vote), kGccWrapperAhbBits);
+    uint32_t wrapperHalt = *(volatile uint32_t *) (gcc + kGccWrapperHalt);
+    IOLog ("M2582Touch: wrapper core halt=%08x (%s)\n", wrapperHalt,
+        (wrapperHalt & kGccHaltBit) ? "halted" : "running");
 
     // Pins: mux value 1 selects qup1_se4_lX on each of the four, and the rest of the control register
     // (pull, drive strength, OE) is left as the firmware left it.
@@ -375,6 +389,7 @@ M2582Touch::start (IOService *provider)
     fRunning = false;
     fReportEnabled = false;
     fExited = false;
+    fGccMapped = false;
     fThread = THREAD_NULL;
     fFrames = 0;
     fErrors = 0;
@@ -404,12 +419,16 @@ M2582Touch::start (IOService *provider)
     unsigned touchForce = 0;
     (void) PE_parse_boot_argn ("m2582-touch-force", &touchForce, sizeof (touchForce));
     if (!seBringUp ()) {
-        if (touchForce != 1) {
-            IOLog ("M2582Touch: SE4 did not come up; not reading the GENI window (m2582-touch-force=1 "
-                "overrides)\n");
+        // The override exists for one doubt: whether the halt bit tells the truth. It must not cover a
+        // failure to map gcc at all -- then nothing was clocked, and reading the GENI window is the
+        // unclocked access that hangs the AXI bus.
+        if (touchForce != 1 || !fGccMapped) {
+            IOLog ("M2582Touch: SE4 did not come up (%s); not reading the GENI window\n",
+                fGccMapped ? "clock/latch failed; m2582-touch-force=1 overrides only the clock verdict"
+                          : "gcc could not be mapped at all");
             return false;
         }
-        IOLog ("M2582Touch: SE4 did not report clocked but m2582-touch-force=1; continuing\n");
+        IOLog ("M2582Touch: SE clock verdict overridden by m2582-touch-force=1; continuing\n");
     }
 
     uintptr_t seBase = 0, qupBase = 0;
