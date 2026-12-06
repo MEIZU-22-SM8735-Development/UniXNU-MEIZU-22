@@ -230,6 +230,10 @@ jobs:
             --tree "$tree" \
             --kernel "UniXNU/out/m2582/$OS_PROFILE/m2582/kernel/kernel.macho" \
             --report "UniXNU/out/m2582/$OS_PROFILE/m2582/kernel/kernel.json"
+          python3 device/scripts/check-hid-bindings.py \
+            --report "UniXNU/out/m2582/$OS_PROFILE/m2582/kernel/kernel.json" \
+            --spec device/core-overlay/scripts/hid-device-24A446.json \
+            --build-report "$tree/build/m2582-hid/build-report.json"
 
       - name: Embed the payload for the m2582 bootloader
         env:

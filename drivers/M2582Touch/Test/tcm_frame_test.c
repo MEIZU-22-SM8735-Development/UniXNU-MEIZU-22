@@ -189,6 +189,63 @@ static void test_commands(void)
     CHECK(tcm_command_disable_report() == 0x06);
 }
 
+static void test_v1_config_and_app_info(void)
+{
+    printf("v1 config and app info\n");
+    // TouchComm v1 config: active count (8b), vendor entity 0xca (112b = 0x70 > 32!),
+    // foreach_active (id:4, cls:4, x:12, y:12), pad_to_next_byte, end.
+    uint8_t raw_cfg[] = {
+        TOUCH_NUM_OF_ACTIVE_OBJECTS, 8,
+        0xca, 0x70,
+        TOUCH_FOREACH_ACTIVE_OBJECT, 0,
+        TOUCH_OBJECT_N_INDEX, 4,
+        TOUCH_OBJECT_N_CLASSIFICATION, 4,
+        TOUCH_OBJECT_N_X_POSITION, 12,
+        TOUCH_OBJECT_N_Y_POSITION, 12,
+        TOUCH_FOREACH_END, 0,
+        TOUCH_PAD_TO_NEXT_BYTE, 0,
+        TOUCH_END, 0,
+    };
+    TcmEntity cfg[TCM_MAX_ENTITIES];
+    size_t cfg_len = 0;
+    CHECK(tcm_parse_v1_config(raw_cfg, sizeof raw_cfg, cfg, TCM_MAX_ENTITIES, &cfg_len));
+    CHECK(cfg_len == 10);
+    CHECK(cfg[1].code == 0xca && cfg[1].bits == 0x70);
+
+    // Odd length rejected.
+    CHECK(!tcm_parse_v1_config(raw_cfg, sizeof raw_cfg - 1, cfg, TCM_MAX_ENTITIES, &cfg_len));
+
+    // Zero fingers: active_objects == 0 skips foreach body cleanly even with trailing zero bytes.
+    uint8_t zero_payload[24];
+    TcmReport report;
+    memset(zero_payload, 0, sizeof zero_payload);
+    CHECK(tcm_report_decode(cfg, cfg_len, zero_payload, sizeof zero_payload, &report) == TCM_OK);
+    CHECK(report.has_active_count && report.active_objects == 0 && report.count == 0);
+
+    // One finger after 8-bit count + 112-bit vendor entity (= 15 bytes before foreach!).
+    uint8_t one_payload[32];
+    memset(one_payload, 0, sizeof one_payload);
+    put_bits(one_payload, 0, 8, 1);
+    put_bits(one_payload, 120, 4, 2);      // id = 2
+    put_bits(one_payload, 124, 4, 1);      // cls = 1
+    put_bits(one_payload, 128, 12, 600);   // x = 600
+    put_bits(one_payload, 140, 12, 1335);  // y = 1335
+    CHECK(tcm_report_decode(cfg, cfg_len, one_payload, sizeof one_payload, &report) == TCM_OK);
+    CHECK(report.count == 1 && report.objects[0].id == 2);
+    CHECK(report.objects[0].x == 600 && report.objects[0].y == 1335);
+
+    // App info offsets +32/+34/+36.
+    uint8_t app_info[40];
+    memset(app_info, 0, sizeof app_info);
+    app_info[32] = 1200 & 0xff; app_info[33] = 1200 >> 8;
+    app_info[34] = 2670 & 0xff; app_info[35] = 2670 >> 8;
+    app_info[36] = 8; app_info[37] = 0;
+    uint16_t mx = 0, my = 0, mo = 0;
+    CHECK(tcm_v1_parse_app_info(app_info, sizeof app_info, &mx, &my, &mo));
+    CHECK(mx == 1200 && my == 2670 && mo == 8);
+    CHECK(!tcm_v1_parse_app_info(app_info, 37, &mx, &my, &mo));
+}
+
 int main(void)
 {
     test_bit_order();
@@ -197,6 +254,7 @@ int main(void)
     test_report_limits();
     test_message_header();
     test_commands();
+    test_v1_config_and_app_info();
     if (failures) {
         printf("%u check(s) failed\n", failures);
         return 1;

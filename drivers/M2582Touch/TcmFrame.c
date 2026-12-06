@@ -126,8 +126,14 @@ TcmResult tcm_report_decode(const TcmEntity *config, size_t config_length,
             in_foreach_active = true;
             in_foreach_object = false;
             objects = 0;
-            if (report->count == 0 && report->has_active_count) {
-                objects = 0;   // the body starts at the first object again
+            if (report->has_active_count && report->active_objects == 0) {
+                while (index < config_length && config[index].code != TOUCH_FOREACH_END) {
+                    index++;
+                }
+                if (index < config_length && config[index].code == TOUCH_FOREACH_END) {
+                    index++;
+                }
+                in_foreach_active = false;
             }
             continue;
 
@@ -183,16 +189,30 @@ TcmResult tcm_report_decode(const TcmEntity *config, size_t config_length,
             break;
         }
 
-        // Every other entity carries a width and a value; a width outside 1..32 is a broken config.
+        // Every other entity carries a width and a value; zero width is invalid, and >32 bits is only
+        // permitted for unconsumed (e.g. vendor 0xca/112-bit) fields that we advance past without
+        // unpacking into a 32-bit integer.
         {
             uint8_t bits = config[index].bits;
-            if (bits == 0 || bits > 32) {
+            bool consumed = (code == TOUCH_NUM_OF_ACTIVE_OBJECTS ||
+                             code == TOUCH_OBJECT_N_INDEX ||
+                             code == TOUCH_OBJECT_N_CLASSIFICATION ||
+                             code == TOUCH_OBJECT_N_X_POSITION ||
+                             code == TOUCH_OBJECT_N_Y_POSITION);
+            if (bits == 0 || (consumed && bits > 32)) {
                 return TCM_BAD_CONFIG;
             }
-            uint32_t value = 0;
-            bool read;
             index++;
-            read = tcm_read_bits(payload, payload_bytes, offset, bits, &value);
+            if (!consumed) {
+                if ((size_t)bits > payload_bytes * 8u - offset) {
+                    report->truncated = true;
+                    return TCM_OK;
+                }
+                offset += bits;
+                continue;
+            }
+            uint32_t value = 0;
+            bool read = tcm_read_bits(payload, payload_bytes, offset, bits, &value);
             if (!read) {
                 report->truncated = true;
                 return TCM_OK;
@@ -238,4 +258,59 @@ uint8_t tcm_command_enable_report(void)
 uint8_t tcm_command_disable_report(void)
 {
     return TCM_CMD_DISABLE_REPORT;
+}
+
+bool tcm_parse_v1_config(const uint8_t *payload, size_t payload_bytes,
+                         TcmEntity *config, size_t capacity, size_t *out_length)
+{
+    size_t count = 0;
+    bool ended = false;
+
+    if (payload == NULL || config == NULL || out_length == NULL || capacity == 0 ||
+        (payload_bytes & 1u) != 0) {
+        return false;
+    }
+    *out_length = 0;
+    for (size_t i = 0; i + 1 < payload_bytes; i += 2) {
+        uint8_t code = payload[i];
+        uint8_t bits = payload[i + 1];
+        if (count >= capacity) {
+            return false;
+        }
+        config[count].code = code;
+        config[count].bits = bits;
+        count++;
+        if (code == TOUCH_END) {
+            ended = true;
+            break;
+        }
+    }
+    if (!ended) {
+        if (count >= capacity) {
+            return false;
+        }
+        config[count].code = TOUCH_END;
+        config[count].bits = 0;
+        count++;
+    }
+    *out_length = count;
+    return true;
+}
+
+bool tcm_v1_parse_app_info(const uint8_t *payload, size_t payload_bytes,
+                           uint16_t *max_x, uint16_t *max_y, uint16_t *max_objects)
+{
+    if (payload == NULL || payload_bytes < 38u) {
+        return false;
+    }
+    if (max_x != NULL) {
+        *max_x = (uint16_t)((uint16_t)payload[32] | ((uint16_t)payload[33] << 8));
+    }
+    if (max_y != NULL) {
+        *max_y = (uint16_t)((uint16_t)payload[34] | ((uint16_t)payload[35] << 8));
+    }
+    if (max_objects != NULL) {
+        *max_objects = (uint16_t)((uint16_t)payload[36] | ((uint16_t)payload[37] << 8));
+    }
+    return true;
 }

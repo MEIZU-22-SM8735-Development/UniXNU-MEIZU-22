@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import struct
 import subprocess
@@ -80,6 +81,69 @@ def find_device_dir(tree: Path) -> Path:
         if (candidate / 'drivers/M2582HidInput').is_dir():
             return candidate
     raise SystemExit('Unable to locate UniXNU-MEIZU-22 device directory (set UNIXNU_DEVICE)')
+
+
+def resolve_collection_slide(tree: Path, spec: dict) -> tuple[int, str]:
+    """Compute collection_slide = native_link_addr - cache.base from tree + kernelcache when available."""
+    expected_sha = spec['kernelcache_sha256']
+    spec_slide = int(spec['collection_slide'], 16)
+
+    native_base = None
+    build_sh = tree / 'scripts/build-xnu-4k-baseline.sh'
+    if build_sh.is_file():
+        m = re.search(r'ARM64_LINK_ADDR=(0x[0-9a-fA-F]+)', build_sh.read_text())
+        if m:
+            native_base = int(m.group(1), 16)
+
+    candidates = []
+    for pattern in (
+        'ipsw/*/kernelcache.decompressed',
+        'out/ipsw/*/kernelcache.decompressed',
+        '../ipsw/*/kernelcache.decompressed',
+        '../../ipsw/*/kernelcache.decompressed',
+        '../../../ipsw/*/kernelcache.decompressed',
+        '../../../../ipsw/*/kernelcache.decompressed',
+        '../../../../out/ipsw/*/kernelcache.decompressed',
+    ):
+        candidates.extend(sorted(tree.glob(pattern)))
+
+    seen = set()
+    matched_kc = None
+    other_kcs = []
+    for path in candidates:
+        real = path.resolve()
+        if real in seen or not real.is_file():
+            continue
+        seen.add(real)
+        digest = hashlib.sha256(real.read_bytes()).hexdigest()
+        if digest == expected_sha:
+            matched_kc = real
+            break
+        other_kcs.append((real, digest))
+
+    if matched_kc is None and other_kcs:
+        found_desc = ', '.join(f'{p.name}:{d[:12]}' for p, d in other_kcs)
+        raise SystemExit(
+            f'hid-device-24A446.json pins kernelcache {expected_sha[:16]}, '
+            f'but found {found_desc}; update hid-device-24A446.json for the active kernelcache'
+        )
+
+    if matched_kc is not None and native_base is not None:
+        kit_dir = tree / 'kits/XnuPrelink'
+        if not kit_dir.is_dir():
+            for parent in tree.parents:
+                if (parent / 'kits/XnuPrelink/kc_image.py').is_file():
+                    kit_dir = parent / 'kits/XnuPrelink'
+                    break
+        if (kit_dir / 'kc_image.py').is_file():
+            if str(kit_dir) not in sys.path:
+                sys.path.insert(0, str(kit_dir))
+            from kc_image import Image
+            cache_base = Image(matched_kc.read_bytes()).base
+            computed = (native_base - cache_base) & ((1 << 64) - 1)
+            return computed, f'computed ({native_base:#x} - {cache_base:#x})'
+
+    return spec_slide, 'spec fallback (kernelcache not unpacked in tree)'
 
 
 def find_hid_headers(tree: Path, device: Path) -> Path:
@@ -481,7 +545,7 @@ def main() -> int:
             code_bindings[expected_sym] = exp_va
 
     # Always bind IOHIDDevice C2 constructor and D2 destructor.
-    slide = int(spec['collection_slide'], 16)
+    slide, slide_source = resolve_collection_slide(tree, spec)
     for key, addr_hex in spec['bindings'].items():
         if key in ('__ZN11IOHIDDeviceC2EPK11OSMetaClass', '__ZN11IOHIDDeviceD2Ev'):
             code_bindings[key] = addr_hex
@@ -555,9 +619,11 @@ def main() -> int:
     report = {
         'kernelcache_sha256': spec['kernelcache_sha256'],
         'collection_slide': hex(slide),
+        'collection_slide_source': slide_source,
         'slots_verified': len(actual_slots),
         'overridden_slots': [s['slot'] for s in actual_slots if s['in_own_text']],
         'bound_code_symbols': len(code_bindings),
+        'bound_code_symbol_names': sorted(code_bindings),
         'bound_data_symbols': len(data_bindings),
         'archive': str(archive),
         'archive_sha256': hashlib.sha256(archive.read_bytes()).hexdigest(),
@@ -565,7 +631,7 @@ def main() -> int:
     }
     (out / 'build-report.json').write_text(json.dumps(report, indent=1) + '\n')
     print(f'M2582HidInput: built {archive} ({report["archive_bytes"]} B, {len(actual_slots)} vtable slots verified, '
-          f'{len(code_bindings)} bindings)')
+          f'{len(code_bindings)} bindings, slide={slide:#x} via {slide_source})')
     return 0
 
 

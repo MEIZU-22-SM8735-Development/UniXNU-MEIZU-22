@@ -38,7 +38,8 @@
 //
 //   m2582-gpu=N        0 = read-only report, 1 = phase 1 (clocks + CX + PLL0 + GMU counter),
 //                      2 = phase 1 + phase 2 (SMMU stream 5 + gen80600_gmu.bin load/boot + HFI queues),
-//                      3 = phase 1..3 (perf/BW HFI tables + OOB GPU grant + GX GDSC + RBBM status)
+//                      3 = phase 1..3 (perf/BW HFI tables + OOB GPU grant + GX GDSC + RBBM status),
+//                      4 = phase 1..4 (GFX SMMU cb0 + SQE/AQE ucode + CP RB + PM4 proof)
 //   m2582-gpu-keep=1   keep what the requested phase lit (default tears everything down cleanly)
 //   m2582-gpu-skip=M   phase 1 step bitmask (0x1..0x1f)
 //   m2582-gpu-bw=0|1   phase 3 DDR bandwidth voting (default 1)
@@ -55,6 +56,8 @@
 #include <libkern/zlib.h>
 #include <pexpert/pexpert.h>
 #include <sys/param.h>
+
+#include "A825Phase4.h"
 
 extern "C" int native_ram_block_gpu_addon (const uint8_t **data, uint64_t *bytes) __attribute__((weak_import));
 
@@ -237,16 +240,33 @@ constexpr uint32_t kSmmuCbTlbstatus   = 0x7f4;
 // context. CFIE (BIT(6)) is what turns a context fault into an interrupt instead of a silent stall.
 constexpr uint32_t kSmmuSctlrOn       = (1u << 0) | (1u << 1) | (1u << 2) | (1u << 5) |
                                         (1u << 6) | (1u << 12);
-constexpr uint32_t kSmmuTcr39Bits     = 25u | (1u << 8) | (1u << 10) | (3u << 12) | (1u << 23);
+constexpr uint32_t kSmmuSctlrGfx      = kSmmuSctlrOn | (1u << 8); // + HUPCF
+// IDR2 reports IAS=36, OAS=36 (0x00005511): T0SZ = 64 - 36 = 28, matching TCR2 PA=36 (1).
+constexpr uint32_t kSmmuTcr36Bits     = 28u | (1u << 8) | (1u << 10) | (3u << 12) | (1u << 23);
 constexpr uint32_t kSmmuTcr2          = 1u | (1u << 4) | (7u << 15);
 constexpr uint32_t kSmmuMair0         = 0xf404ff44u;
 constexpr uint32_t kSmmuFsrAll        = 0xc00001feu;
 constexpr uint64_t kPteTable          = 3ULL;
 constexpr uint64_t kPtePage           = 3ULL;
 constexpr uint64_t kPteGmu            = (2ULL << 8) | (1ULL << 10) | (1ULL << 11);
+constexpr uint64_t kPteGfxRo          = kPteGmu | (2ULL << 6); // AP=2: EL1/client RO
 constexpr uint64_t kPteAddrMask       = 0x0000fffffffff000ULL;
 constexpr unsigned kMaxPtTables       = 64;
 constexpr unsigned kBwLevelsMax       = 16;
+
+// Phase 4 GFX SMMU (stream 0 -> ctx 0) & CP buffers (well above GMEM VA [0x04000000, 0x04260000)).
+constexpr uint32_t kGfxStream         = 0;
+constexpr uint32_t kGfxMatch          = 0;
+constexpr uint32_t kGfxCtx            = 0;
+constexpr uint32_t kGfxSqeIova        = 0x10000000u;
+constexpr uint32_t kGfxAqeIova        = 0x10100000u;
+constexpr uint32_t kGfxRbIova         = 0x10200000u;
+constexpr uint32_t kGfxMemptrsIova    = 0x10210000u;
+constexpr uint32_t kGfxPwrupIova      = 0x10220000u;
+constexpr uint32_t kGfxScratchIova    = 0x10230000u;
+constexpr uint32_t kGfxPwrupBytes     = 8192u;
+constexpr uint32_t kGfxMemptrsBytes   = 4096u;
+constexpr uint32_t kGfxScratchBytes   = 4096u;
 constexpr unsigned kBwWords           = 32 + 8 * kBwLevelsMax;
 
 struct GpuBlock {
@@ -263,6 +283,11 @@ struct GpuPt {
     uint64_t *virt;
     uint64_t phys;
     bool dirty;
+};
+
+struct GpuPtSet {
+    GpuPt tables[kMaxPtTables]{};
+    unsigned count{0};
 };
 
 struct FwBlockHeader {
@@ -389,7 +414,7 @@ addonZfree (voidpf /*opaque*/, voidpf address)
 }
 
 static int32_t
-smcCall (uint64_t fn, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t *out1)
+smcCall (uint64_t fn, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t *out1)
 {
     uint64_t session = 0;
     bool resume = false;
@@ -400,7 +425,7 @@ smcCall (uint64_t fn, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64
         register uint64_t x2 __asm__("x2") = a2;
         register uint64_t x3 __asm__("x3") = a3;
         register uint64_t x4 __asm__("x4") = a4;
-        register uint64_t x5 __asm__("x5") = 0;
+        register uint64_t x5 __asm__("x5") = a5;
         register uint64_t x6 __asm__("x6") = session;
         register uint64_t x7 __asm__("x7") = 0;
         __asm__ volatile ("smc #0"
@@ -619,16 +644,31 @@ private:
 
     uint32_t gpuReg (uint32_t wordReg) const;
     void gpuRegWrite (uint32_t wordReg, uint32_t value);
+    void gpuRegWrite64 (uint32_t wordRegLo, uint64_t value);
+    void setAperture (uint32_t pipe);
+    void writePipe (uint32_t pipe, uint32_t wordReg, uint32_t value);
     uint32_t rsccReg (uint32_t wordReg) const;
     uint32_t cxMiscReg (uint32_t wordReg) const;
     uint32_t lookupCmdDb (const char *name, uint16_t *levels, unsigned *levelCount,
         uint8_t *aux, unsigned *auxLen, unsigned auxMax) const;
     bool extractAddonFile (const char *target, uint8_t **dataOut, uint32_t *sizeOut);
+    bool ptMapPage (GpuPtSet &pts, uint32_t iova, uint64_t phys, uint64_t leafAttrs);
+    bool allocMappedBlock (GpuPtSet &pts, GpuBlock &blk, uint32_t iova, uint32_t bytes,
+        bool uncached, uint64_t leafAttrs);
     bool allocGpuBlock (GpuBlock &blk, uint32_t iova, uint32_t bytes, bool uncached);
     bool spaceMapPage (uint32_t iova, uint64_t phys);
+    bool programSmmuContext (uint32_t match, uint32_t stream, uint32_t ctx,
+        uint32_t cbBase, uint32_t sctlrVal, GpuPtSet &pts);
+    void disableSmmuContext (uint32_t match, uint32_t cbBase);
+    bool cbFaulted (uint32_t ctx, uint32_t cbBase) const;
     bool spaceEnable (void);
     void spaceDisable (void);
     bool spaceFaulted (void) const;
+    bool gfxSpaceEnable (void);
+    void gfxSpaceDisable (void);
+    bool loadGfxFirmware (const char *name, GpuBlock &blk, uint32_t iova);
+    void rbEmit (uint32_t word);
+    bool rbFlushAndIdle (const char *tag);
     void gmuLogTail (void) const;
     volatile HfiQueueHeader *hfiHeader (unsigned q) const;
     volatile uint32_t *hfiData (unsigned q) const;
@@ -636,6 +676,7 @@ private:
     bool hfiSend (const char *what, uint32_t id, uint32_t *msg, uint32_t words);
     bool phaseGmuBoot (void);
     bool phaseCorePower (uint32_t speedIdx, bool bwOn);
+    bool phaseCpInit (void);
     void teardownPhase2 (void);
     void releasePhase2Memory (void);
 
@@ -649,17 +690,22 @@ private:
     bool fStrictCx{false};
     bool fGmuReadable{false};
     bool fKeep{false};
-    GpuPt fPt[kMaxPtTables]{};
-    unsigned fPtCount{0};
+    GpuPtSet fGmuPt{}, fGfxPt{};
     GpuBlock fGmuIcache{}, fGmuDummy{}, fGmuLog{}, fGmuHfi{}, fGmuDebug{};
+    GpuBlock fGfxSqe{}, fGfxAqe{}, fGfxRb{}, fGfxMemptrs{}, fGfxPwrup{}, fGfxScratch{};
     uint32_t fSmmuPage{0x1000};
     uint32_t fSmmuPages{32};
     uint32_t fSmmuNumCb{0};
     uint32_t fSmmuCbBase{0};
+    uint32_t fGfxCbBase{0};
     uint32_t fHfiSeq{0};
+    uint32_t fRbWptr{0};
+    uint32_t fCachedAperture{0xffffffffu};
     bool fGmuSpaceOn{false};
+    bool fGfxSpaceOn{false};
     bool fGmuRuns{false};
     bool fCorePowered{false};
+    bool fCpInitialized{false};
     // Sampled by unwind() just before it restores gcc_gpu_cfg_ahb -- the last thing it restores,
     // and the clock that makes reading GPUCC legal. Reading them afterwards would be the access
     // this whole module exists to avoid.
@@ -1730,6 +1776,31 @@ M2582Gpu::gpuRegWrite (uint32_t wordReg, uint32_t value)
     }
 }
 
+void
+M2582Gpu::gpuRegWrite64 (uint32_t wordRegLo, uint64_t value)
+{
+    gpuRegWrite (wordRegLo, (uint32_t) value);
+    gpuRegWrite (wordRegLo + 1u, (uint32_t) (value >> 32));
+}
+
+void
+M2582Gpu::setAperture (uint32_t pipe)
+{
+    uint32_t val = (pipe & 0xfu) << 12;
+    if (fCachedAperture == val) {
+        return;
+    }
+    gpuRegWrite (A8XX_CP_APERTURE_CNTL_HOST, val);
+    fCachedAperture = val;
+}
+
+void
+M2582Gpu::writePipe (uint32_t pipe, uint32_t wordReg, uint32_t value)
+{
+    setAperture (pipe);
+    gpuRegWrite (wordReg, value);
+}
+
 uint32_t
 M2582Gpu::rsccReg (uint32_t wordReg) const
 {
@@ -1922,10 +1993,10 @@ M2582Gpu::extractAddonFile (const char *target, uint8_t **dataOut, uint32_t *siz
 }
 
 bool
-M2582Gpu::spaceMapPage (uint32_t iova, uint64_t phys)
+M2582Gpu::ptMapPage (GpuPtSet &pts, uint32_t iova, uint64_t phys, uint64_t leafAttrs)
 {
-    auto allocPt = [this] () -> int {
-        if (fPtCount >= kMaxPtTables) {
+    auto allocPt = [&pts] () -> int {
+        if (pts.count >= kMaxPtTables) {
             return -1;
         }
         IOOptionBits ptOpts = static_cast<IOOptionBits> (kIODirectionInOut) |
@@ -1939,29 +2010,29 @@ M2582Gpu::spaceMapPage (uint32_t iova, uint64_t phys)
         IOByteCount len = 0;
         uint64_t p = d->getPhysicalSegment (0, &len, kIOMemoryMapperNone);
         uint64_t *v = (uint64_t *) d->getBytesNoCopy ();
-        if (!p || !v || len < 4096 || (p & 4095) || (p >> 39) != 0) {
+        if (!p || !v || len < 4096 || (p & 4095) || (p >> 36) != 0) {
             d->release ();
             return -1;
         }
         zeroBlock (v, 4096);
-        unsigned idx = fPtCount++;
-        fPt[idx] = { d, v, p, true };
+        unsigned idx = pts.count++;
+        pts.tables[idx] = { d, v, p, true };
         return (int) idx;
     };
-    auto findByPhys = [this] (uint64_t p) -> int {
-        for (unsigned i = 0; i < fPtCount; ++i) {
-            if (fPt[i].phys == p) {
+    auto findByPhys = [&pts] (uint64_t p) -> int {
+        for (unsigned i = 0; i < pts.count; ++i) {
+            if (pts.tables[i].phys == p) {
                 return (int) i;
             }
         }
         return -1;
     };
 
-    if (fPtCount == 0 && allocPt () != 0) {
+    if (pts.count == 0 && allocPt () != 0) {
         return false;
     }
     uint64_t a = iova;
-    uint64_t *l1 = fPt[0].virt;
+    uint64_t *l1 = pts.tables[0].virt;
     uint32_t i1 = (uint32_t) ((a >> 30) & 0x1ffu);
     int idx2;
     if ((l1[i1] & 1ULL) == 0) {
@@ -1969,15 +2040,15 @@ M2582Gpu::spaceMapPage (uint32_t iova, uint64_t phys)
         if (idx2 < 0) {
             return false;
         }
-        l1[i1] = fPt[idx2].phys | kPteTable;
-        fPt[0].dirty = true;
+        l1[i1] = pts.tables[idx2].phys | kPteTable;
+        pts.tables[0].dirty = true;
     } else {
         idx2 = findByPhys (l1[i1] & kPteAddrMask);
         if (idx2 < 0) {
             return false;
         }
     }
-    uint64_t *l2 = fPt[idx2].virt;
+    uint64_t *l2 = pts.tables[idx2].virt;
     uint32_t i2 = (uint32_t) ((a >> 21) & 0x1ffu);
     int idx3;
     if ((l2[i2] & 1ULL) == 0) {
@@ -1985,23 +2056,24 @@ M2582Gpu::spaceMapPage (uint32_t iova, uint64_t phys)
         if (idx3 < 0) {
             return false;
         }
-        l2[i2] = fPt[idx3].phys | kPteTable;
-        fPt[idx2].dirty = true;
+        l2[i2] = pts.tables[idx3].phys | kPteTable;
+        pts.tables[idx2].dirty = true;
     } else {
         idx3 = findByPhys (l2[i2] & kPteAddrMask);
         if (idx3 < 0) {
             return false;
         }
     }
-    uint64_t *l3 = fPt[idx3].virt;
+    uint64_t *l3 = pts.tables[idx3].virt;
     uint32_t i3 = (uint32_t) ((a >> 12) & 0x1ffu);
-    l3[i3] = phys | kPteGmu | kPtePage;
-    fPt[idx3].dirty = true;
+    l3[i3] = phys | leafAttrs | kPtePage;
+    pts.tables[idx3].dirty = true;
     return true;
 }
 
 bool
-M2582Gpu::allocGpuBlock (GpuBlock &blk, uint32_t iova, uint32_t bytes, bool uncached)
+M2582Gpu::allocMappedBlock (GpuPtSet &pts, GpuBlock &blk, uint32_t iova, uint32_t bytes,
+    bool uncached, uint64_t leafAttrs)
 {
     uint32_t aligned = (bytes + 4095u) & ~4095u;
     IOOptionBits opts = static_cast<IOOptionBits> (kIODirectionInOut) |
@@ -2011,7 +2083,7 @@ M2582Gpu::allocGpuBlock (GpuBlock &blk, uint32_t iova, uint32_t bytes, bool unca
                   : static_cast<IOOptionBits> (kIOMapCopybackCache));
     IOBufferMemoryDescriptor *d = IOBufferMemoryDescriptor::inTaskWithOptions (kernel_task, opts, aligned, 4096);
     if (!d) {
-        IOLog ("M2582Gpu: 2: IOBufferMemoryDescriptor(%#x, uncached=%d) failed\n", aligned, uncached ? 1 : 0);
+        IOLog ("M2582Gpu: %u: IOBufferMemoryDescriptor(%#x, uncached=%d) failed\n", fPhase, aligned, uncached ? 1 : 0);
         return false;
     }
     uint8_t *v = (uint8_t *) d->getBytesNoCopy ();
@@ -2031,16 +2103,16 @@ M2582Gpu::allocGpuBlock (GpuBlock &blk, uint32_t iova, uint32_t bytes, bool unca
     for (uint32_t off = 0; off < aligned; off += 4096) {
         IOByteCount segLen = 0;
         uint64_t p = d->getPhysicalSegment (off, &segLen, kIOMemoryMapperNone);
-        if (!p || segLen < 4096 || (p & 4095) || (p >> 39) != 0) {
-            IOLog ("M2582Gpu: 2: invalid physical segment off=%#x phys=%#llx len=%llu\n",
-                off, (unsigned long long) p, (unsigned long long) segLen);
+        if (!p || segLen < 4096 || (p & 4095) || (p >> 36) != 0) {
+            IOLog ("M2582Gpu: %u: invalid physical segment off=%#x phys=%#llx len=%llu\n",
+                fPhase, off, (unsigned long long) p, (unsigned long long) segLen);
             d->release ();
             return false;
         }
         if (off == 0) {
             phys0 = p;
         }
-        if (!spaceMapPage (iova + off, p)) {
+        if (!ptMapPage (pts, iova + off, p, leafAttrs)) {
             d->release ();
             return false;
         }
@@ -2050,22 +2122,115 @@ M2582Gpu::allocGpuBlock (GpuBlock &blk, uint32_t iova, uint32_t bytes, bool unca
 }
 
 bool
-M2582Gpu::spaceFaulted (void) const
+M2582Gpu::spaceMapPage (uint32_t iova, uint64_t phys)
+{
+    return ptMapPage (fGmuPt, iova, phys, kPteGmu);
+}
+
+bool
+M2582Gpu::allocGpuBlock (GpuBlock &blk, uint32_t iova, uint32_t bytes, bool uncached)
+{
+    return allocMappedBlock (fGmuPt, blk, iova, bytes, uncached, kPteGmu);
+}
+
+bool
+M2582Gpu::cbFaulted (uint32_t ctx, uint32_t cbBase) const
 {
     if (fGmuSmmu.base == nullptr) {
         return false;
     }
-    uint32_t ctxOff = fSmmuCbBase;
-    uint32_t fsr = mmioLoad32 (fGmuSmmu.base, ctxOff + kSmmuCbFsr);
+    uint32_t fsr = mmioLoad32 (fGmuSmmu.base, cbBase + kSmmuCbFsr);
     if ((fsr & kSmmuFsrAll) == 0) {
         return false;
     }
-    uint32_t farLo = mmioLoad32 (fGmuSmmu.base, ctxOff + kSmmuCbFar);
-    uint32_t farHi = mmioLoad32 (fGmuSmmu.base, ctxOff + kSmmuCbFar + 4);
-    uint32_t fsynr = mmioLoad32 (fGmuSmmu.base, ctxOff + kSmmuCbFsynr0);
-    IOLog ("M2582Gpu: %u: GPU SMMU FAULT fsr=%08x far=%08x%08x fsynr0=%08x\n",
-        fPhase, fsr, farHi, farLo, fsynr);
+    uint32_t farLo = mmioLoad32 (fGmuSmmu.base, cbBase + kSmmuCbFar);
+    uint32_t farHi = mmioLoad32 (fGmuSmmu.base, cbBase + kSmmuCbFar + 4);
+    uint32_t fsynr = mmioLoad32 (fGmuSmmu.base, cbBase + kSmmuCbFsynr0);
+    IOLog ("M2582Gpu: %u: GPU SMMU ctx%u FAULT fsr=%08x far=%08x%08x fsynr0=%08x\n",
+        fPhase, ctx, fsr, farHi, farLo, fsynr);
     return true;
+}
+
+bool
+M2582Gpu::spaceFaulted (void) const
+{
+    return cbFaulted (kGmuCtx, fSmmuCbBase);
+}
+
+bool
+M2582Gpu::programSmmuContext (uint32_t match, uint32_t stream, uint32_t ctx,
+    uint32_t cbBase, uint32_t sctlrVal, GpuPtSet &pts)
+{
+    for (unsigned i = 0; i < pts.count; ++i) {
+        if (pts.tables[i].dirty) {
+            cleanCache (pts.tables[i].virt, 4096);
+            pts.tables[i].dirty = false;
+        }
+    }
+    uint64_t ttbr0 = pts.tables[0].phys | ((uint64_t) ctx << 48);
+    uint32_t smr = kSmmuSmrValid | stream;
+
+    mmioStore32 (fGmuSmmu.base, cbBase + kSmmuCbSctlr, 0);
+    mmioStore32 (fGmuSmmu.base, fSmmuPage + 0x800u + 4u * ctx, 1);
+    mmioStore32 (fGmuSmmu.base, fSmmuPage + 4u * ctx, kSmmuCbarStage1);
+    mmioStore32 (fGmuSmmu.base, cbBase + kSmmuCbTcr2, kSmmuTcr2);
+    mmioStore32 (fGmuSmmu.base, cbBase + kSmmuCbTcr, kSmmuTcr36Bits);
+    mmioStore32 (fGmuSmmu.base, cbBase + kSmmuCbTtbr0, (uint32_t) ttbr0);
+    mmioStore32 (fGmuSmmu.base, cbBase + kSmmuCbTtbr0 + 4, (uint32_t) (ttbr0 >> 32));
+    mmioStore32 (fGmuSmmu.base, cbBase + kSmmuCbTtbr1, 0);
+    mmioStore32 (fGmuSmmu.base, cbBase + kSmmuCbTtbr1 + 4, 0);
+    mmioStore32 (fGmuSmmu.base, cbBase + kSmmuCbMair0, kSmmuMair0);
+    mmioStore32 (fGmuSmmu.base, cbBase + kSmmuCbMair1, 0);
+    mmioStore32 (fGmuSmmu.base, cbBase + kSmmuCbFsr, kSmmuFsrAll);
+    mmioStore32 (fGmuSmmu.base, cbBase + kSmmuCbTlbiasid, ctx);
+    mmioStore32 (fGmuSmmu.base, cbBase + kSmmuCbTlbsync, 1);
+    bool synced = false;
+    for (unsigned i = 0; i < 100000; ++i) {
+        if ((mmioLoad32 (fGmuSmmu.base, cbBase + kSmmuCbTlbstatus) & 1u) == 0) {
+            synced = true;
+            break;
+        }
+        IODelay (10);
+    }
+    if (!synced) {
+        IOLog ("M2582Gpu: %u: GPU SMMU ctx%u TLB sync timed out\n", fPhase, ctx);
+        return false;
+    }
+    mmioStore32 (fGmuSmmu.base, cbBase + kSmmuCbSctlr, sctlrVal);
+    mmioStore32 (fGmuSmmu.base, 0xc00u + 4u * match, ctx);
+    mmioStore32 (fGmuSmmu.base, 0x800u + 4u * match, smr);
+    __asm__ volatile ("dsb sy" : : : "memory");
+
+    uint32_t rSmr = mmioLoad32 (fGmuSmmu.base, 0x800u + 4u * match);
+    uint32_t rS2cr = mmioLoad32 (fGmuSmmu.base, 0xc00u + 4u * match);
+    uint32_t rSctlr = mmioLoad32 (fGmuSmmu.base, cbBase + kSmmuCbSctlr);
+    uint32_t rTtbr0 = mmioLoad32 (fGmuSmmu.base, cbBase + kSmmuCbTtbr0);
+    if (rSmr != smr || (rS2cr & 0x300ffu) != ctx || (rSctlr & 1u) == 0 || rTtbr0 != (uint32_t) ttbr0) {
+        IOLog ("M2582Gpu: %u: SMMU rejected ctx%u: smr=%08x s2cr=%08x sctlr=%08x ttbr0=%08x\n",
+            fPhase, ctx, rSmr, rS2cr, rSctlr, rTtbr0);
+        return false;
+    }
+    return true;
+}
+
+void
+M2582Gpu::disableSmmuContext (uint32_t match, uint32_t cbBase)
+{
+    mmioStore32 (fGmuSmmu.base, 0x800u + 4u * match, 0);
+    mmioStore32 (fGmuSmmu.base, 0xc00u + 4u * match, kSmmuS2crFault);
+    mmioStore32 (fGmuSmmu.base, cbBase + kSmmuCbSctlr, 0);
+    mmioStore32 (fGmuSmmu.base, kSmmuTlbAllH, 0);
+    mmioStore32 (fGmuSmmu.base, kSmmuTlbAllNsnH, 0);
+    mmioStore32 (fGmuSmmu.base, kSmmuTlbGSync, 0);
+    for (unsigned i = 0; i < 100000; ++i) {
+        if ((mmioLoad32 (fGmuSmmu.base, kSmmuTlbGStatus) & 1u) == 0) {
+            break;
+        }
+        IODelay (10);
+    }
+    uint32_t gfsr = mmioLoad32 (fGmuSmmu.base, kSmmuGfsr);
+    mmioStore32 (fGmuSmmu.base, kSmmuGfsr, gfsr);
+    __asm__ volatile ("dsb sy" : : : "memory");
 }
 
 bool
@@ -2078,18 +2243,6 @@ M2582Gpu::spaceEnable (void)
     IOLog ("M2582Gpu: 2: space: sCR0=%08x idr1=%08x page=%#x numpage=%u cb%u=%#x\n",
         mmioLoad32 (fGmuSmmu.base, kSmmuScr0), mmioLoad32 (fGmuSmmu.base, kSmmuIdr1), fSmmuPage,
         fSmmuPages, kGmuCtx, fSmmuCbBase);
-    for (unsigned i = 0; i < fPtCount; ++i) {
-        if (fPt[i].dirty) {
-            cleanCache (fPt[i].virt, 4096);
-            fPt[i].dirty = false;
-        }
-    }
-    IOLog ("M2582Gpu: 2: space: %u page tables cleaned\n", fPtCount);
-    // arm-smmu.c:1679-1737 does these before it programs any context: clear the global fault status,
-    // drop the whole TLB, then put sCR0 into a known state (fault reporting on, TLB broadcast and
-    // barrier upgrades off, client access enabled, unmatched streams fault). We used to inherit
-    // whatever XBL left -- scr0 read back 002c0406, correct only by luck -- and never invalidated
-    // the TLB, so a stale translation from the bootloader could survive into the GMU's first fetch.
     uint32_t gfsr = mmioLoad32 (fGmuSmmu.base, kSmmuGfsr);
     mmioStore32 (fGmuSmmu.base, kSmmuGfsr, gfsr);
     mmioStore32 (fGmuSmmu.base, kSmmuTlbAllH, 0);
@@ -2101,45 +2254,12 @@ M2582Gpu::spaceEnable (void)
         }
         IODelay (10);
     }
-    uint32_t ctxOff = fSmmuCbBase;
-    uint64_t ttbr0 = fPt[0].phys | ((uint64_t) kGmuCtx << 48);
-    uint32_t smr = kSmmuSmrValid | kGmuStream;
-
-    mmioStore32 (fGmuSmmu.base, ctxOff + kSmmuCbSctlr, 0);
-    mmioStore32 (fGmuSmmu.base, fSmmuPage + 0x800u + 4u * kGmuCtx, 1);
-    mmioStore32 (fGmuSmmu.base, fSmmuPage + 4u * kGmuCtx, kSmmuCbarStage1);
-    mmioStore32 (fGmuSmmu.base, ctxOff + kSmmuCbTcr2, kSmmuTcr2);
-    mmioStore32 (fGmuSmmu.base, ctxOff + kSmmuCbTcr, kSmmuTcr39Bits);
-    mmioStore32 (fGmuSmmu.base, ctxOff + kSmmuCbTtbr0, (uint32_t) ttbr0);
-    mmioStore32 (fGmuSmmu.base, ctxOff + kSmmuCbTtbr0 + 4, (uint32_t) (ttbr0 >> 32));
-    mmioStore32 (fGmuSmmu.base, ctxOff + kSmmuCbTtbr1, 0);
-    mmioStore32 (fGmuSmmu.base, ctxOff + kSmmuCbTtbr1 + 4, 0);
-    mmioStore32 (fGmuSmmu.base, ctxOff + kSmmuCbMair0, kSmmuMair0);
-    mmioStore32 (fGmuSmmu.base, ctxOff + kSmmuCbMair1, 0);
-    mmioStore32 (fGmuSmmu.base, ctxOff + kSmmuCbFsr, kSmmuFsrAll);
-    mmioStore32 (fGmuSmmu.base, ctxOff + kSmmuCbTlbiasid, kGmuCtx);
-    mmioStore32 (fGmuSmmu.base, ctxOff + kSmmuCbTlbsync, 1);
-    IOLog ("M2582Gpu: 2: space: ctx%u registers written (ctxOff=%#x)\n", kGmuCtx, ctxOff);
-    bool synced = false;
-    for (unsigned i = 0; i < 100000; ++i) {
-        if ((mmioLoad32 (fGmuSmmu.base, ctxOff + kSmmuCbTlbstatus) & 1u) == 0) {
-            synced = true;
-            break;
-        }
-        IODelay (10);
-    }
-    if (!synced) {
-        IOLog ("M2582Gpu: 2: GPU SMMU TLB sync timed out\n");
+    if (!programSmmuContext (kGmuMatch, kGmuStream, kGmuCtx, fSmmuCbBase, kSmmuSctlrOn, fGmuPt)) {
         return false;
     }
-    mmioStore32 (fGmuSmmu.base, ctxOff + kSmmuCbSctlr, kSmmuSctlrOn);
-    mmioStore32 (fGmuSmmu.base, 0xc00u + 4u * kGmuMatch, kGmuCtx);
-    mmioStore32 (fGmuSmmu.base, 0x800u + 4u * kGmuMatch, smr);
-    __asm__ volatile ("dsb sy" : : : "memory");
 
     // sCR0 last, exactly as arm-smmu.c:1731-1732 does ("Push the button"): the stream match and the
-    // context bank are in place before clients start being translated. sGFSR is cleared again first so
-    // a fault taken while the SMMU was half configured is not mistaken for ours later.
+    // context bank are in place before clients start being translated.
     uint32_t gfsrNow = mmioLoad32 (fGmuSmmu.base, kSmmuGfsr);
     mmioStore32 (fGmuSmmu.base, kSmmuGfsr, gfsrNow);
     mmioStore32 (fGmuSmmu.base, kSmmuTlbGSync, 0);
@@ -2155,21 +2275,9 @@ M2582Gpu::spaceEnable (void)
     scr0 &= ~((1u << 0) | (1u << 13) | (3u << 14));
     mmioStore32 (fGmuSmmu.base, kSmmuScr0, scr0);
     __asm__ volatile ("dsb sy" : : : "memory");
-    IOLog ("M2582Gpu: 2: space: gfsr=%08x (cleared early), %08x (cleared here), sCR0 -> %08x\n",
-        gfsr, gfsrNow, scr0);
-    IOLog ("M2582Gpu: 2: space: sctlr on, stream %u banked\n", kGmuMatch);
-
-    uint32_t rSmr = mmioLoad32 (fGmuSmmu.base, 0x800u + 4u * kGmuMatch);
-    uint32_t rS2cr = mmioLoad32 (fGmuSmmu.base, 0xc00u + 4u * kGmuMatch);
-    uint32_t rSctlr = mmioLoad32 (fGmuSmmu.base, ctxOff + kSmmuCbSctlr);
-    uint32_t rTtbr0 = mmioLoad32 (fGmuSmmu.base, ctxOff + kSmmuCbTtbr0);
-    if (rSmr != smr || (rS2cr & 0x300ffu) != kGmuCtx || (rSctlr & 1u) == 0 || rTtbr0 != (uint32_t) ttbr0) {
-        IOLog ("M2582Gpu: 2: SMMU rejected ctx1: smr=%08x s2cr=%08x sctlr=%08x ttbr0=%08x\n",
-            rSmr, rS2cr, rSctlr, rTtbr0);
-        return false;
-    }
+    IOLog ("M2582Gpu: 2: space: gfsr=%08x -> %08x, sCR0 -> %08x\n", gfsr, gfsrNow, scr0);
     fGmuSpaceOn = true;
-    IOLog ("M2582Gpu: 2: SMMU stream %u -> ctx %u (%u PT pages)\n", kGmuStream, kGmuCtx, fPtCount);
+    IOLog ("M2582Gpu: 2: SMMU stream %u -> ctx %u (%u PT pages)\n", kGmuStream, kGmuCtx, fGmuPt.count);
     return !spaceFaulted ();
 }
 
@@ -2179,13 +2287,21 @@ M2582Gpu::spaceDisable (void)
     if (!fGmuSpaceOn || fGmuSmmu.base == nullptr) {
         return;
     }
-    uint32_t ctxOff = fSmmuCbBase;
-    mmioStore32 (fGmuSmmu.base, 0x800u + 4u * kGmuMatch, 0);
-    mmioStore32 (fGmuSmmu.base, 0xc00u + 4u * kGmuMatch, kSmmuS2crFault);
-    mmioStore32 (fGmuSmmu.base, ctxOff + kSmmuCbSctlr, 0);
-    // Drop the translations we installed, or a later enable would start from a stale TLB; and put the
-    // global fault status back to a known state so the next phase reads only its own faults.
-    mmioStore32 (fGmuSmmu.base, kSmmuTlbAllH, 0);
+    disableSmmuContext (kGmuMatch, fSmmuCbBase);
+    fGmuSpaceOn = false;
+}
+
+bool
+M2582Gpu::gfxSpaceEnable (void)
+{
+    if (fGmuSmmu.base == nullptr || fGfxPt.count == 0) {
+        return false;
+    }
+    if (!programSmmuContext (kGfxMatch, kGfxStream, kGfxCtx, fGfxCbBase, kSmmuSctlrGfx, fGfxPt)) {
+        return false;
+    }
+    uint32_t gfsr = mmioLoad32 (fGmuSmmu.base, kSmmuGfsr);
+    mmioStore32 (fGmuSmmu.base, kSmmuGfsr, gfsr);
     mmioStore32 (fGmuSmmu.base, kSmmuTlbAllNsnH, 0);
     mmioStore32 (fGmuSmmu.base, kSmmuTlbGSync, 0);
     for (unsigned i = 0; i < 100000; ++i) {
@@ -2194,10 +2310,20 @@ M2582Gpu::spaceDisable (void)
         }
         IODelay (10);
     }
-    uint32_t gfsr = mmioLoad32 (fGmuSmmu.base, kSmmuGfsr);
-    mmioStore32 (fGmuSmmu.base, kSmmuGfsr, gfsr);
-    __asm__ volatile ("dsb sy" : : : "memory");
-    fGmuSpaceOn = false;
+    fGfxSpaceOn = true;
+    IOLog ("M2582Gpu: 4: GFX SMMU stream %u -> ctx %u (cb=%#x, %u PT pages)\n",
+        kGfxStream, kGfxCtx, fGfxCbBase, fGfxPt.count);
+    return !cbFaulted (kGfxCtx, fGfxCbBase);
+}
+
+void
+M2582Gpu::gfxSpaceDisable (void)
+{
+    if (!fGfxSpaceOn || fGmuSmmu.base == nullptr) {
+        return;
+    }
+    disableSmmuContext (kGfxMatch, fGfxCbBase);
+    fGfxSpaceOn = false;
 }
 
 void
@@ -2335,10 +2461,12 @@ M2582Gpu::phaseGmuBoot (void)
     fSmmuPages = 1u << (((idr1 >> 28) & 0x7u) + 1u);
     fSmmuNumCb = idr1 & 0xffu;
     fSmmuCbBase = (fSmmuPages + kGmuCtx) * fSmmuPage;
+    fGfxCbBase = fSmmuPages * fSmmuPage;
+    uint32_t ias = smmuIdSizeToBits (idr2 & 0xfu);
+    uint32_t oas = smmuIdSizeToBits ((idr2 >> 4) & 0xfu);
     IOLog ("M2582Gpu: 2: gpu_smmu idr0=%08x idr1=%08x idr2=%08x scr0=%08x page=%#x numpage=%u "
         "numcb=%u cb%u=%#x ias=%u oas=%u\n",
-        idr0, idr1, idr2, scr0, fSmmuPage, fSmmuPages, fSmmuNumCb, kGmuCtx, fSmmuCbBase,
-        smmuIdSizeToBits (idr2 & 0xfu), smmuIdSizeToBits ((idr2 >> 4) & 0xfu));
+        idr0, idr1, idr2, scr0, fSmmuPage, fSmmuPages, fSmmuNumCb, kGmuCtx, fSmmuCbBase, ias, oas);
     // arm-smmu.c:1865-1870 checks the mapped region against the geometry IDR1 reports; the difference
     // can only be a device tree window that is too small, which would put the context banks outside
     // the registers the hardware actually decodes -- the same external abort shape we just fixed.
@@ -2348,7 +2476,7 @@ M2582Gpu::phaseGmuBoot (void)
         return false;
     }
     if (fSmmuNumCb <= kGmuCtx || fSmmuPage != 0x1000u ||
-        fSmmuCbBase + fSmmuPage > kGmuSmmuBytes) {
+        fSmmuCbBase + fSmmuPage > kGmuSmmuBytes || ias < 36u || oas < 36u) {
         IOLog ("M2582Gpu: 2: unexpected gpu_smmu geometry; stopping before writing SMMU\n");
         return false;
     }
@@ -2553,7 +2681,7 @@ M2582Gpu::phaseGmuBoot (void)
 
     uint64_t smcOut = ~0ULL;
     int32_t smcRet = smcCall ((1ULL << 30) | (2ULL << 24) | (0x28ULL << 8) | 1ULL,
-        1ULL, (1ULL << 0) | (1ULL << 3), 0, 0, &smcOut);
+        1ULL, (1ULL << 0) | (1ULL << 3), 0, 0, 0, &smcOut);
     // qcom_scm_gpu_init_regs() passes res = NULL (qcom_scm.c:2029-2038), so x1 carries nothing;
     // the fuse it sets is readable from CX_MISC and its low three bits are RAYTRACING|LPAC|FASTBLEND,
     // which is the only evidence that the call actually landed.
@@ -2819,21 +2947,320 @@ M2582Gpu::phaseCorePower (uint32_t speedIdx, bool bwOn)
         }
     }
     gpuRegWrite (kG8GmuG2hIntrClr, g2h & ((1u << 31) | (1u << 15)));
-    IOLog ("M2582Gpu: 3: OOB GPU g2h=%08x gx_gdscr=%08x pwr_clk=%08x rpmh=%08x\n",
-        g2h, read32 (fGxClk, kGxGdscr), gpuReg (kG8GmuPwrClkStatus), gpuReg (kG8GmuRpmhPwrState));
+    uint32_t gxGdscr = read32 (fGxClk, kGxGdscr);
+    uint32_t pwrClk = gpuReg (kG8GmuPwrClkStatus);
+    uint32_t rpmhState = gpuReg (kG8GmuRpmhPwrState);
+    // a6xx_gmu.c:156-160: A8XX_GMU_PWR_CLK_STATUS bits[1:0] are active-low POWER_OFF|CLK_OFF
+    // (3 = off, 0 = GX GDSC + clk on); RPMH_POWER_STATE transitions 0xf (slumber) -> 0 (active).
+    IOLog ("M2582Gpu: 3: OOB GPU g2h=%08x gx_gdscr=%08x pwr_clk=%08x rpmh=%08x (0=gx on, active)\n",
+        g2h, gxGdscr, pwrClk, rpmhState);
     if (!(g2h & ((1u << 31) | (1u << 15)))) {
         IOLog ("M2582Gpu: 3: OOB GPU grant timed out\n");
         gmuLogTail ();
         return false;
     }
+    uint32_t rbbmStatus = gpuReg (kG8RbbmStatus);
+    uint32_t int0Status = gpuReg (kG8RbbmInt0Status);
+    uint32_t cpRbBase = gpuReg (kG8CpRbBase);
+    bool faulted = spaceFaulted ();
     IOLog ("M2582Gpu: 3: 3D core up: RBBM_STATUS=%08x INT0=%08x CP_RB_BASE=%08x\n",
-        gpuReg (kG8RbbmStatus), gpuReg (kG8RbbmInt0Status), gpuReg (kG8CpRbBase));
-    return !spaceFaulted ();
+        rbbmStatus, int0Status, cpRbBase);
+    IOLog ("M2582Gpu: 3: summary smmu=ctx%u(t0sz=28) oob=%08x gx=%08x pwr=%08x rpmh=%08x rbbm=%08x rb=%08x fault=%u\n",
+        kGmuCtx, g2h, gxGdscr, pwrClk, rpmhState, rbbmStatus, cpRbBase, faulted ? 1u : 0u);
+    return !faulted;
+}
+
+bool
+M2582Gpu::loadGfxFirmware (const char *name, GpuBlock &blk, uint32_t iova)
+{
+    uint8_t *raw = nullptr;
+    uint32_t rawBytes = 0;
+    if (!extractAddonFile (name, &raw, &rawBytes)) {
+        return false;
+    }
+    if (rawBytes <= 4u) {
+        IOLog ("M2582Gpu: 4: firmware %s too small (%u B)\n", name, rawBytes);
+        IOFree (raw, rawBytes);
+        return false;
+    }
+    uint32_t codeBytes = rawBytes - 4u;
+    if (!allocMappedBlock (fGfxPt, blk, iova, codeBytes, false, kPteGfxRo)) {
+        IOFree (raw, rawBytes);
+        return false;
+    }
+    copyBlockBytes (blk.virt, raw + 4, codeBytes, false);
+    cleanCache (blk.virt, blk.size);
+    IOFree (raw, rawBytes);
+    IOLog ("M2582Gpu: 4: loaded %s (%u -> %u B at iova=%#x)\n", name, rawBytes, codeBytes, iova);
+    return true;
+}
+
+void
+M2582Gpu::rbEmit (uint32_t word)
+{
+    volatile uint32_t *ring = (volatile uint32_t *) fGfxRb.virt;
+    ring[fRbWptr] = word;
+    fRbWptr = (fRbWptr + 1u) % A8XX_RB_DWORDS;
+}
+
+bool
+M2582Gpu::rbFlushAndIdle (const char *tag)
+{
+    __asm__ volatile ("dsb sy" : : : "memory");
+    gpuRegWrite (A6XX_CP_RB_WPTR, fRbWptr);
+
+    volatile uint32_t *memptrs = (volatile uint32_t *) fGfxMemptrs.virt;
+    uint32_t rptr = 0;
+    uint32_t shadow = 0;
+    uint32_t status = 0;
+    bool idle = false;
+    for (unsigned i = 0; i < 50000u; ++i) {
+        rptr = gpuReg (A6XX_CP_RB_RPTR);
+        shadow = memptrs[0];
+        status = gpuReg (kG8RbbmStatus);
+        if (rptr == fRbWptr && shadow == fRbWptr && (status & ~1u) == 0u) {
+            idle = true;
+            break;
+        }
+        IODelay (10);
+    }
+    if (!idle) {
+        IOLog ("M2582Gpu: 4: %s timeout wptr=%u rptr=%u shadow=%u rbbm=%08x int0=%08x "
+            "cp_fault=%08x prot=%08x\n",
+            tag, fRbWptr, rptr, shadow, status, gpuReg (kG8RbbmInt0Status),
+            gpuReg (A6XX_CP_HW_FAULT), gpuReg (A8XX_CP_PROTECT_STATUS_PIPE));
+        (void) cbFaulted (kGfxCtx, fGfxCbBase);
+        (void) spaceFaulted ();
+        gmuLogTail ();
+        return false;
+    }
+    return true;
+}
+
+bool
+M2582Gpu::phaseCpInit (void)
+{
+    fPhase = 4;
+    if (!fCorePowered || !fGmuRuns) {
+        IOLog ("M2582Gpu: 4: requires Phase 3 active\n");
+        return false;
+    }
+
+    if (!loadGfxFirmware ("fw/gen80000_sqe.fw", fGfxSqe, kGfxSqeIova) ||
+        !loadGfxFirmware ("fw/gen80000_aqe.fw", fGfxAqe, kGfxAqeIova)) {
+        return false;
+    }
+    if (!allocMappedBlock (fGfxPt, fGfxRb, kGfxRbIova, A8XX_RB_BYTES, true, kPteGmu) ||
+        !allocMappedBlock (fGfxPt, fGfxMemptrs, kGfxMemptrsIova, kGfxMemptrsBytes, true, kPteGmu) ||
+        !allocMappedBlock (fGfxPt, fGfxPwrup, kGfxPwrupIova, kGfxPwrupBytes, true, kPteGmu) ||
+        !allocMappedBlock (fGfxPt, fGfxScratch, kGfxScratchIova, kGfxScratchBytes, true, kPteGmu)) {
+        return false;
+    }
+    if (!gfxSpaceEnable ()) {
+        return false;
+    }
+
+    // Core non-context setup matching a8xx_gpu.c hw_init().
+    fCachedAperture = 0xffffffffu;
+    setAperture (A8XX_PIPE_NONE);
+
+    gpuRegWrite (A6XX_GBIF_HALT, 0u);
+    (void) gpuReg (A6XX_GBIF_HALT);
+    gpuRegWrite (A8XX_RBBM_GBIF_HALT, 0u);
+    (void) gpuReg (A8XX_RBBM_GBIF_HALT);
+
+    gpuRegWrite (A6XX_RBBM_SECVID_TSB_CNTL, 0u);
+    gpuRegWrite64 (A6XX_RBBM_SECVID_TSB_TRUSTED_BASE, 0ULL);
+    gpuRegWrite (A6XX_RBBM_SECVID_TSB_TRUSTED_SIZE, 0u);
+    gpuRegWrite (A6XX_RBBM_INT_CLEAR_CMD, 0xffffffffu);
+    gpuRegWrite (A8XX_RBBM_PERFCTR_GPU_BUSY_MASKED, 0xffffffffu);
+
+    gpuRegWrite64 (A8XX_UCHE_CCHE_GC_GMEM_RANGE_MIN, A8XX_UCHE_GMEM_RANGE_MIN);
+    gpuRegWrite64 (A8XX_SP_HLSQ_GC_GMEM_RANGE_MIN, A8XX_UCHE_GMEM_RANGE_MIN);
+    gpuRegWrite64 (A8XX_UCHE_TRAP_BASE, A8XX_UCHE_TRAP_BASE_ADDR);
+    gpuRegWrite64 (A8XX_UCHE_WRITE_THRU_BASE, A8XX_UCHE_TRAP_BASE_ADDR);
+    gpuRegWrite64 (A8XX_UCHE_CCHE_TRAP_BASE, A8XX_UCHE_TRAP_BASE_ADDR);
+    gpuRegWrite64 (A8XX_UCHE_CCHE_WRITE_THRU_BASE, A8XX_UCHE_TRAP_BASE_ADDR);
+
+    gpuRegWrite (A8XX_RBBM_PERFCTR_CNTL, 1u);
+    gpuRegWrite (A8XX_RBBM_SLICE_PERFCTR_CNTL, 1u);
+    gpuRegWrite (A8XX_GMU_CX_GMU_POWER_COUNTER_SELECT_XOCLK1, 4u);
+    gpuRegWrite (A8XX_CP_PERFCTR_CP_SEL (0), 1u);
+
+    writePipe (A8XX_PIPE_BV, A8XX_GRAS_NC_MODE_CNTL, TUNA_GRAS_NC_MODE_CNTL);
+    writePipe (A8XX_PIPE_BR, A8XX_GRAS_NC_MODE_CNTL, TUNA_GRAS_NC_MODE_CNTL);
+    writePipe (A8XX_PIPE_BR, A8XX_RB_CCU_NC_MODE_CNTL, TUNA_RB_CCU_NC_MODE_CNTL);
+    writePipe (A8XX_PIPE_BR, A8XX_RB_CMP_NC_MODE_CNTL, TUNA_RB_CMP_NC_MODE_CNTL);
+    setAperture (A8XX_PIPE_NONE);
+    gpuRegWrite (A6XX_SP_NC_MODE_CNTL, TUNA_SP_NC_MODE_CNTL);
+    gpuRegWrite (A6XX_TPL1_NC_MODE_CNTL, TUNA_TPL1_NC_MODE_CNTL);
+
+    for (uint32_t i = 0; i < 20u; ++i) {
+        gpuRegWrite (A8XX_TPL1_BICUBIC_WEIGHTS_TABLE (i), kA825BicubicWeights[i]);
+    }
+    gpuRegWrite (A8XX_UCHE_CLIENT_PF, (1u << 7) | 1u);
+
+    // Pipe-qualified non-context registers (a6xx_catalog.c: a825_nonctxt_regs[]).
+    const size_t nonCtxtCount = sizeof (kA825NonCtxtRegs) / sizeof (kA825NonCtxtRegs[0]);
+    for (uint32_t pipe = A8XX_PIPE_NONE; pipe <= A8XX_PIPE_DDE_BV; ++pipe) {
+        if (pipe == A8XX_PIPE_LPAC) {
+            continue;
+        }
+        setAperture (pipe);
+        for (size_t i = 0; i < nonCtxtCount; ++i) {
+            if ((kA825NonCtxtRegs[i].pipeMask & (1u << pipe)) != 0u) {
+                gpuRegWrite (kA825NonCtxtRegs[i].offset, kA825NonCtxtRegs[i].value);
+            }
+        }
+    }
+    setAperture (A8XX_PIPE_NONE);
+
+    gpuRegWrite (A8XX_RBBM_INTERFACE_HANG_INT_CNTL, (1u << 30) | 0xcfffffu);
+    gpuRegWrite (A8XX_RBBM_SLICE_INTERFACE_HANG_INT_CNTL, 1u << 30);
+    gpuRegWrite (A6XX_GPU_GMU_AO_GPU_CX_BUSY_MASK, 0xff000000u);
+    gpuRegWrite (A8XX_GMU_CX_GMU_POWER_COUNTER_SELECT_XOCLK0,
+        (gpuReg (A8XX_GMU_CX_GMU_POWER_COUNTER_SELECT_XOCLK0) & ~0xffu) | (1u << 5));
+    gpuRegWrite (A8XX_GMU_CX_GMU_POWER_COUNTER_ENABLE, 1u);
+
+    // CP register protection table (a6xx_catalog.c: a825_protect_regs[]).
+    writePipe (A8XX_PIPE_BR, A8XX_CP_PROTECT_CNTL_PIPE, A8XX_CP_PROTECT_CNTL_VAL);
+    writePipe (A8XX_PIPE_BV, A8XX_CP_PROTECT_CNTL_PIPE, A8XX_CP_PROTECT_CNTL_VAL);
+    setAperture (A8XX_PIPE_NONE);
+    uint32_t finalProtCfg = 0u;
+    for (uint32_t i = 0; i < 64u; ++i) {
+        if (kA825ProtectRegs[i] != 0u) {
+            gpuRegWrite (A8XX_CP_PROTECT_GLOBAL (i), kA825ProtectRegs[i]);
+            finalProtCfg = kA825ProtectRegs[i];
+        }
+    }
+    writePipe (A8XX_PIPE_BR, A8XX_CP_PROTECT_PIPE (15), finalProtCfg);
+    writePipe (A8XX_PIPE_BV, A8XX_CP_PROTECT_PIPE (15), finalProtCfg);
+    setAperture (A8XX_PIPE_NONE);
+
+    writePipe (A8XX_PIPE_BR, A6XX_RB_CTXT_SWITCH_GMEM_SAVE_RESTORE, 1u);
+    for (uint32_t pipe = A8XX_PIPE_BR; pipe <= A8XX_PIPE_DDE_BV; ++pipe) {
+        if (pipe == A8XX_PIPE_LPAC) {
+            continue;
+        }
+        setAperture (pipe);
+        gpuRegWrite (A8XX_CP_APRIV_CNTL_PIPE, pipe == A8XX_PIPE_BR ? A8XX_BR_APRIV_MASK : A8XX_APRIV_MASK);
+        gpuRegWrite (A8XX_CP_INTERRUPT_STATUS_MASK_PIPE, A8XX_CP_INT_STATUS_MASK_PIPE_VAL);
+        gpuRegWrite (A8XX_CP_HW_FAULT_STATUS_MASK_PIPE, A8XX_CP_HW_FAULT_MASK_PIPE_VAL);
+    }
+    setAperture (A8XX_PIPE_NONE);
+
+    gpuRegWrite (A8XX_CP_INTERRUPT_STATUS_MASK_GLOBAL, A8XX_CP_GLOBAL_INT_MASK);
+    gpuRegWrite (A8XX_RBBM_INT_0_MASK, A8XX_INT_MASK);
+
+    // SCM call binding context bank 0 aperture (qcom_scm_set_gpu_smmu_aperture(0)).
+    uint64_t smcOut = ~0ULL;
+    int32_t aptRet = smcCall (0x42000c1bULL, 4ULL, 0xffff0000ULL,
+        0xffffffffULL, 0xffffffffULL, 0xffffffffULL, &smcOut);
+    IOLog ("M2582Gpu: 4: SCM set_gpu_smmu_aperture(0) -> %d (out=%#llx)\n",
+        aptRet, (unsigned long long) smcOut);
+
+    // Program SQE/AQE & Ring 0 base/control/shadow pointers, then release SQE reset.
+    fRbWptr = 0u;
+    gpuRegWrite64 (A8XX_CP_SQE_INSTR_BASE, kGfxSqeIova);
+    gpuRegWrite64 (A8XX_CP_AQE_INSTR_BASE_0, kGfxAqeIova);
+    gpuRegWrite64 (A6XX_CP_RB_BASE, kGfxRbIova);
+    gpuRegWrite (A6XX_CP_RB_CNTL, A8XX_RB_CNTL_32K);
+    gpuRegWrite64 (A6XX_CP_RB_RPTR_ADDR, kGfxMemptrsIova);
+    gpuRegWrite64 (A8XX_CP_RB_RPTR_ADDR_BV, kGfxMemptrsIova + 8ULL);
+    gpuRegWrite (A8XX_CP_SQE_CNTL, 1u);
+    fCpInitialized = true;
+
+    // CP_ME_INIT with concurrent binning disabled and zero-length pwrup_reglist (IFPC off).
+    rbEmit (a8xx_pkt7 (A8XX_CP_THREAD_CONTROL, 1u));
+    rbEmit (1u << 27);
+    rbEmit (a8xx_pkt7 (A8XX_CP_ME_INIT, 7u));
+    rbEmit ((1u << 0) | (1u << 1) | (1u << 3) | (1u << 6) | (1u << 8)); // 0x14b
+    rbEmit (0x00000003u);
+    rbEmit (0x20000000u);
+    rbEmit (0x00000002u);
+    rbEmit (kGfxPwrupIova);
+    rbEmit (0u);
+    rbEmit (1u << 31);
+    if (!rbFlushAndIdle ("CP_ME_INIT")) {
+        return false;
+    }
+
+    // Leave secure mode (no zap shader on tuna) and program RB_GC_GMEM_PROTECT, then enable HWCG.
+    gpuRegWrite (A6XX_RBBM_SECVID_TRUST_CNTL, 0u);
+    writePipe (A8XX_PIPE_BR, A8XX_RB_GC_GMEM_PROTECT, A8XX_GMEM_PROTECT_DEFAULT);
+    setAperture (A8XX_PIPE_NONE);
+
+    gpuRegWrite (A6XX_GPU_GMU_AO_GMU_CGC_MODE_CNTL, 0u);
+    gpuRegWrite (A6XX_GPU_GMU_AO_GMU_CGC_DELAY_CNTL, 0x110111u);
+    gpuRegWrite (A6XX_GPU_GMU_AO_GMU_CGC_HYST_CNTL, 0x55555u);
+    gpuRegWrite (A8XX_RBBM_CLOCK_CNTL_GLOBAL, 1u);
+    gpuRegWrite (A8XX_RBBM_CGC_GLOBAL_LOAD_CMD, 1u);
+    gpuRegWrite (A8XX_RBBM_CGC_P2S_TRIG_CMD, 1u);
+    bool hwcgDone = false;
+    for (unsigned i = 0; i < 1000u; ++i) {
+        if ((gpuReg (A8XX_RBBM_CGC_P2S_STATUS) & 1u) != 0u) {
+            hwcgDone = true;
+            break;
+        }
+        IODelay (1);
+    }
+    gpuRegWrite (A8XX_RBBM_CLOCK_CNTL_GLOBAL, 0u);
+
+    // Proof PM4 submission: CP_SCRATCH_GLOBAL(2), CP_MEM_WRITE, CP_WAIT_MEM_WRITES, CP_EVENT_WRITE7.
+    constexpr uint32_t kScratchRegVal = 0x4d323538u; // "M258"
+    constexpr uint32_t kMemVal0       = 0xfeed0004u;
+    constexpr uint32_t kMemVal1       = 0x50483034u; // "PH04"
+    constexpr uint32_t kFenceVal      = 0x4d325801u;
+    rbEmit (a8xx_pkt7 (A8XX_CP_THREAD_CONTROL, 1u));
+    rbEmit (1u); // CP_SET_THREAD_BR
+    rbEmit (a8xx_pkt4 (A8XX_CP_SCRATCH_GLOBAL (2), 1u));
+    rbEmit (kScratchRegVal);
+    rbEmit (a8xx_pkt7 (A8XX_CP_MEM_WRITE, 4u));
+    rbEmit (kGfxScratchIova);
+    rbEmit (0u);
+    rbEmit (kMemVal0);
+    rbEmit (kMemVal1);
+    rbEmit (a8xx_pkt7 (A8XX_CP_WAIT_MEM_WRITES, 0u));
+    rbEmit (a8xx_pkt7 (A8XX_CP_EVENT_WRITE7, 4u));
+    rbEmit (A8XX_CP_EVENT_CACHE_CLEAN | A8XX_CP_EVENT_WRITE_EN | A8XX_CP_EVENT_IRQ);
+    rbEmit (kGfxMemptrsIova + 4u);
+    rbEmit (0u);
+    rbEmit (kFenceVal);
+    rbEmit (a8xx_pkt7 (A8XX_CP_THREAD_CONTROL, 1u));
+    rbEmit (3u); // CP_SET_THREAD_BOTH
+    if (!rbFlushAndIdle ("PM4 proof")) {
+        return false;
+    }
+
+    uint32_t rptr = gpuReg (A6XX_CP_RB_RPTR);
+    uint32_t shadow = *(volatile uint32_t *) fGfxMemptrs.virt;
+    uint32_t fence = *(volatile uint32_t *) (fGfxMemptrs.virt + 4u);
+    uint32_t scratchReg = gpuReg (A8XX_CP_SCRATCH_GLOBAL (2));
+    uint32_t mem0 = *(volatile uint32_t *) fGfxScratch.virt;
+    uint32_t mem1 = *(volatile uint32_t *) (fGfxScratch.virt + 4u);
+    uint32_t rbbm = gpuReg (kG8RbbmStatus);
+    uint32_t int0 = gpuReg (kG8RbbmInt0Status);
+    uint32_t cpFault = gpuReg (A6XX_CP_HW_FAULT);
+    bool faulted = cbFaulted (kGfxCtx, fGfxCbBase) || spaceFaulted ();
+
+    IOLog ("M2582Gpu: 4: summary apt=%d hwcg=%u wptr=%u rptr=%u shadow=%u "
+        "scratch_reg=%08x mem=%08x/%08x fence=%08x rbbm=%08x int0=%08x cp_fault=%08x fault=%u\n",
+        aptRet, hwcgDone ? 1u : 0u, fRbWptr, rptr, shadow, scratchReg, mem0, mem1, fence,
+        rbbm, int0, cpFault, faulted ? 1u : 0u);
+    return !faulted && scratchReg == kScratchRegVal && mem0 == kMemVal0 &&
+           mem1 == kMemVal1 && fence == kFenceVal;
 }
 
 void
 M2582Gpu::teardownPhase2 (void)
 {
+    if (fCpInitialized) {
+        setAperture (A8XX_PIPE_NONE);
+        gpuRegWrite (A8XX_CP_SQE_CNTL, 3u);
+        IODelay (100);
+        fCpInitialized = false;
+    }
+    gfxSpaceDisable ();
     if (fCorePowered && fGmuRuns) {
         uint32_t empty[2] = { 0, 0 };
         gpuRegWrite (kG8GmuH2gIntrSet, 1u << 31);
@@ -2857,20 +3284,26 @@ M2582Gpu::teardownPhase2 (void)
 void
 M2582Gpu::releasePhase2Memory (void)
 {
-    GpuBlock *blks[] = { &fGmuIcache, &fGmuDummy, &fGmuLog, &fGmuHfi, &fGmuDebug };
+    GpuBlock *blks[] = {
+        &fGmuIcache, &fGmuDummy, &fGmuLog, &fGmuHfi, &fGmuDebug,
+        &fGfxSqe, &fGfxAqe, &fGfxRb, &fGfxMemptrs, &fGfxPwrup, &fGfxScratch,
+    };
     for (GpuBlock *b : blks) {
         if (b->desc) {
             b->desc->release ();
         }
         *b = GpuBlock{};
     }
-    for (unsigned i = 0; i < fPtCount; ++i) {
-        if (fPt[i].desc) {
-            fPt[i].desc->release ();
+    GpuPtSet *sets[] = { &fGmuPt, &fGfxPt };
+    for (GpuPtSet *pts : sets) {
+        for (unsigned i = 0; i < pts->count; ++i) {
+            if (pts->tables[i].desc) {
+                pts->tables[i].desc->release ();
+            }
+            pts->tables[i] = GpuPt{};
         }
-        fPt[i] = GpuPt{};
+        pts->count = 0;
     }
-    fPtCount = 0;
 }
 
 bool
@@ -2892,8 +3325,8 @@ M2582Gpu::start (IOService *provider)
     if (!PE_parse_boot_argn ("m2582-gpu", &phase, sizeof (phase))) {
         return false;
     }
-    if (phase > 3) {
-        IOLog ("M2582Gpu: m2582-gpu=%u is not a supported phase (0..3); doing nothing\n", phase);
+    if (phase > 4) {
+        IOLog ("M2582Gpu: m2582-gpu=%u is not a supported phase (0..4); doing nothing\n", phase);
         return false;
     }
     if (gRan) {
@@ -3067,6 +3500,9 @@ M2582Gpu::start (IOService *provider)
         ok = phaseGmuBoot ();
         if (ok && phase >= 3) {
             ok = phaseCorePower (speed, bw != 0);
+            if (ok && phase >= 4) {
+                ok = phaseCpInit ();
+            }
         }
     }
     if (ok) {

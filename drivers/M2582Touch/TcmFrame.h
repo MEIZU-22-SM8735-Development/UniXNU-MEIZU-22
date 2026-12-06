@@ -38,12 +38,16 @@
 #define TCM_MAX_OBJECTS   8u    // [verified] factory module: cmp ..., #0x8
 #define TCM_MESSAGE_HEADER 4u   // [verified] reference driver: MESSAGE_HEADER_SIZE
 #define TCM_MESSAGE_MARKER 0xa5u // [verified] reference driver: MESSAGE_MARKER
-#define TCM_MAX_ENTITIES  32u   // a config is a short list of code/width pairs
+#define TCM_V1_EOM         0x5au // [verified] TouchComm v1 trailing end-of-message byte
+#define TCM_MAX_ENTITIES  64u   // 128-byte config = 64 (code, bits) pairs
 #define TCM_MAX_REPORT    256u  // bytes of one report payload
 
-// [verified] command bytes
-#define TCM_CMD_ENABLE_REPORT  0x05u
-#define TCM_CMD_DISABLE_REPORT 0x06u
+// [verified] command bytes (TouchComm v1)
+#define TCM_CMD_IDENTIFY               0x02u
+#define TCM_CMD_ENABLE_REPORT          0x05u
+#define TCM_CMD_DISABLE_REPORT         0x06u
+#define TCM_CMD_GET_APPLICATION_INFO   0x20u
+#define TCM_CMD_GET_TOUCH_REPORT_CFG   0x25u
 
 // [verified] report types (code >= TCM_REPORT_IDENTIFY means "this is a report, not a status")
 #define TCM_REPORT_IDENTIFY 0x10u
@@ -156,5 +160,14 @@ size_t tcm_default_report_config(TcmEntity *config, size_t capacity);
 
 uint8_t tcm_command_enable_report(void);
 uint8_t tcm_command_disable_report(void);
+
+// Parse a TouchComm v1 GET_TOUCH_REPORT_CONFIG (0x25) payload (array of (code, bits) byte pairs)
+// into TcmEntity entries. Terminates on TOUCH_END or payload end.
+bool tcm_parse_v1_config(const uint8_t *payload, size_t payload_bytes,
+                         TcmEntity *config, size_t capacity, size_t *out_length);
+
+// Parse a TouchComm v1 GET_APPLICATION_INFO (0x20) payload for sensor bounds (offsets +32/+34/+36).
+bool tcm_v1_parse_app_info(const uint8_t *payload, size_t payload_bytes,
+                           uint16_t *max_x, uint16_t *max_y, uint16_t *max_objects);
 
 #endif

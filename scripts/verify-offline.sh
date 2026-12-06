@@ -91,6 +91,41 @@ else
     tail -5 "$WORK/tcm_build.log"
 fi
 
+echo '== 2b. touch GPI DMA transport (host test, ASan/UBSan) =='
+if cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+      -I "$DEVICE/drivers/M2582Touch" -I "$CORE/drivers/QcomGeniSpi" \
+      "$DEVICE/drivers/M2582Touch/GpiSpi.c" \
+      "$DEVICE/drivers/M2582Touch/Test/gpi_spi_test.c" \
+      -o "$WORK/gpi_test" 2>"$WORK/gpi_build.log"; then
+    if "$WORK/gpi_test" > "$WORK/gpi_run.log" 2>&1; then
+        ok "$(tail -1 "$WORK/gpi_run.log")"
+        ok "gpi cases: $(grep -c '^[a-z]' "$WORK/gpi_run.log") sections"
+    else
+        no 'touch GPI DMA host test failed'
+        tail -5 "$WORK/gpi_run.log"
+    fi
+else
+    no 'touch GPI DMA host test does not compile'
+    tail -5 "$WORK/gpi_build.log"
+fi
+
+echo '== 2c. gpu phase 4 tables & pm4 encoding (host test, ASan/UBSan) =='
+if cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+      -I "$DEVICE/drivers/M2582Gpu" \
+      "$DEVICE/drivers/M2582Gpu/Test/gpu_phase4_test.c" \
+      -o "$WORK/gpu4_test" 2>"$WORK/gpu4_build.log"; then
+    if "$WORK/gpu4_test" > "$WORK/gpu4_run.log" 2>&1; then
+        ok "$(tail -1 "$WORK/gpu4_run.log")"
+        ok "gpu4 cases: $(grep -c '^[a-z]' "$WORK/gpu4_run.log") sections"
+    else
+        no 'gpu phase4 host test failed'
+        tail -5 "$WORK/gpu4_run.log"
+    fi
+else
+    no 'gpu phase4 host test does not compile'
+    tail -5 "$WORK/gpu4_build.log"
+fi
+
 echo '== 3. resolved configuration =='
 if [ -f "$CORE/unixnu" ]; then
     ( cd "$CORE" && ./unixnu defconfig m2582_defconfig -D ../../UniXNU-MEIZU-22 >/dev/null 2>&1 ) || true

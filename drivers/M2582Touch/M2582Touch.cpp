@@ -32,6 +32,7 @@
 // (marker 0xa5, an IDENTIFY report) is the step that makes the next one safe.
 #include <IOKit/IOService.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <libkern/libkern.h>
 #include <pexpert/pexpert.h>
@@ -40,6 +41,7 @@
 
 extern "C" {
 #include "GeniSpi.h"
+#include "GpiSpi.h"
 #include "TcmFrame.h"
 
 // Published for the HID glue; the same arrays and widths it reads today. The firmware-page consumer
@@ -50,6 +52,8 @@ volatile uint32_t native_touch_count;
 volatile uint32_t native_touch_hid_reports;
 volatile int native_touch_xs[12], native_touch_ys[12], native_touch_ids[12];
 }
+
+#include "../M2582Ufs/SmmuTakeover.h"
 
 // SE4's clock and pins, all of it derived from this device's own Linux drivers:
 //
@@ -84,7 +88,7 @@ static const uint32_t kGccRcgCfgMask = 0x371fu | (1u << 20);  // source, divider
 static const uint32_t kGccSe4Cfg = (1u << 8) | 11u | (1u << 20);  // source 1 (GPLL0 main), /6, hw ctrl
 
 static const uint64_t kTlmmBase = 0xf000000;
-static const uint32_t kTlmmBytes = 0x114004;                // through gpio 19's control register
+static const uint32_t kTlmmBytes = 0x1c0000;                // covers gpio 16..19 and gpio 176/189
 // pinctrl-tuna.c: ctl_reg = REG_BASE + REG_SIZE * id with REG_BASE 0x100000 -- unlike sm8750/sm8650,
 // which start at zero. Omitting REG_BASE writes a megabyte below every pin's control register, and the
 // read-back below would happily confirm the wrong word.
@@ -95,10 +99,65 @@ static const uint32_t kTlmmMuxMask = 0xfu << kTlmmMuxShift;
 static const uint32_t kTlmmSe4Mux = 1u;                     // index of qup1_se4_lX in the pin's funcs
 static const uint32_t kSe4FirstPin = 16;                    // CLK, MOSI, MISO, CS
 static const uint32_t kSe4Pins = 4;
+static const uint32_t kGpioTouchAttn = 176;                 // active-low ATTN (interrupts = <176 IRQ_TYPE_LEVEL_LOW>)
+static const uint32_t kGpioTouchReset = 189;                // active-low RESET (reset-gpios = <&tlmm 189 GPIO_ACTIVE_LOW>)
+
+static const uint64_t kAppsSmmuBase = 0x15000000ULL;
+static const uint32_t kAppsSmmuBytes = 0x100000u;
+static const uint16_t kStreamGpiDma1 = 0xb6u;               // iommus = <&apps_smmu 0x00b6 0x0>
+static const uint16_t kStreamQupv31  = 0xa3u;               // iommus = <&apps_smmu 0x00a3 0x0>
 
 static const unsigned kDefaultSpiSpeedHz = 1000000;     // [measured] meizu-m2582-touch.dtsi, the child node
 static const unsigned kDefaultSclkHz = 100000000;       // gcc se-clk; overridable, see the header comment
 static const unsigned kDefaultPollMs = 4;               // 120 Hz input, four polls per frame
+static const size_t kTcmBufCapacity = TCM_MESSAGE_HEADER + TCM_MAX_REPORT + 8u;
+
+// Gunyah's EL2 MMIO trap decodes single plain ldr/str operands cleanly; keep SMMU MMIO non-inlined.
+__attribute__((noinline)) static uint32_t
+smmuMmioRead32 (uintptr_t base, uint32_t offset)
+{
+    uint32_t val = 0;
+    uintptr_t addr = base + offset;
+    __asm__ volatile ("ldr %w0, [%1]\n dsb ld" : "=r"(val) : "r"(addr) : "memory");
+    return val;
+}
+
+__attribute__((noinline)) static void
+smmuMmioWrite32 (uintptr_t base, uint32_t offset, uint32_t val)
+{
+    uintptr_t addr = base + offset;
+    __asm__ volatile ("dsb st\n str %w0, [%1]\n dsb sy" : : "r"(val), "r"(addr) : "memory");
+}
+
+static void
+touchCacheClean (void *, void *virt, size_t len)
+{
+    uintptr_t start = ((uintptr_t) virt) & ~63ULL;
+    uintptr_t end = (((uintptr_t) virt) + len + 63ULL) & ~63ULL;
+    __asm__ volatile ("dsb ishst" : : : "memory");
+    for (uintptr_t p = start; p < end; p += 64) {
+        __asm__ volatile ("dc cvac, %0" : : "r"(p) : "memory");
+    }
+    __asm__ volatile ("dsb sy" : : : "memory");
+}
+
+static void
+touchCacheCleanInval (void *, void *virt, size_t len)
+{
+    uintptr_t start = ((uintptr_t) virt) & ~63ULL;
+    uintptr_t end = (((uintptr_t) virt) + len + 63ULL) & ~63ULL;
+    __asm__ volatile ("dsb ishst" : : : "memory");
+    for (uintptr_t p = start; p < end; p += 64) {
+        __asm__ volatile ("dc civac, %0" : : "r"(p) : "memory");
+    }
+    __asm__ volatile ("dsb sy" : : : "memory");
+}
+
+static void
+touchCacheBarrier (void *)
+{
+    __asm__ volatile ("dsb sy" : : : "memory");
+}
 
 // Publish one decoded report. The sequence bump is what the HID glue uses as a seqlock; write the
 // payload first and keep the counter odd only across the update.
@@ -109,6 +168,7 @@ static void publish(const TcmReport &report)
         count = report.active_objects;
     }
     native_touch_seq = native_touch_seq + 1;
+    __asm__ volatile ("dmb ishst" : : : "memory");
     for (uint32_t i = 0; i < count; i++) {
         native_touch_xs[i] = report.objects[i].x;
         native_touch_ys[i] = report.objects[i].y;
@@ -116,75 +176,8 @@ static void publish(const TcmReport &report)
     }
     native_touch_count = count;
     native_touch_hid_reports = native_touch_hid_reports + 1;
+    __asm__ volatile ("dmb ishst" : : : "memory");
     native_touch_seq = native_touch_seq + 1;
-}
-
-// One poll. Two transfers per message, because the controller answers only while the host clocks:
-// first the 4-byte header (marker, code, little-endian length), then exactly the declared payload
-// with chip select held across the pair. A single fixed 260-byte read (the first version) never sees
-// RX_FIFO_LAST: with tx = NULL the engine does not drive the clock, so the controller never answers.
-//
-// `decode` is false in probe-only mode: the bytes are counted and logged, but nothing is published,
-// because without SET_REPORT_CONFIG the controller's answer is not the layout we would decode.
-// Returns 0 for "a message was read", 1 for "no marker" (idle), negative on a transport error.
-static int touchPoll(struct geni_spi *spi, uint8_t *buffer, size_t capacity, bool decode)
-{
-    TcmMessage message;
-    TcmEntity config[TCM_MAX_ENTITIES];
-    size_t config_length;
-    TcmReport report;
-    uint8_t headerTx[TCM_MESSAGE_HEADER] = {0};
-    uint8_t headerRx[TCM_MESSAGE_HEADER] = {0};
-
-    if (capacity < TCM_MESSAGE_HEADER) {
-        return -1;
-    }
-    if (geni_spi_transfer(spi, headerTx, headerRx, sizeof(headerRx), 1) != 0) {
-        return -1;
-    }
-    // The second transfer is the only action that raises chip select (keep_cs maps to GENI's
-    // M_PARAM_FRAGMENTATION; this driver never drives CS itself). So every path that gets past the
-    // first transfer runs it, including the two that do not return data: an idle controller answers
-    // without the marker, which is the normal probe-only case, and a bad length says so. Deciding
-    // the verdict first and transferring once is what keeps the CS window paired with the header
-    // window instead of staying open until some later successful frame.
-    uint8_t payloadTx[TCM_MAX_REPORT];
-    __builtin_memset(payloadTx, 0, sizeof(payloadTx));
-    const bool marker = headerRx[0] == TCM_MESSAGE_MARKER;
-    uint16_t length = 0;
-    int verdict = 1;                                 // 1 = no marker (idle)
-    if (marker) {
-        length = (uint16_t)(headerRx[2] | (headerRx[3] << 8));
-        if (length > capacity - TCM_MESSAGE_HEADER || length > sizeof(payloadTx)) {
-            verdict = -2;
-        } else {
-            verdict = 0;
-        }
-    }
-    const uint16_t io = (verdict == 0 && length) ? length : 1;   // one byte still closes the window
-    if (geni_spi_transfer(spi, payloadTx, buffer + TCM_MESSAGE_HEADER, io, 0) != 0) {
-        return -1;
-    }
-    if (verdict != 0) {
-        return verdict;
-    }
-    __builtin_memcpy(buffer, headerRx, sizeof(headerRx));
-    if (!decode) {
-        return 0;
-    }
-    TcmResult parsed = tcm_message_parse(buffer, TCM_MESSAGE_HEADER + length, &message);
-    if (parsed != TCM_OK || !message.is_report || message.code != TCM_REPORT_TOUCH) {
-        return 0;
-    }
-    config_length = tcm_default_report_config(config, TCM_MAX_ENTITIES);
-    if (config_length == 0) {
-        return -3;
-    }
-    if (tcm_report_decode(config, config_length, message.payload, message.length, &report) != TCM_OK) {
-        return -4;
-    }
-    publish(report);
-    return 0;
 }
 
 class M2582Touch : public IOService
@@ -205,13 +198,32 @@ private:
     bool mapWindow (uint64_t physical, uint64_t bytes, OSSharedPtr<IOMemoryMap> &map, uintptr_t *base);
     bool seBringUp (void);
     void probeGpi (uint64_t gpiBase, uintptr_t seBase);
+    bool bypassAppsSmmuStream (uint16_t stream, uint64_t dmaPhys, uint64_t dmaBytes, const char *label);
+    bool bringUpGpi (uint64_t gpiPhys, uintptr_t seBase, uintptr_t qupBase);
+    int spiTransfer (const uint8_t *tx, uint8_t *rx, size_t len, int keepCs);
+    int tcmV1ReadFrame (uint8_t *msgBuf, size_t capacity, uint8_t *codeOut, uint16_t *lenOut, bool *eomOkOut);
+    bool tcmV1Command (uint8_t cmd, const uint8_t *payload, uint16_t payloadLen,
+                       uint8_t *respBuf, size_t respCap, uint8_t *statusOut, uint16_t *respLenOut);
+    void queryController (void);
     void sendEnableReport (void);
+    int touchPoll (bool decode);
 
     struct geni_spi fSpi;
+    struct gpi_spi fGpiSpi;
+    OSSharedPtr<IOBufferMemoryDescriptor> fGpiSlab;
     OSSharedPtr<IOMemoryMap> fSeMap;
     OSSharedPtr<IOMemoryMap> fQupMap;
     OSSharedPtr<IOMemoryMap> fGpiMap;
-    uint8_t fBuffer[TCM_MESSAGE_HEADER + TCM_MAX_REPORT];
+    OSSharedPtr<IOMemoryMap> fAppsSmmuMap;
+    uintptr_t fAppsSmmuBase;
+    uint8_t fBuffer[kTcmBufCapacity];
+    TcmEntity fReportCfg[TCM_MAX_ENTITIES];
+    size_t fReportCfgLen;
+    bool fHaveReportCfg;
+    uint16_t fMaxX;
+    uint16_t fMaxY;
+    uint16_t fMaxObjects;
+    bool fUseGpi;
     volatile bool fRunning;
     volatile bool fReportEnabled;
     volatile bool fExited;
@@ -357,6 +369,17 @@ M2582Touch::seBringUp (void)
             IOLog ("M2582Touch: gpio%u ctl %08x -> %08x (mux %u)\n", pin, before, *ctl,
                 (unsigned) ((*ctl & kTlmmMuxMask) >> kTlmmMuxShift));
         }
+        const uint32_t touchPins[2] = { kGpioTouchAttn, kGpioTouchReset };
+        for (unsigned i = 0; i < 2; i++) {
+            uint32_t pin = touchPins[i];
+            volatile uint32_t *ctl =
+                (volatile uint32_t *) (tlmm + kTlmmRegBase + kTlmmCtlStride * pin);
+            uint32_t ctlVal = ctl[0];
+            uint32_t ioVal = ctl[1];
+            IOLog ("M2582Touch: gpio%u(%s) ctl=%08x io=%08x (in=%u out=%u oe=%u)\n",
+                pin, pin == kGpioTouchAttn ? "ATTN" : "RESET", ctlVal, ioVal,
+                ioVal & 1u, (ioVal >> 1) & 1u, (ctlVal >> 9) & 1u);
+        }
     }
 
     // The clock is only real once the halt bit clears; that read is the gate for everything after.
@@ -391,6 +414,17 @@ M2582Touch::start (IOService *provider)
     if (!IOService::start (provider)) {
         return false;
     }
+    __builtin_memset (&fSpi, 0, sizeof (fSpi));
+    __builtin_memset (&fGpiSpi, 0, sizeof (fGpiSpi));
+    fGpiSlab = nullptr;
+    fAppsSmmuMap = nullptr;
+    fAppsSmmuBase = 0;
+    fReportCfgLen = 0;
+    fHaveReportCfg = false;
+    fMaxX = 0;
+    fMaxY = 0;
+    fMaxObjects = 0;
+    fUseGpi = false;
     fRunning = false;
     fReportEnabled = false;
     fExited = false;
@@ -454,7 +488,6 @@ M2582Touch::start (IOService *provider)
     IOLog ("M2582Touch: se=%llx qup=%llx sclk=%u speed=%u report=%u\n", (unsigned long long) se,
         (unsigned long long) qup, fSclkHz, fSpeedHz, (unsigned) fReportEnabled);
 
-    __builtin_memset (&fSpi, 0, sizeof (fSpi));
     fSpi.se.ctx = (void *) seBase;
     fSpi.se.rd = readSE;
     fSpi.se.wr = writeSE;
@@ -468,43 +501,49 @@ M2582Touch::start (IOService *provider)
     fSpi.poll_limit = 100000;
     fSpi.poll_only = 1;
 
-    // The one read that decides whether SPI on this SE can work at all: GENI_IF_DISABLE_RO's
-    // FIFO_IF_DISABLE bit. Linux measured this SE reporting it set, which makes FIFO mode impossible and
-    // leaves GPI DMA as the only transport. Reading it here turns that into our own measurement, and it
-    // is safe now because seBringUp() has established the clock.
-    {
-        uint32_t ifDisable = *(volatile uint32_t *) (seBase + 0x64);
-        IOLog ("M2582Touch: GENI_IF_DISABLE_RO=%08x fifo_if_disable=%u -> %s\n", ifDisable,
-            ifDisable & 1u,
-            (ifDisable & 1u) ? "FIFO mode is unavailable; this SE needs GPI DMA"
-                             : "FIFO mode is available");
-    }
+    uint32_t ifDisable = *(volatile uint32_t *) (seBase + 0x64);
+    bool fifoDisabled = (ifDisable & 1u) != 0;
+    IOLog ("M2582Touch: GENI_IF_DISABLE_RO=%08x fifo_if_disable=%u -> %s\n", ifDisable,
+        ifDisable & 1u,
+        fifoDisabled ? "FIFO mode is unavailable; this SE needs GPI DMA"
+                     : "FIFO mode is available");
 
-    unsigned gpiProbe = 0;
+    unsigned gpiMode = fifoDisabled ? 1u : 0u;
     unsigned long long gpiBase = 0xa00000;
-    (void) PE_parse_boot_argn ("m2582-touch-gpi", &gpiProbe, sizeof (gpiProbe));
+    (void) PE_parse_boot_argn ("m2582-touch-gpi", &gpiMode, sizeof (gpiMode));
     (void) PE_parse_boot_argn ("m2582-touch-gpi-base", &gpiBase, sizeof (gpiBase));
-    if (gpiProbe == 1 && gpiBase != 0 && (gpiBase & 0xfff) == 0) {
+    if (gpiMode != 0 && gpiBase != 0 && (gpiBase & 0xfff) == 0) {
         probeGpi (gpiBase, seBase);
+        if (fifoDisabled || gpiMode >= 2u) {
+            if (!bringUpGpi (gpiBase, seBase, qupBase)) {
+                IOLog ("M2582Touch: bringUpGpi failed\n");
+                return false;
+            }
+            fUseGpi = true;
+        }
     }
 
-    int result = geni_spi_init (&fSpi);
-    if (result != 0) {
-        IOLog ("M2582Touch: geni_spi_init failed: %d\n", result);
-        return false;
+    if (!fUseGpi) {
+        int result = geni_spi_init (&fSpi);
+        if (result != 0) {
+            IOLog ("M2582Touch: geni_spi_init failed: %d\n", result);
+            return false;
+        }
+        result = geni_spi_setup (&fSpi, 0 /* SPI mode 0 */, 0 /* chip select */);
+        if (result != 0) {
+            IOLog ("M2582Touch: geni_spi_setup failed: %d\n", result);
+            return false;
+        }
+        result = geni_spi_set_clock (&fSpi, fSpeedHz, fSclkHz, 0);
+        if (result != 0) {
+            IOLog ("M2582Touch: geni_spi_set_clock(%u,%u) failed: %d\n", fSpeedHz, fSclkHz, result);
+            return false;
+        }
+        IOLog ("M2582Touch: GENI FIFO SE ready, proto=%u fw=%x hwparam=%x\n", fSpi.info.protocol,
+            fSpi.info.fw_revision, fSpi.info.hw_param0);
     }
-    result = geni_spi_setup (&fSpi, 0 /* SPI mode 0 */, 0 /* chip select */);
-    if (result != 0) {
-        IOLog ("M2582Touch: geni_spi_setup failed: %d\n", result);
-        return false;
-    }
-    result = geni_spi_set_clock (&fSpi, fSpeedHz, fSclkHz, 0);
-    if (result != 0) {
-        IOLog ("M2582Touch: geni_spi_set_clock(%u,%u) failed: %d\n", fSpeedHz, fSclkHz, result);
-        return false;
-    }
-    IOLog ("M2582Touch: GENI SE ready, proto=%u fw=%x hwparam=%x\n", fSpi.info.protocol,
-        fSpi.info.fw_revision, fSpi.info.hw_param0);
+
+    queryController ();
 
     if (fReportEnabled) {
         sendEnableReport ();
@@ -516,10 +555,15 @@ M2582Touch::start (IOService *provider)
     if (kernel_thread_start (pollLoop, this, &fThread) != KERN_SUCCESS) {
         fRunning = false;
         fThread = THREAD_NULL;
+        if (fUseGpi) {
+            gpi_spi_deinit (&fGpiSpi);
+            fUseGpi = false;
+        }
         release ();
         return false;
     }
-    IOLog ("M2582Touch: polling every %u ms\n", kDefaultPollMs);
+    IOLog ("M2582Touch: polling every %u ms (transport=%s report=%u)\n", kDefaultPollMs,
+        fUseGpi ? "GPI" : "FIFO", (unsigned) fReportEnabled);
     return true;
 }
 
@@ -547,22 +591,360 @@ M2582Touch::probeGpi (uint64_t gpiPhys, uintptr_t seBase)
     }
 }
 
-// ENABLE_REPORT (0x05) is one of the verified command bytes: 0xa5, code, length little endian, then
-// the payload the controller answers in. Kept separate from the poll loop so a probe-only image
-// never writes to the controller at all.
+bool
+M2582Touch::bypassAppsSmmuStream (uint16_t stream, uint64_t dmaPhys, uint64_t dmaBytes, const char *label)
+{
+    if (fAppsSmmuBase == 0 && !mapWindow (kAppsSmmuBase, kAppsSmmuBytes, fAppsSmmuMap, &fAppsSmmuBase)) {
+        IOLog ("M2582Touch: cannot map apps_smmu @ %llx\n", (unsigned long long) kAppsSmmuBase);
+        return false;
+    }
+    const uintptr_t base = fAppsSmmuBase;
+    auto rd = [base](uint32_t off) -> uint32_t {
+        return smmuMmioRead32 (base, off);
+    };
+    auto wr = [base](uint32_t off, uint32_t val) -> void {
+        smmuMmioWrite32 (base, off, val);
+    };
+    UfsSmmuPlan plan = planUfsSmmu (stream, dmaPhys, dmaBytes, rd);
+    if (plan.error != nullptr) {
+        IOLog ("M2582Touch: apps_smmu plan stream=0x%x (%s) failed: %s (slot=%u bank=%u)\n",
+            stream, label, plan.error, plan.slot, plan.bank);
+        return false;
+    }
+    const char *err = configureUfsSmmu (plan, stream, rd, wr);
+    if (err != nullptr) {
+        IOLog ("M2582Touch: apps_smmu configure stream=0x%x (%s) failed: %s\n", stream, label, err);
+        return false;
+    }
+    IOLog ("M2582Touch: apps_smmu stream=0x%x (%s) bypass bank=%u slot=%u reuse=%u\n",
+        stream, label, plan.bank, plan.slot, plan.reuse ? 1u : 0u);
+    return true;
+}
+
+bool
+M2582Touch::bringUpGpi (uint64_t gpiPhys, uintptr_t seBase, uintptr_t qupBase)
+{
+    uintptr_t gpiBase = fGpiMap ? (uintptr_t) fGpiMap->getVirtualAddress () : 0;
+    if (gpiBase == 0 && !mapWindow (gpiPhys, 0x60000, fGpiMap, &gpiBase)) {
+        IOLog ("M2582Touch: cannot map gpi_dma1 @ %llx\n", (unsigned long long) gpiPhys);
+        return false;
+    }
+
+    IOOptionBits opts = static_cast<IOOptionBits> (kIODirectionInOut) |
+        static_cast<IOOptionBits> (kIOMemoryPhysicallyContiguous) |
+        static_cast<IOOptionBits> (kIOMemoryMapperNone) |
+        static_cast<IOOptionBits> (kIOMapCopybackCache);
+    IOBufferMemoryDescriptor *slab =
+        IOBufferMemoryDescriptor::inTaskWithOptions (kernel_task, opts, GPI_SLAB_TOTAL_BYTES, 4096);
+    if (slab == nullptr) {
+        IOLog ("M2582Touch: cannot allocate %u B GPI DMA slab\n", GPI_SLAB_TOTAL_BYTES);
+        return false;
+    }
+    fGpiSlab = OSSharedPtr<IOBufferMemoryDescriptor> (slab, OSNoRetain);
+    uint8_t *slabVirt = (uint8_t *) fGpiSlab->getBytesNoCopy ();
+    IOByteCount segLen = 0;
+    uint64_t slabPhys = fGpiSlab->getPhysicalSegment (0, &segLen, kIOMemoryMapperNone);
+    if (slabVirt == nullptr || slabPhys == 0 || segLen < GPI_SLAB_TOTAL_BYTES || (slabPhys & 4095ULL) != 0) {
+        IOLog ("M2582Touch: invalid GPI slab virt=%p phys=%llx seg=%llu\n",
+            slabVirt, (unsigned long long) slabPhys, (unsigned long long) segLen);
+        fGpiSlab = nullptr;
+        return false;
+    }
+    __builtin_memset (slabVirt, 0, GPI_SLAB_TOTAL_BYTES);
+    touchCacheCleanInval (nullptr, slabVirt, GPI_SLAB_TOTAL_BYTES);
+
+    // Program apps_smmu bypass for gpi_dma1 (0xb6) and qupv3_1 (0xa3) before ringing any doorbell.
+    if (!bypassAppsSmmuStream (kStreamGpiDma1, slabPhys, GPI_SLAB_TOTAL_BYTES, "gpi_dma1") ||
+        !bypassAppsSmmuStream (kStreamQupv31, slabPhys, GPI_SLAB_TOTAL_BYTES, "qupv3_1")) {
+        fGpiSlab = nullptr;
+        return false;
+    }
+
+    __builtin_memset (&fGpiSpi, 0, sizeof (fGpiSpi));
+    fGpiSpi.se.ctx = (void *) seBase;
+    fGpiSpi.se.rd = readSE;
+    fGpiSpi.se.wr = writeSE;
+    fGpiSpi.se.delay_us = delayUS;
+    fGpiSpi.wrapper.ctx = (void *) qupBase;
+    fGpiSpi.wrapper.rd = readQUP;
+    fGpiSpi.wrapper.wr = writeQUP;
+    fGpiSpi.gpi.ctx = (void *) gpiBase;
+    fGpiSpi.gpi.rd = readSE;
+    fGpiSpi.gpi.wr = writeSE;
+    fGpiSpi.gpi.delay_us = delayUS;
+    fGpiSpi.cache.clean = touchCacheClean;
+    fGpiSpi.cache.clean_inval = touchCacheCleanInval;
+    fGpiSpi.cache.inval = touchCacheCleanInval;
+    fGpiSpi.cache.barrier = touchCacheBarrier;
+    fGpiSpi.slab_virt = slabVirt;
+    fGpiSpi.slab_phys = slabPhys;
+    fGpiSpi.slab_bytes = GPI_SLAB_TOTAL_BYTES;
+    fGpiSpi.gpii_mask = 0x1eu;
+    fGpiSpi.seid = 4u;
+    fGpiSpi.poll_limit = 100000u;
+
+    int rc = gpi_spi_init (&fGpiSpi);
+    if (rc != 0) {
+        IOLog ("M2582Touch: gpi_spi_init failed rc=%d ch0=%u ch1=%u ev=%u errlog=%08x\n",
+            rc, fGpiSpi.last_ch0_state, fGpiSpi.last_ch1_state, fGpiSpi.last_ev_state,
+            fGpiSpi.last_error_log);
+        gpi_spi_deinit (&fGpiSpi);
+        fGpiSlab = nullptr;
+        return false;
+    }
+    rc = gpi_spi_setup (&fGpiSpi, fSpeedHz, fSclkHz, 0 /* mode */, 0 /* cs */, 8 /* bpw */);
+    if (rc != 0) {
+        IOLog ("M2582Touch: gpi_spi_setup(%u,%u) failed rc=%d\n", fSpeedHz, fSclkHz, rc);
+        gpi_spi_deinit (&fGpiSpi);
+        fGpiSlab = nullptr;
+        return false;
+    }
+    IOLog ("M2582Touch: GPI SPI ready gpii=%u proto=%u fw=%x qup=%x slab=%llx div=%u ch0=%u ch1=%u ev=%u\n",
+        fGpiSpi.gpii, fGpiSpi.info.protocol, fGpiSpi.info.fw_revision, fGpiSpi.info.qup_hw_version,
+        (unsigned long long) slabPhys, fGpiSpi.clk_div,
+        fGpiSpi.last_ch0_state, fGpiSpi.last_ch1_state, fGpiSpi.last_ev_state);
+    return true;
+}
+
+int
+M2582Touch::spiTransfer (const uint8_t *tx, uint8_t *rx, size_t len, int keepCs)
+{
+    if (fUseGpi) {
+        return gpi_spi_transfer (&fGpiSpi, tx, rx, len, keepCs);
+    }
+    uint8_t dummyTx[TCM_MESSAGE_HEADER + TCM_MAX_REPORT + 8u];
+    const uint8_t *txPtr = tx;
+    if (txPtr == nullptr && len <= sizeof (dummyTx)) {
+        __builtin_memset (dummyTx, 0xff, len);
+        txPtr = dummyTx;
+    }
+    return geni_spi_transfer (&fSpi, txPtr, rx, len, keepCs);
+}
+
+// Read one TouchComm v1 frame while keeping CS held between header and payload+EOM.
+// Returns 0 when a valid 0xa5 message was read, 1 if idle (no marker or IDLE/0), negative on error.
+int
+M2582Touch::tcmV1ReadFrame (uint8_t *msgBuf, size_t capacity, uint8_t *codeOut, uint16_t *lenOut, bool *eomOkOut)
+{
+    if (capacity < TCM_MESSAGE_HEADER + 2u) {
+        return -1;
+    }
+    uint8_t hdrTx[TCM_MESSAGE_HEADER] = { 0xff, 0xff, 0xff, 0xff };
+    uint8_t hdrRx[TCM_MESSAGE_HEADER] = { 0 };
+    if (spiTransfer (hdrTx, hdrRx, sizeof (hdrRx), 1) != 0) {
+        return -1;
+    }
+
+    const bool hasMarker = (hdrRx[0] == TCM_MESSAGE_MARKER);
+    const uint8_t code = hdrRx[1];
+    const uint16_t length = (uint16_t) ((uint16_t) hdrRx[2] | ((uint16_t) hdrRx[3] << 8));
+    int verdict = 1;
+    size_t tailLen = 1u;
+    if (hasMarker) {
+        if (code == TCM_STATUS_IDLE && length == 0) {
+            verdict = 1;
+        } else if ((size_t) length + TCM_MESSAGE_HEADER + 1u > capacity ||
+                   (fUseGpi && (size_t) length + 1u > GPI_DMA_BUF_BYTES)) {
+            verdict = -2;
+        } else {
+            verdict = 0;
+            tailLen = (size_t) length + 1u; // payload bytes + trailing 0x5a EOM byte
+        }
+    }
+
+    uint8_t discard = 0xff;
+    uint8_t *tailDst = (verdict == 0) ? (msgBuf + TCM_MESSAGE_HEADER) : &discard;
+    if (spiTransfer (nullptr, tailDst, tailLen, 0) != 0) {
+        return -1;
+    }
+    if (verdict != 0) {
+        return verdict;
+    }
+
+    __builtin_memcpy (msgBuf, hdrRx, sizeof (hdrRx));
+    bool eomOk = (msgBuf[TCM_MESSAGE_HEADER + length] == TCM_V1_EOM);
+    if (codeOut != nullptr) *codeOut = code;
+    if (lenOut != nullptr) *lenOut = length;
+    if (eomOkOut != nullptr) *eomOkOut = eomOk;
+    return 0;
+}
+
+bool
+M2582Touch::tcmV1Command (uint8_t cmd, const uint8_t *payload, uint16_t payloadLen,
+                           uint8_t *respBuf, size_t respCap, uint8_t *statusOut, uint16_t *respLenOut)
+{
+    uint8_t pkt[64];
+    if ((size_t) payloadLen + 3u > sizeof (pkt)) {
+        return false;
+    }
+    pkt[0] = cmd;
+    pkt[1] = (uint8_t) (payloadLen & 0xffu);
+    pkt[2] = (uint8_t) (payloadLen >> 8);
+    if (payloadLen > 0 && payload != nullptr) {
+        __builtin_memcpy (pkt + 3, payload, payloadLen);
+    }
+    if (spiTransfer (pkt, nullptr, (size_t) payloadLen + 3u, 0) != 0) {
+        IOLog ("M2582Touch: cmd 0x%02x TX failed (ev type=%x code=%x st=%x errlog=%08x)\n",
+            cmd, fGpiSpi.last_ev_type, fGpiSpi.last_ev_code, fGpiSpi.last_ev_status, fGpiSpi.last_error_log);
+        return false;
+    }
+
+    uint16_t total = 0;
+    for (unsigned attempt = 0; attempt < 50u; attempt++) {
+        IOSleep (10);
+        uint8_t code = 0;
+        uint16_t len = 0;
+        bool eomOk = false;
+        int rc = tcmV1ReadFrame (fBuffer, sizeof (fBuffer), &code, &len, &eomOk);
+        if (rc == 1) {
+            continue;
+        }
+        if (rc != 0) {
+            IOLog ("M2582Touch: cmd 0x%02x read failed rc=%d\n", cmd, rc);
+            return false;
+        }
+        if (code == TCM_STATUS_BUSY) {
+            continue;
+        }
+        if (code >= TCM_REPORT_IDENTIFY) {
+            if (cmd == TCM_CMD_IDENTIFY && code == TCM_REPORT_IDENTIFY) {
+                uint16_t copyLen = len <= respCap ? len : (uint16_t) respCap;
+                if (respBuf != nullptr && copyLen > 0) {
+                    __builtin_memcpy (respBuf, fBuffer + TCM_MESSAGE_HEADER, copyLen);
+                }
+                if (statusOut) *statusOut = code;
+                if (respLenOut) *respLenOut = copyLen;
+                return true;
+            }
+            continue;
+        }
+        if (code == TCM_STATUS_OK || code == TCM_STATUS_CONTINUED_READ) {
+            if (respBuf != nullptr && total < respCap) {
+                uint16_t avail = (uint16_t) (respCap - total);
+                uint16_t copyLen = len <= avail ? len : avail;
+                if (copyLen > 0) {
+                    __builtin_memcpy (respBuf + total, fBuffer + TCM_MESSAGE_HEADER, copyLen);
+                }
+                total = (uint16_t) (total + copyLen);
+            }
+            if (statusOut) *statusOut = TCM_STATUS_OK;
+            if (respLenOut) *respLenOut = total;
+            if (code == TCM_STATUS_CONTINUED_READ) {
+                continue;
+            }
+            return true;
+        }
+        if (statusOut) *statusOut = code;
+        if (respLenOut) *respLenOut = len;
+        IOLog ("M2582Touch: cmd 0x%02x returned status=0x%02x len=%u eom=%u\n",
+            cmd, code, len, eomOk ? 1u : 0u);
+        return false;
+    }
+    IOLog ("M2582Touch: cmd 0x%02x timed out waiting for response\n", cmd);
+    return false;
+}
+
+void
+M2582Touch::queryController (void)
+{
+    uint8_t resp[256];
+    uint8_t status = 0;
+    uint16_t respLen = 0;
+
+    if (tcmV1Command (TCM_CMD_IDENTIFY, nullptr, 0, resp, sizeof (resp), &status, &respLen)) {
+        char part[25];
+        __builtin_memset (part, 0, sizeof (part));
+        if (respLen >= 18u) {
+            size_t n = respLen - 2u < 16u ? respLen - 2u : 16u;
+            for (size_t i = 0; i < n; i++) {
+                uint8_t c = resp[2u + i];
+                part[i] = (c >= 0x20 && c <= 0x7e) ? (char) c : '.';
+            }
+        }
+        uint32_t buildId = (respLen >= 22u)
+            ? ((uint32_t) resp[18] | ((uint32_t) resp[19] << 8) |
+               ((uint32_t) resp[20] << 16) | ((uint32_t) resp[21] << 24))
+            : 0u;
+        IOLog ("M2582Touch: IDENTIFY st=0x%02x len=%u ver=%u mode=0x%02x part='%s' build=%u\n",
+            status, respLen, respLen >= 1 ? resp[0] : 0u, respLen >= 2 ? resp[1] : 0u,
+            part, buildId);
+    }
+
+    if (tcmV1Command (TCM_CMD_GET_APPLICATION_INFO, nullptr, 0, resp, sizeof (resp), &status, &respLen)) {
+        if (tcm_v1_parse_app_info (resp, respLen, &fMaxX, &fMaxY, &fMaxObjects)) {
+            IOLog ("M2582Touch: APP_INFO len=%u max_x=%u max_y=%u max_objects=%u\n",
+                respLen, fMaxX, fMaxY, fMaxObjects);
+        } else {
+            IOLog ("M2582Touch: APP_INFO short payload len=%u\n", respLen);
+        }
+    }
+
+    if (tcmV1Command (TCM_CMD_GET_TOUCH_REPORT_CFG, nullptr, 0, resp, sizeof (resp), &status, &respLen)) {
+        size_t parsedLen = 0;
+        if (tcm_parse_v1_config (resp, respLen, fReportCfg, TCM_MAX_ENTITIES, &parsedLen)) {
+            fReportCfgLen = parsedLen;
+            fHaveReportCfg = true;
+            IOLog ("M2582Touch: TOUCH_REPORT_CFG len=%u entities=%zu first=(0x%02x:%u,0x%02x:%u,0x%02x:%u)\n",
+                respLen, fReportCfgLen,
+                parsedLen > 0 ? fReportCfg[0].code : 0u, parsedLen > 0 ? fReportCfg[0].bits : 0u,
+                parsedLen > 1 ? fReportCfg[1].code : 0u, parsedLen > 1 ? fReportCfg[1].bits : 0u,
+                parsedLen > 2 ? fReportCfg[2].code : 0u, parsedLen > 2 ? fReportCfg[2].bits : 0u);
+        } else {
+            IOLog ("M2582Touch: TOUCH_REPORT_CFG parse failed len=%u\n", respLen);
+        }
+    }
+}
+
+// ENABLE_REPORT (0x05) with payload [REPORT_TOUCH (0x11)] per TouchComm v1 / synaptics_tcm2_ts.ko.
 void
 M2582Touch::sendEnableReport (void)
 {
-    uint8_t command[TCM_MESSAGE_HEADER];
-    command[0] = TCM_MESSAGE_MARKER;
-    command[1] = tcm_command_enable_report ();
-    command[2] = 0;                     // payload length: the status is the whole answer
-    command[3] = 0;
-    int result = geni_spi_transfer (&fSpi, command, nullptr, sizeof (command), 1);
-    IOLog ("M2582Touch: ENABLE_REPORT sent: %d\n", result);
-    if (result != 0) {
+    uint8_t reportId = TCM_REPORT_TOUCH;
+    uint8_t status = 0;
+    uint16_t respLen = 0;
+    uint8_t resp[32];
+    bool ok = tcmV1Command (tcm_command_enable_report (), &reportId, 1, resp, sizeof (resp), &status, &respLen);
+    IOLog ("M2582Touch: ENABLE_REPORT(0x%02x) %s st=0x%02x len=%u\n",
+        reportId, ok ? "ok" : "failed", status, respLen);
+    if (!ok) {
         fReportEnabled = false;
     }
+}
+
+int
+M2582Touch::touchPoll (bool decode)
+{
+    uint8_t code = 0;
+    uint16_t length = 0;
+    bool eomOk = false;
+    int rc = tcmV1ReadFrame (fBuffer, sizeof (fBuffer), &code, &length, &eomOk);
+    if (rc != 0) {
+        return rc;
+    }
+    if (!decode) {
+        return 0;
+    }
+    TcmMessage message;
+    TcmResult parsed = tcm_message_parse (fBuffer, TCM_MESSAGE_HEADER + length, &message);
+    if (parsed != TCM_OK || !message.is_report || message.code != TCM_REPORT_TOUCH) {
+        return 0;
+    }
+    const TcmEntity *cfg = fReportCfg;
+    size_t cfgLen = fReportCfgLen;
+    TcmEntity fallback[TCM_MAX_ENTITIES];
+    if (!fHaveReportCfg || cfgLen == 0) {
+        cfgLen = tcm_default_report_config (fallback, TCM_MAX_ENTITIES);
+        cfg = fallback;
+    }
+    if (cfgLen == 0) {
+        return -3;
+    }
+    TcmReport report;
+    if (tcm_report_decode (cfg, cfgLen, message.payload, message.length, &report) != TCM_OK) {
+        return -4;
+    }
+    publish (report);
+    return 0;
 }
 
 void
@@ -571,10 +953,11 @@ M2582Touch::pollLoop (void *argument, wait_result_t)
     M2582Touch *self = (M2582Touch *) argument;
 
     while (self->fRunning) {
-        int result = touchPoll (&self->fSpi, self->fBuffer, sizeof (self->fBuffer), self->fReportEnabled);
+        int result = self->touchPoll (self->fReportEnabled);
         if (result == 0) {
             if (self->fFrames++ == 0) {
-                IOLog ("M2582Touch: first message (report=%u)\n", (unsigned) self->fReportEnabled);
+                IOLog ("M2582Touch: first message (report=%u transport=%s)\n",
+                    (unsigned) self->fReportEnabled, self->fUseGpi ? "GPI" : "FIFO");
             }
         } else if (result != 1) {
             // 1 is "no marker": the controller is idle between reports. Anything else is a real error.
@@ -600,5 +983,12 @@ M2582Touch::stop (IOService *provider)
         thread_deallocate (fThread);
         fThread = THREAD_NULL;
     }
+    if (fUseGpi) {
+        gpi_spi_deinit (&fGpiSpi);
+        fUseGpi = false;
+    }
+    fGpiSlab = nullptr;
+    fAppsSmmuMap = nullptr;
+    fAppsSmmuBase = 0;
     IOService::stop (provider);
 }

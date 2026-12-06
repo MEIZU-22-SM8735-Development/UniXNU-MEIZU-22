@@ -66,7 +66,7 @@ def main():
     device = args.device or (Path(os.environ['UNIXNU_DEVICE']) if os.environ.get('UNIXNU_DEVICE') else tree)
     device = device.resolve()
     module = device / 'drivers/M2582Touch'
-    sources = [module / 'M2582Touch.cpp', module / 'TcmFrame.c']
+    sources = [module / 'M2582Touch.cpp', module / 'TcmFrame.c', module / 'GpiSpi.c']
     for source in sources:
         if not source.is_file():
             parser.error(f'{source} is missing; the device repository is not the expected one')
