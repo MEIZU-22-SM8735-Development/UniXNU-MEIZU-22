@@ -3288,13 +3288,24 @@ M2582Gpu::phaseCpInit (unsigned stopAt)
     // Read everything back before releasing the SQE. A write the block dropped (read-only while the
     // SQE is stopped, or a reserved slot) shows up here as a mismatch instead of as a CP that never
     // advances, which is much harder to tell apart from a hang.
+    uint64_t rbSqe = gpuReg64 (A8XX_CP_SQE_INSTR_BASE);
+    uint64_t rbAqe = gpuReg64 (A8XX_CP_AQE_INSTR_BASE_0);
+    uint64_t rbRb = gpuReg64 (A6XX_CP_RB_BASE);
+    uint32_t rbCntl = gpuReg (A6XX_CP_RB_CNTL);
+    uint64_t rbRptr = gpuReg64 (A6XX_CP_RB_RPTR_ADDR);
+    uint32_t rbBv = gpuReg (A8XX_CP_RB_RPTR_ADDR_BV);
     IOLog ("M2582Gpu: 4: cp readback sqe=%#llx aqe=%#llx rb=%#llx cntl=%08x rptr=%#llx bv=%08x\n",
-        (unsigned long long) gpuReg64 (A8XX_CP_SQE_INSTR_BASE),
-        (unsigned long long) gpuReg64 (A8XX_CP_AQE_INSTR_BASE_0),
-        (unsigned long long) gpuReg64 (A6XX_CP_RB_BASE),
-        gpuReg (A6XX_CP_RB_CNTL),
-        (unsigned long long) gpuReg64 (A6XX_CP_RB_RPTR_ADDR),
-        gpuReg (A8XX_CP_RB_RPTR_ADDR_BV));
+        (unsigned long long) rbSqe, (unsigned long long) rbAqe, (unsigned long long) rbRb, rbCntl,
+        (unsigned long long) rbRptr, rbBv);
+    // Compare instead of just printing: a base the block refused to take means the SQE would fetch from
+    // wherever the old value points, and that is the write that turns a bring-up into a wedged bus. This
+    // also proves the halt above actually landed, which no status register would tell us.
+    if (rbSqe != (uint64_t) kGfxSqeIova || rbAqe != (uint64_t) kGfxAqeIova ||
+        rbRb != (uint64_t) kGfxRbIova || rbCntl != A8XX_RB_CNTL_32K ||
+        rbRptr != (uint64_t) kGfxMemptrsIova || rbBv != (uint32_t) (kGfxMemptrsIova + 8u)) {
+        IOLog ("M2582Gpu: 4: a CP base did not take; not releasing the SQE\n");
+        return false;
+    }
     if (stopAt <= 4) {
         // m2582-gpu=4 stops here on purpose: nothing above this point makes the GPU initiate a
         // transaction, so this level cannot wedge the bus. Levels 5..7 each add one such step, which
@@ -3334,12 +3345,18 @@ M2582Gpu::phaseCpInit (unsigned stopAt)
             "gfsynr=%08x/%08x cb%u_fsr=%08x far=%08x frsynra=%08x\n",
             gfsr, gfsynr0, gfsynr1, kGfxCtx, cbFsr, cbFar, cbfrsynra);
         if (gfsr != 0u) {
-            // The unmatched Stream ID is in sGFSYNR1[15:0] -- that is what arm-smmu.c:495/505-506 prints as
-            // the unknown stream. sGFSYNR0 carries the match data of the last matched stream, so it is only
-            // logged raw.
-            IOLog ("M2582Gpu: 4: GLOBAL SMMU fault: unmatched stream SID=%u (gfsynr0=%08x gfsynr1=%08x); "
-                "mapped streams are %u and %u\n", gfsynr1 & 0xffffu, gfsynr0, gfsynr1,
-                kGfxStream, kGfxStream2);
+            // sGFSYNR1[15:0] carries the stream id of an unmatched-stream fault -- that is what
+            // arm-smmu.c:495,503-506 prints as the blocked unknown Stream ID, and what XNU's own SMMU
+            // driver labels "stream" for offset 0x54. The guarantee only holds for the USF bit (sGFSR
+            // BIT(1)); for any other global fault both syndromes stay raw.
+            if ((gfsr & (1u << 1)) != 0u) {
+                IOLog ("M2582Gpu: 4: GLOBAL SMMU fault USF: unmatched stream SID=%u "
+                    "(gfsynr0=%08x gfsynr1=%08x); mapped streams are %u and %u\n",
+                    gfsynr1 & 0xffffu, gfsynr0, gfsynr1, kGfxStream, kGfxStream2);
+            } else {
+                IOLog ("M2582Gpu: 4: GLOBAL SMMU fault gfsr=%08x (not USF; syndromes raw: "
+                    "gfsynr0=%08x gfsynr1=%08x)\n", gfsr, gfsynr0, gfsynr1);
+            }
         } else if ((cbFsr & kSmmuFsrAll) != 0u) {
             IOLog ("M2582Gpu: 4: context %u faulted (sid=%u iova=%#x): the page tables or the PTE "
                 "attributes are wrong\n", kGfxCtx, cbfrsynra & 0xffffu, cbFar);
