@@ -20,6 +20,9 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 # Note: parse --tree before importing kernel_target so running directly from core-overlay/scripts works too.
 
+# IOHIDFamily-2238.120.5, the revision profiles/os/ios-27.0.1-24A446/profile.toml pins.
+PINNED_HID_REV = 'e31e90a24c27ad6cbe981650d12a1a4124065b03'
+
 # Base slots in IOHIDDevice (0..167) that override IOService/IORegistryEntry/OSObject
 # in ios-27.0.1-24A446 (verified against 349c4692 and XNU IOService.cpo).
 BASE_OVERRIDES = [
@@ -85,8 +88,13 @@ def find_hid_headers(tree: Path, device: Path) -> Path:
         return staged
     refer = tree / 'refer/IOHIDFamily/IOHIDFamily'
     if (refer / 'IOHIDDevice.h').is_file():
+        # These headers decide the vtable prototypes and the typedef widths the archive is
+        # compiled against, so a refer checkout must be the pinned revision rather than
+        # whatever the tree happened to materialise.
+        rev = git_revision(refer.parent)
+        if rev is not None and rev != PINNED_HID_REV:
+            raise SystemExit(f'{refer.parent}: expected IOHIDFamily {PINNED_HID_REV}, found {rev}')
         return refer
-    pinned = 'e31e90a24c27ad6cbe981650d12a1a4124065b03'
     roots = [p / 'feeds' for p in (tree, *tree.parents) if (p / 'feeds').is_dir()]
     roots.extend([p / 'out/feeds' for p in (tree, *tree.parents) if (p / 'out/feeds').is_dir()])
     fallback = None
@@ -94,19 +102,69 @@ def find_hid_headers(tree: Path, device: Path) -> Path:
         for candidate in sorted(feeds.glob('IOHIDFamily-*/IOHIDFamily')):
             if not (candidate / 'IOHIDDevice.h').is_file():
                 continue
-            try:
-                rev = subprocess.check_output(
-                    ['git', '-C', str(candidate.parent), 'rev-parse', 'HEAD'],
-                    text=True, stderr=subprocess.DEVNULL).strip()
-                if rev == pinned:
-                    return candidate
-            except Exception:
-                pass
+            if git_revision(candidate.parent) == PINNED_HID_REV:
+                return candidate
             if fallback is None:
                 fallback = candidate
     if fallback is not None:
+        print(f'== m2582-hid: warning: using unpinned IOHIDFamily headers at {fallback}')
         return fallback
     raise SystemExit(f'IOHIDFamily headers not found in {staged} or feeds; run install-core-overlay.sh or fetch feeds')
+
+
+def git_revision(path: Path) -> str | None:
+    """Revision of a feed/refer checkout, or None when the path is not a checkout."""
+    try:
+        return subprocess.check_output(['git', '-C', str(path), 'rev-parse', 'HEAD'],
+                                       text=True, stderr=subprocess.DEVNULL).strip()
+    except Exception:
+        return None
+
+
+def resolve_target_conditionals(tree: Path, out: Path) -> list[Path]:
+    """Return include directories that provide <TargetConditionals.h>.
+
+    xnu itself skips this header under XNU_KERNEL_PRIVATE; what includes it is code built
+    against Kernel.framework from outside xnu (libfirehose_kernel, the kext-style archives),
+    here through IOHIDDeviceTypes.h. On Linux scripts/linux/prepare-xnu.py installs a stand-in
+    into .cache/fakeroot, so the kernel's own include path already resolves it. A Mac has no
+    such stand-in and the kernel compile line never carries the SDK's usr/include, so take the
+    SDK's copy: knowingly copy just this one header into our own include directory instead of
+    putting a whole SDK include tree on a kernel include path.
+    """
+    fakeroot = tree / '.cache/fakeroot/usr/include'
+    if (fakeroot / 'TargetConditionals.h').is_file():
+        print(f'== m2582-hid: TargetConditionals from {fakeroot}')
+        return [fakeroot]
+    sdk = None
+    for sdk_name in ('iphoneos', 'macosx'):
+        try:
+            candidate = Path(subprocess.check_output(
+                ['xcrun', '--sdk', sdk_name, '--show-sdk-path'],
+                text=True, stderr=subprocess.DEVNULL).strip())
+        except Exception:
+            continue
+        if (candidate / 'usr/include/TargetConditionals.h').is_file():
+            sdk = candidate
+            break
+    if sdk is not None:
+        shim = out / 'sdkinclude'
+        shim.mkdir(parents=True, exist_ok=True)
+        header = shim / 'TargetConditionals.h'
+        shutil.copyfile(sdk / 'usr/include/TargetConditionals.h', header)
+        print(f'== m2582-hid: TargetConditionals copied from {sdk} into {shim}')
+        extra = [shim]
+        # The SDK header is macro-only today; if it ever gains an include, keep its siblings
+        # reachable but behind every kernel include directory.
+        if b'#include' in header.read_bytes():
+            extra.append(sdk / 'usr/include')
+        return extra
+    shim = tree / 'scripts/linux'
+    if (shim / 'TargetConditionals.h').is_file():
+        print(f'== m2582-hid: TargetConditionals from the Linux stand-in at {shim}')
+        return [shim]
+    raise SystemExit('cannot provide <TargetConditionals.h>: no SDK, no .cache/fakeroot copy, '
+                     'and no scripts/linux stand-in')
 
 
 def find_tool(*names: str) -> str:
@@ -367,13 +425,11 @@ def main() -> int:
     abi_header = out / 'OriginalHidDeviceABI.h'
     abi_header.write_text(generate_abi_header(spec))
 
-    common_inc = [
-        '-I', str(out),
-        '-I', str(drv_dir),
-        '-I', str(hid_inc),
-        '-I', str(tree / '.cache/fakeroot/usr/include'),
-        '-I', str(tree / '.cache/xnu-work/osfmk'),
-    ]
+    common_inc = ['-I', str(out), '-I', str(drv_dir), '-I', str(hid_inc)]
+    for include in resolve_target_conditionals(tree, out):
+        common_inc.extend(['-I', str(include)])
+    common_inc.extend(['-I', str(tree / '.cache/fakeroot/usr/include'),
+                       '-I', str(tree / '.cache/xnu-work/osfmk')])
 
     dev_obj = out / 'M2582HidDevice.o'
     starter_obj = out / 'M2582HidStarter.o'
