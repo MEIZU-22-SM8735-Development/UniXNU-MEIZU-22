@@ -86,6 +86,7 @@ static const uint32_t kGccWrapperSAhbHalt = 0x23004;  // gcc_qupv3_wrap_1_s_ahb_
 static const uint32_t kGccHaltBit = 1u << 31;
 static const uint32_t kGccNocFsmMask = 0x70000000u;   // CBCR_NOC_FSM_STATUS, GENMASK(30,28)
 static const uint32_t kGccNocFsmOn = 0x20000000u;     // FSM_STATUS_ON
+static const uint32_t kGccHwcgBit = 1u << 1;         // hwcg_bit of gcc_qupv3_wrap_1_s_ahb_clk
 static const uint32_t kGccGpll0Cbcr = 0x52020;        // gcc_gpll0's own enable (bit 0)
 static const uint32_t kGccRcgUpdate = 1u << 0;
 static const uint32_t kGccRcgRootEnable = 1u << 1;
@@ -351,7 +352,7 @@ M2582Touch::seBringUp (void)
 
     // The branch: a vote bit here, not a plain enable. The wrapper needs its own core clock voted in the
     // same register (bit 19) or the SE registers are not reachable even with the SE branch running, and
-    // the board's DT also names the wrapper's M/S AHB clocks (bits 18 and 17).
+    // the board's DT also names the wrapper's M/S AHB clocks (bits 20 and 21).
     uint32_t vote = *(volatile uint32_t *) (gcc + kGccSe4Vote);
     uint32_t wanted = kGccSe4VoteBit | kGccWrapperCoreBit | kGccWrapperAhbBits;
     *(volatile uint32_t *) (gcc + kGccSe4Vote) = vote | wanted;
@@ -398,15 +399,23 @@ M2582Touch::seBringUp (void)
     // Wait for all four branches: the SE itself, the wrapper core, and both wrapper AHB clocks. The AHB
     // ones matter most -- they gate the register interface of every SE behind the wrapper, so proceeding
     // while they are halted turns the first read of seBase into an access with no clock behind it.
-    struct { const char *name; uint32_t off; bool up; } branches[] = {
-        { "se4",           kGccSe4Halt,         false },
-        { "wrapper core",  kGccWrapperHalt,     false },
-        { "wrapper m_ahb", kGccWrapperMAhbHalt, false },
-        { "wrapper s_ahb", kGccWrapperSAhbHalt, false },
+    struct { const char *name; uint32_t off; bool hwcg; bool up; } branches[] = {
+        { "se4",           kGccSe4Halt,         false, false },
+        { "wrapper core",  kGccWrapperHalt,     false, false },
+        { "wrapper m_ahb", kGccWrapperMAhbHalt, false, false },
+        // gcc-tuna.c:2199-2202 declares .hwcg_reg = 0x23004, .hwcg_bit = 1 for s_ahb, and
+        // clk_branch_wait() returns success without ever looking at the halt bit when that bit is set
+        // (clk-branch.c:16-24,72-73). Requiring the halt bit to clear here would therefore block this
+        // bring-up forever on a branch the hardware is deliberately clock-gating.
+        { "wrapper s_ahb", kGccWrapperSAhbHalt, true,  false },
     };
     for (unsigned b = 0; b < 4; ++b) {
         for (unsigned i = 0; i < 2000; i++) {
             uint32_t value = *(volatile uint32_t *) (gcc + branches[b].off);
+            if (branches[b].hwcg && (value & kGccHwcgBit) != 0) {
+                branches[b].up = true;
+                break;
+            }
             if ((value & kGccHaltBit) == 0 || (value & kGccNocFsmMask) == kGccNocFsmOn) {
                 branches[b].up = true;
                 break;
@@ -1002,13 +1011,16 @@ M2582Touch::stop (IOService *provider)
             IOSleep (1);
         }
         if (!fExited) {
-            // Deallocating a thread that is still inside our poll loop would free the structure under it.
-            // Leak the reference instead: the thread clears fExited and drops its own reference when the
-            // loop finally notices fRunning went false.
-            IOLog ("M2582Touch: poll thread still running at stop; leaving its reference alone\n");
-        } else {
-            thread_deallocate (fThread);
+            // Deallocating a thread that is still inside our poll loop would free the structure under it,
+            // and a transfer can take up to ~500 ms, so returning now means the DMA slab below must not
+            // be released either: the running thread may still be using it.
+            IOLog ("M2582Touch: poll thread still running at stop; leaving it, its reference and the DMA "
+                "slab alone\n");
+            fThread = THREAD_NULL;
+            IOService::stop (provider);
+            return;
         }
+        thread_deallocate (fThread);
         fThread = THREAD_NULL;
     }
     if (fUseGpi) {

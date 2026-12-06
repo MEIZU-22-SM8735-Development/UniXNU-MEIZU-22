@@ -3262,14 +3262,15 @@ M2582Gpu::phaseCpInit (unsigned stopAt)
     IOLog ("M2582Gpu: 4: cp canary rbbm=%08x\n", gpuReg (kG8RbbmStatus));
     {
         // Re-programming the instruction bases while the SQE is running makes it fetch whatever the old
-        // bases point at, which is how a bring-up turns into a wedged bus. Fail closed instead.
-        uint32_t sqeCntl = gpuReg (A8XX_CP_SQE_CNTL);
-        if ((sqeCntl & 1u) != 0u) {
-            IOLog ("M2582Gpu: 4: SQE is already running (CP_SQE_CNTL=%08x); not re-programming it\n",
-                sqeCntl);
-            return false;
-        }
-        IOLog ("M2582Gpu: 4: about to write the CP bases (SQE stopped, CP_SQE_CNTL=%08x)\n", sqeCntl);
+        // bases point at, which is how a bring-up turns into a wedged bus. CP_SQE_CNTL is a command
+        // register, not a status one (mainline only ever writes 1 to run and 3 to halt), so do not read it
+        // as "is it running": halt unconditionally first, which is what the recovery path does too
+        // (a8xx_gpu.c:912-915), and then program.
+        uint32_t before = gpuReg (A8XX_CP_SQE_CNTL);
+        gpuRegWrite (A8XX_CP_SQE_CNTL, 3u);
+        IOSleep (2);
+        IOLog ("M2582Gpu: 4: halted the SQE before programming it (%08x -> %08x)\n",
+            before, gpuReg (A8XX_CP_SQE_CNTL));
     }
     IOLog ("M2582Gpu: 4: cp canary gbif=%08x sqe_cntl=%08x rb_cntl=%08x\n",
         gpuReg (A6XX_GBIF_HALT), gpuReg (A8XX_CP_SQE_CNTL), gpuReg (A6XX_CP_RB_CNTL));
@@ -3333,8 +3334,11 @@ M2582Gpu::phaseCpInit (unsigned stopAt)
             "gfsynr=%08x/%08x cb%u_fsr=%08x far=%08x frsynra=%08x\n",
             gfsr, gfsynr0, gfsynr1, kGfxCtx, cbFsr, cbFar, cbfrsynra);
         if (gfsr != 0u) {
-            IOLog ("M2582Gpu: 4: GLOBAL SMMU fault: a stream is not matched (fsynr0 sid=%u mask=%#x); "
-                "mapped streams are %u and %u\n", gfsynr0 & 0xffffu, (gfsynr0 >> 16) & 0xffffu,
+            // The unmatched Stream ID is in sGFSYNR1[15:0] -- that is what arm-smmu.c:495/505-506 prints as
+            // the unknown stream. sGFSYNR0 carries the match data of the last matched stream, so it is only
+            // logged raw.
+            IOLog ("M2582Gpu: 4: GLOBAL SMMU fault: unmatched stream SID=%u (gfsynr0=%08x gfsynr1=%08x); "
+                "mapped streams are %u and %u\n", gfsynr1 & 0xffffu, gfsynr0, gfsynr1,
                 kGfxStream, kGfxStream2);
         } else if ((cbFsr & kSmmuFsrAll) != 0u) {
             IOLog ("M2582Gpu: 4: context %u faulted (sid=%u iova=%#x): the page tables or the PTE "
