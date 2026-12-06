@@ -56,6 +56,9 @@
 //                      controller version, the TCS count and every TCS's control/status word, so
 //                      the TCS that would carry a cx.lvl vote is derived from measured state before
 //                      anything is written to the block that stalls the board when a vote is refused
+//   m2582-gpu-vote=L   issue one cx.lvl vote at level L (hex or decimal, one of the values the command-DB
+//                      scan prints). Off by default: this is the only write in the module aimed at a block
+//                      whose refusal resets the phone, so it is named explicitly every time
 //   m2582-gpu-force-base=1  accept a window base that is not this board's
 //
 // Every argument is validated: an unparsable value is refused rather than read as a number, and a
@@ -99,6 +102,22 @@ constexpr uint32_t kRscV3CmdEnable = 0x2c;
 constexpr uint32_t kRscV2Control   = 0x14;
 constexpr uint32_t kRscV2Status    = 0x18;
 constexpr uint32_t kRscV2CmdEnable = 0x1c;
+// The command registers inside a TCS, again per layout (rpmh-rsc.c's two tables).
+constexpr uint32_t kRscV3CmdMsgId  = 0x34;
+constexpr uint32_t kRscV3CmdAddr   = 0x38;
+constexpr uint32_t kRscV3CmdData   = 0x3c;
+constexpr uint32_t kRscV3CmdStatus = 0x40;
+constexpr uint32_t kRscV2CmdMsgId  = 0x30;
+constexpr uint32_t kRscV2CmdAddr   = 0x34;
+constexpr uint32_t kRscV2CmdData   = 0x38;
+constexpr uint32_t kRscV2CmdStatus = 0x3c;
+// CMD_MSGID_LEN (8 bytes) | CMD_MSGID_WRITE | CMD_MSGID_RESP_REQ, as rpmh-rsc.c builds it for a request
+// that wants a completion.
+constexpr uint32_t kRscMsgIdWriteAck = 8u | (1u << 8) | (1u << 16);
+constexpr uint32_t kRscCmdStatusComplete = 1u << 16;
+// From this board's qcom,tcs-config in the vendor's five-type enumeration: WAKE 0-2, MASTER 3-4,
+// SLEEP 5-6, CONTROL none, ACTIVE 7. The probe prints the per-TCS words so a wrong derivation is visible.
+constexpr uint32_t kRscActiveTcs   = 7;
 constexpr uint32_t kRscAmcEnable   = 1u << 16;
 constexpr uint32_t kRscAmcTrigger  = 1u << 24;
 constexpr uint32_t kRscMaxTcs      = 16;
@@ -285,6 +304,7 @@ private:
     void reportCmdDb (void);
     void reportRsc (void);
     bool rscActiveTcsIdle (void);
+    bool rscVote (uint32_t address, uint32_t value, const char *name);
     bool phasePower (uint32_t skip);
 
     Window fGcc{}, fGpucc{}, fGmu{}, fGxClk{}, fCmdDb{}, fRsc{};
@@ -301,6 +321,8 @@ private:
     // this whole module exists to avoid.
     uint32_t fRestored[4]{};
     bool fRestoredValid{false};
+    uint32_t fCxLevelAddr{0};
+    uint32_t fGfxLevelAddr{0};
     unsigned fLatchFailures{0};
 };
 
@@ -836,6 +858,11 @@ M2582Gpu::reportCmdDb (void)
             }
             uint32_t address = read32 (fCmdDb, at + 16);
             uint32_t length = read16 (fCmdDb, at + 20);
+            if (sameId (name, "cx.lvl")) {
+                fCxLevelAddr = address;
+            } else if (sameId (name, "gfx.lvl")) {
+                fGfxLevelAddr = address;
+            }
             uint32_t offset = read16 (fCmdDb, at + 22);
             uint32_t data = kCmdDbDataOffset + dataOffset + offset;
             if (data > kCmdDbBytes || length > kCmdDbBytes) {
@@ -1104,6 +1131,84 @@ M2582Gpu::rscActiveTcsIdle (void)
     return (ctl & (kRscAmcEnable | kRscAmcTrigger)) == 0;
 }
 
+
+// One active-only vote on the APSS RSC (rpmh-rsc.c's sequence, with the layout chosen from the version the
+// probe read). It is only reachable through a boot argument that names the resource and the level, because
+// this block is the one the board's device tree records as stalling and resetting the phone when a vote is
+// refused. Everything it is about to assume is printed before the first write.
+bool
+M2582Gpu::rscVote (uint32_t address, uint32_t value, const char *name)
+{
+    if (fRsc.base == nullptr) {
+        IOLog ("M2582Gpu: vote %s: the RSC window is not mapped\n", name);
+        return false;
+    }
+    uint32_t id = read32 (fRsc, kRscId);
+    uint32_t major = (id >> 16) & 0xffu;
+    bool v3 = major >= 3;
+    uint32_t control = v3 ? kRscV3Control : kRscV2Control;
+    uint32_t status = v3 ? kRscV3Status : kRscV2Status;
+    uint32_t cmdEnable = v3 ? kRscV3CmdEnable : kRscV2CmdEnable;
+    uint32_t cmdMsgId = v3 ? kRscV3CmdMsgId : kRscV2CmdMsgId;
+    uint32_t cmdAddr = v3 ? kRscV3CmdAddr : kRscV2CmdAddr;
+    uint32_t cmdData = v3 ? kRscV3CmdData : kRscV2CmdData;
+    uint32_t cmdStatus = v3 ? kRscV3CmdStatus : kRscV2CmdStatus;
+    uint32_t config = read32 (fRsc, kRscPrtnChld);
+    uint32_t tcsCount = (config >> kRscNumTcsShift) & 0x3fu;
+    uint32_t tcs = kRscTcsOff + kRscTcsStride * kRscActiveTcs;
+    uint32_t ctl = read32 (fRsc, tcs + control);
+
+    // Refuse rather than compete: a TCS that is already enabled or triggered belongs to a transfer this
+    // module knows nothing about, and the derived id is only a derivation until the probe has been read.
+    if (kRscActiveTcs >= tcsCount) {
+        IOLog ("M2582Gpu: vote %s: derived TCS%u but the controller reports only %u TCSes\n", name,
+            kRscActiveTcs, tcsCount);
+        return false;
+    }
+    if (ctl & (kRscAmcEnable | kRscAmcTrigger)) {
+        IOLog ("M2582Gpu: vote %s: TCS%u is busy (control %08x); not competing with it\n", name,
+            kRscActiveTcs, ctl);
+        return false;
+    }
+    IOLog ("M2582Gpu: vote %s: addr=%08x value=%08x on TCS%u, layout v%u, control=%08x status=%08x "
+        "cmd_enable=%08x\n", name, address, value, kRscActiveTcs, v3 ? 3u : 2u, ctl,
+        read32 (fRsc, tcs + status), read32 (fRsc, tcs + cmdEnable));
+
+    // Clear the TCS, then program its one command.
+    *(volatile uint32_t *) (fRsc.base + tcs + control) = 0;
+    *(volatile uint32_t *) (fRsc.base + tcs + cmdMsgId) = kRscMsgIdWriteAck;
+    *(volatile uint32_t *) (fRsc.base + tcs + cmdAddr) = address;
+    *(volatile uint32_t *) (fRsc.base + tcs + cmdData) = value;
+    *(volatile uint32_t *) (fRsc.base + tcs + cmdEnable) = 1u;
+    __asm__ volatile ("dsb sy" : : : "memory");
+
+    // Enable the automatic mode, then trigger it: rpmh-rsc.c requires the trigger to be cleared before the
+    // enable bit, which the zero write above did.
+    *(volatile uint32_t *) (fRsc.base + tcs + control) = kRscAmcEnable;
+    __asm__ volatile ("dsb sy" : : : "memory");
+    *(volatile uint32_t *) (fRsc.base + tcs + control) = kRscAmcEnable | kRscAmcTrigger;
+    __asm__ volatile ("dsb sy" : : : "memory");
+
+    bool done = false;
+    for (uint32_t i = 0; i < 10000; i++) {
+        if (read32 (fRsc, tcs + cmdStatus) & kRscCmdStatusComplete) {
+            done = true;
+            break;
+        }
+        IODelay (1);
+    }
+    uint32_t cmdStatusValue = read32 (fRsc, tcs + cmdStatus);
+    uint32_t statusValue = read32 (fRsc, tcs + status);
+
+    // Leave the channel as it was found, success or not.
+    *(volatile uint32_t *) (fRsc.base + tcs + control) = 0;
+    __asm__ volatile ("dsb sy" : : : "memory");
+    IOLog ("M2582Gpu: vote %s: %s (cmd_status %08x status %08x control %08x)\n", name,
+        done ? "completed" : "did not report completion", cmdStatusValue, statusValue,
+        read32 (fRsc, tcs + control));
+    return done;
+}
+
 bool
 M2582Gpu::start (IOService *provider)
 {
@@ -1114,6 +1219,7 @@ M2582Gpu::start (IOService *provider)
     unsigned strictCx = 0;
     unsigned keep = 0;
     unsigned rsc = 1;
+    unsigned long long vote = 0;
     unsigned long long gcc = 0, gpucc = 0, gmu = 0, gxclk = 0, cmddbBase = 0;
 
     // Default off: no argument, no MMIO at all.
@@ -1149,6 +1255,7 @@ M2582Gpu::start (IOService *provider)
     (void) PE_parse_boot_argn ("m2582-gpu-keep", &keep, sizeof (keep));
     fKeep = keep != 0;
     (void) PE_parse_boot_argn ("m2582-gpu-rsc", &rsc, sizeof (rsc));
+    (void) PE_parse_boot_argn ("m2582-gpu-vote", &vote, sizeof (vote));
 
     // The flags are range-checked too, for the same reason as the phase: `m2582-gpu-cmddb=off` parses
     // as the string "off" (0x66666f), which would leave the scan ON while reading like a request to
@@ -1212,9 +1319,20 @@ M2582Gpu::start (IOService *provider)
     if (rsc != 0) {
         if (mapWindow (fRsc, "rsc", kRscBase, kRscBytes)) {
             reportRsc ();
-            IOLog ("M2582Gpu: rsc active-only TCS is %s; no vote is issued by this module yet\n",
+            IOLog ("M2582Gpu: rsc active-only TCS is %s\n",
                 rscActiveTcsIdle () ? "idle (a vote would be accepted)" : "BUSY (a vote now would be "
                 "refused)");
+            // The vote is opt-in and named: m2582-gpu-vote=<level>, a value from the cx.lvl table the scan
+            // above printed. Nothing votes by default.
+            if (vote != 0) {
+                if (fCxLevelAddr == 0) {
+                    IOLog ("M2582Gpu: vote requested but the command DB did not report cx.lvl\n");
+                } else if (!rscVote (fCxLevelAddr, (uint32_t) vote, "cx.lvl")) {
+                    IOLog ("M2582Gpu: the cx.lvl vote was refused; not continuing as if it had landed\n");
+                } else {
+                    IOLog ("M2582Gpu: cx.lvl is now voted at %#llx; a later phase may find CX up\n", vote);
+                }
+            }
         } else {
             IOLog ("M2582Gpu: could not map the APSS RSC at %llx; no RSC state reported\n",
                 (unsigned long long) kRscBase);
