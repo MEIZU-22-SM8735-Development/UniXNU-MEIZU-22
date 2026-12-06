@@ -336,6 +336,7 @@ private:
     uint32_t fGfxLevelAddr{0};
     uint32_t fMxcLevelAddr{0};
     uint32_t fCxLevelCount{0};
+    uint32_t fMxcLevelCount{0};
     bool fVotedMxc{false};
     uint32_t fMxcVoteCorner{0};
     bool fCxRequested{false};
@@ -925,10 +926,13 @@ M2582Gpu::reportCmdDb (void)
             }
             if (sameId (name, "cx.lvl")) {
                 fCxLevelCount = levels;
+            } else if (sameId (name, "mxc.lvl")) {
+                fMxcLevelCount = levels;
             }
-            IOLog ("M2582Gpu: cmd_db %s addr=%08x levels=%u:", name, address, levels);
+            IOLog ("M2582Gpu: cmd_db %s addr=%08x corners=%u:", name, address, levels);
             for (unsigned l = 0; l < levels; l++) {
-                IOLog (" %04x", read16 (fCmdDb, data + 2 * l));
+                // Printed as [index]=vlvl, because a vote carries the index and not the level.
+                IOLog (" [%u]=%04x", l, read16 (fCmdDb, data + 2 * l));
             }
             IOLog ("\n");
             found++;
@@ -1161,9 +1165,10 @@ M2582Gpu::reportRsc (void)
         IOLog ("M2582Gpu: rsc tcs%u control=%08x status=%08x cmd_enable=%08x%s\n", tcs, ctl, st, en,
             (ctl & (kRscAmcEnable | kRscAmcTrigger)) ? " (amc busy/enabled)" : "");
     }
-    // From this board's qcom,tcs-config, in the vendor's five-type enumeration.
-    IOLog ("M2582Gpu: rsc active-only TCS is derived as id 7 (WAKE 0-2, MASTER 3-4, SLEEP 5-6, "
-        "CONTROL none, ACTIVE 7); nothing has been written to it\n");
+    // tuna.dtsi's rsc node is <ACTIVE_TCS 3> <SLEEP_TCS 2> <WAKE_TCS 2> <CONTROL_TCS 0>, and rpmh hands
+    // out ids by walking those pairs in order, so ACTIVE is the first three.
+    IOLog ("M2582Gpu: rsc active-only TCS group is derived as ids 0-%u; the vote uses %u. Nothing has "
+        "been written to the RSC\n", kRscActiveTcs + 2u, kRscActiveTcs);
 }
 
 // Is the RSC's active-only TCS idle, i.e. is there a state where a vote could be issued at all? Reported
@@ -1177,7 +1182,7 @@ M2582Gpu::rscActiveTcsIdle (void)
     uint32_t id = read32 (fRsc, kRscId);
     uint32_t major = (id >> 16) & 0xffu;
     uint32_t control = (major >= 3) ? kRscV3Control : kRscV2Control;
-    uint32_t base = kRscTcsOff + kRscTcsStride * 7u;
+    uint32_t base = kRscTcsOff + kRscTcsStride * kRscActiveTcs;
     uint32_t ctl = read32 (fRsc, base + control);
 
     return (ctl & (kRscAmcEnable | kRscAmcTrigger)) == 0;
@@ -1478,7 +1483,10 @@ M2582Gpu::start (IOService *provider)
                     IOLog ("M2582Gpu: cx.lvl voted at %#x; CX may now be requested\n", fCxVoteLevel);
                 }
             }
-            if (voteGfx != 0) {
+            if (voteGfx != 0 && fMxcLevelCount != 0 && (uint32_t) voteGfx >= fMxcLevelCount) {
+                IOLog ("M2582Gpu: -vote-gfx=%llu is past the %u corners mxc.lvl has; nothing voted\n",
+                    voteGfx, fMxcLevelCount);
+            } else if (voteGfx != 0) {
                 // mxc.lvl, not gfx.lvl: this board's vdd_gx-supply is the mxc voter (meizu-m2582-power.dtsi),
                 // and gfx.lvl has no consumer here at all. The argument keeps its old name so an existing
                 // command line does not silently change meaning, but the log says which resource it hits.

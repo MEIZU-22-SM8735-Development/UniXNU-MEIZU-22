@@ -66,6 +66,24 @@ else
   exit 1
 fi
 
+# The touch HID bridge has to subclass IOHIDDevice, so it needs IOHIDFamily's headers. Those are
+# Apple's and are not ours to vendor, but the core already fetches the pinned IOHIDFamily source (it is
+# the same feed the target's IOHIDFamily is built from), so the headers are staged from there into the
+# tree's scripts/ directory -- the only pre-build location a defconfig can name, exactly as the USB
+# console's public header is handled above. This is a copy of Apple's source, so it is never written
+# back into the device repository and never linked: the bridge links against the kernel's IOHIDFamily.
+hid_feed=$(ls -d "$CORE"/out/feeds/IOHIDFamily-*/IOHIDFamily 2>/dev/null | head -n 1)
+if [ -n "$hid_feed" ] && [ -f "$hid_feed/IOHIDDevice.h" ]; then
+  mkdir -p "$CORE/scripts/m2582-hid"
+  rm -rf "$CORE/scripts/m2582-hid/include"
+  cp -a "$hid_feed" "$CORE/scripts/m2582-hid/include"
+  echo "M2582HidInput: IOHIDFamily headers installed from $hid_feed under scripts/m2582-hid/include"
+else
+  # Not fatal: nothing in the default image needs them yet, and a tree that has not fetched the feed
+  # cannot produce them. The HID recipe reports the same thing when it is asked to build.
+  echo "M2582HidInput: no IOHIDFamily feed under $CORE/out/feeds; headers not staged" >&2
+fi
+
 for fixture in "$HERE"/core-overlay/kits/XnuPrelink/fixtures/fileset-*-symbols.json; do
   [ -f "$fixture" ] || continue
   # A fixture entry stored under a key the matcher does not read is silently ignored: the

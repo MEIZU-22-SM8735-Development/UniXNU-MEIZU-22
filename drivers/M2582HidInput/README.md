@@ -23,15 +23,13 @@ not depend on any offset.
 | `M2582HidDevice` (IOHIDDevice subclass) | not written; needs the IOHIDFamily headers on the compile line |
 | feeding it | `drivers/M2582Touch` publishes `native_touch_xs/ys/ids/count/seq` (seqlock) |
 
-## Open question before the class can be written
+## Where the headers come from (decided)
 
-The class must `#include <IOKit/hid/IOHIDDevice.h>` and subclass it, so the archive needs the
-IOHIDFamily headers at build time. They exist in the core checkout
-(`out/feeds/IOHIDFamily-*/IOHIDFamily/`), not in the assembled tree, so one of these has to happen:
+`scripts/install-core-overlay.sh` stages the pinned IOHIDFamily source from the core's feed
+(`{core}/out/feeds/IOHIDFamily-*/IOHIDFamily`) into `{tree}/scripts/m2582-hid/include`, the same
+pre-build location the USB console's public header uses. Apple's source is copied, never vendored into
+this repository, and never linked: the bridge links against the kernel's own IOHIDFamily.
 
-1. vendor the handful of headers into this repository under `core-overlay/include/hid/` (lint-able,
-   no build-time dependency on a feed path), or
-2. have `install-core-overlay.sh` copy them from the feed into `{tree}/scripts/m2582-hid/include`, the
-   same way the USB console's public header is staged.
-
-(2) matches how the rest of this board handles public headers; (1) is fewer moving parts.
+The recipe therefore compiles with `-I{tree}/scripts/m2582-hid/include` and reports a clear error if the
+feed was never fetched (the staging step warns rather than failing, because the default image does not
+need it).
