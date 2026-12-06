@@ -201,6 +201,11 @@ constexpr uint32_t kCmdDbDataOffset  = 4 + 4 + 8 * 16 + 4 + 4;
 constexpr uint32_t kCmdDbMaxEntries  = 512;
 constexpr uint32_t kCmdDbMaxLevels   = 16;
 
+// IOKit matches this personality again later in boot -- measured three times in one boot on
+// 2026-12-06, the third after launchd was up -- because start() returns false and the provider
+// re-attempts. Each attempt is a full register sweep, so it runs once per boot and says so.
+bool gRan = false;
+
 struct Window {
     const char *name;
     uint64_t physical;
@@ -1026,6 +1031,10 @@ M2582Gpu::start (IOService *provider)
             "doing nothing\n", phase);
         return false;
     }
+    if (gRan) {
+        return false;
+    }
+    gRan = true;
     if (!IOService::start (provider)) {
         return false;
     }
