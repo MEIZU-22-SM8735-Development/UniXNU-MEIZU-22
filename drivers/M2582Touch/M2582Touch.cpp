@@ -75,8 +75,14 @@ static const uint32_t kGccSe4Vote = 0x52008;
 static const uint32_t kGccSe4Halt = 0x183cc;
 static const uint32_t kGccSe4VoteBit = 1u << 26;
 static const uint32_t kGccWrapperCoreBit = 1u << 19;   // gcc_qupv3_wrap1_core_clk
-static const uint32_t kGccWrapperAhbBits = (1u << 18) | (1u << 17);  // M_AHB / S_AHB
+// gcc-tuna.c:2185-2212: gcc_qupv3_wrap_1_m_ahb_clk is 0x52008 BIT(20) (halt 0x23000) and
+// gcc_qupv3_wrap_1_s_ahb_clk is BIT(21) (halt 0x23004). BIT(18) is core_2x and BIT(17) drives no
+// clock at all, so the previous pair voted the wrong two bits: the wrapper AHB stayed off and the
+// first SE read would be an unclocked AHB access.
+static const uint32_t kGccWrapperAhbBits = (1u << 20) | (1u << 21);
 static const uint32_t kGccWrapperHalt = 0x23008;       // gcc_qupv3_wrap1_core_clk halt
+static const uint32_t kGccWrapperMAhbHalt = 0x23000;  // gcc_qupv3_wrap_1_m_ahb_clk
+static const uint32_t kGccWrapperSAhbHalt = 0x23004;  // gcc_qupv3_wrap_1_s_ahb_clk
 static const uint32_t kGccHaltBit = 1u << 31;
 static const uint32_t kGccNocFsmMask = 0x70000000u;   // CBCR_NOC_FSM_STATUS, GENMASK(30,28)
 static const uint32_t kGccNocFsmOn = 0x20000000u;     // FSM_STATUS_ON
@@ -233,6 +239,7 @@ private:
     unsigned fSpeedHz;
     uint64_t fFrames;
     uint64_t fErrors;
+    uint64_t fNoCfgReports;
 };
 
 OSDefineMetaClassAndStructors (M2582Touch, IOService)
@@ -388,18 +395,29 @@ M2582Touch::seBringUp (void)
     uint32_t gpll0 = *(volatile uint32_t *) (gcc + kGccGpll0Cbcr);
     IOLog ("M2582Touch: gcc gpll0 %08x (%s); the 100 MHz divider assumes it runs at 600 MHz\n", gpll0,
         (gpll0 & 1u) ? "on" : "OFF");
-    bool running = false;
-    for (unsigned i = 0; i < 2000; i++) {
-        uint32_t value = *(volatile uint32_t *) (gcc + kGccSe4Halt);
-        if ((value & kGccHaltBit) == 0 || (value & kGccNocFsmMask) == kGccNocFsmOn) {
-            running = true;
-            break;
+    // Wait for all four branches: the SE itself, the wrapper core, and both wrapper AHB clocks. The AHB
+    // ones matter most -- they gate the register interface of every SE behind the wrapper, so proceeding
+    // while they are halted turns the first read of seBase into an access with no clock behind it.
+    struct { const char *name; uint32_t off; bool up; } branches[] = {
+        { "se4",           kGccSe4Halt,         false },
+        { "wrapper core",  kGccWrapperHalt,     false },
+        { "wrapper m_ahb", kGccWrapperMAhbHalt, false },
+        { "wrapper s_ahb", kGccWrapperSAhbHalt, false },
+    };
+    for (unsigned b = 0; b < 4; ++b) {
+        for (unsigned i = 0; i < 2000; i++) {
+            uint32_t value = *(volatile uint32_t *) (gcc + branches[b].off);
+            if ((value & kGccHaltBit) == 0 || (value & kGccNocFsmMask) == kGccNocFsmOn) {
+                branches[b].up = true;
+                break;
+            }
+            IODelay (1);
         }
-        IODelay (1);
+        IOLog ("M2582Touch: %s halt=%08x -> %s\n", branches[b].name,
+            *(volatile uint32_t *) (gcc + branches[b].off),
+            branches[b].up ? "clocked" : "still halted");
     }
-    IOLog ("M2582Touch: se4 halt=%08x -> %s\n", *(volatile uint32_t *) (gcc + kGccSe4Halt),
-        running ? "clocked" : "still halted");
-    return running;
+    return branches[0].up && branches[1].up && branches[2].up && branches[3].up;
 }
 
 bool
@@ -432,6 +450,7 @@ M2582Touch::start (IOService *provider)
     fThread = THREAD_NULL;
     fFrames = 0;
     fErrors = 0;
+    fNoCfgReports = 0;
     fSclkHz = kDefaultSclkHz;
     fSpeedHz = kDefaultSpiSpeedHz;
 
@@ -931,13 +950,15 @@ M2582Touch::touchPoll (bool decode)
     }
     const TcmEntity *cfg = fReportCfg;
     size_t cfgLen = fReportCfgLen;
-    TcmEntity fallback[TCM_MAX_ENTITIES];
     if (!fHaveReportCfg || cfgLen == 0) {
-        cfgLen = tcm_default_report_config (fallback, TCM_MAX_ENTITIES);
-        cfg = fallback;
-    }
-    if (cfgLen == 0) {
-        return -3;
+        // Without the controller's own report config the payload cannot be sliced: the layout is decided
+        // by the firmware, and decoding with the built-in guess would publish plausible-looking garbage
+        // coordinates through the seqlock -- worse than publishing nothing. Count it once and skip.
+        if (fNoCfgReports++ == 0) {
+            IOLog ("M2582Touch: touch report seen before the controller's report config arrived; "
+                "skipping decode (further ones are counted, not logged)\n");
+        }
+        return 0;
     }
     TcmReport report;
     if (tcm_report_decode (cfg, cfgLen, message.payload, message.length, &report) != TCM_OK) {

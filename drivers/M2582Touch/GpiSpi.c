@@ -524,6 +524,13 @@ int gpi_spi_transfer(struct gpi_spi *s, const uint8_t *tx, uint8_t *rx,
                 if (ev_chid == 0u) {
                     tx_done = 1u;
                 }
+            } else if (ev_type == GPI_EV_IMM_DATA) {
+                // A short write travels as an IMM_DMA TRE. Linux classifies that event separately, but on the
+                // TX channel it means the same thing as XFER_COMPLETE; accepting both costs nothing and
+                // closes a "command sent, nobody reported it" gap.
+                if (ev_chid == 0u) {
+                    tx_done = 1u;
+                }
             }
             s->ev_rp_idx = (s->ev_rp_idx + 1u) % GPI_EV_RING_ENTRIES;
             s->ev_wp_idx = (s->ev_wp_idx + 1u) % GPI_EV_RING_ENTRIES;
