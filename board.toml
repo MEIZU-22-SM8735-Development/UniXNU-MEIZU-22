@@ -111,6 +111,9 @@ archives = [
   # (see configs/m2582_defconfig) while the KernelConfigTables entry stays behind XNU_M2582_GPU, which
   # that defconfig now defines alongside the force_load.
   "build-m2582-gpu.py",
+  # Public IOHIDDevice bridge (drivers/M2582HidInput -> IOHIDInterface -> IOHIDEventDriver).
+  # Default-off unless m2582-hid=1 is on boot-args.
+  "build-m2582-hid.py --tree .",
 ]
 
 [kernel.embedded_components]

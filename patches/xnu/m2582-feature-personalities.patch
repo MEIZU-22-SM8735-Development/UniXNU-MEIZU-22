@@ -1,6 +1,6 @@
 --- a/iokit/KernelConfigTables.cpp
 +++ b/iokit/KernelConfigTables.cpp
-@@ -88,4 +88,31 @@
+@@ -88,4 +88,40 @@
      "     'IOProbeScore'    = 500:32;"
      "   }"
  #endif
@@ -26,6 +26,15 @@
 +    "   ,{"
 +    "     'IOClass'         = M2582Touch;"
 +    "     'IOMatchCategory' = M2582Touch;"
++    "     'IOProviderClass' = IOResources;"
++    "     'IOResourceMatch' = IOBSD;"
++    "     'IOProbeScore'    = 1000:32;"
++    "   }"
++#endif
++#if defined(XNU_M2582_HID) && XNU_M2582_HID
++    "   ,{"
++    "     'IOClass'         = M2582HidStarter;"
++    "     'IOMatchCategory' = M2582HidStarter;"
 +    "     'IOProviderClass' = IOResources;"
 +    "     'IOResourceMatch' = IOBSD;"
 +    "     'IOProbeScore'    = 1000:32;"

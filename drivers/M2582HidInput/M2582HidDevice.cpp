@@ -1,0 +1,417 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+//
+// IOHIDDevice subclass that feeds iOS 27's IOHIDInterface -> IOHIDEventDriver ->
+// backboardd stack from the touch transport's native_touch_* seqlock.
+//
+// Compiled against OriginalHidDeviceABI.h (generated from hid-device-24A446.json)
+// and loaded after com.apple.iokit.IOHIDFamily is registered by M2582HidStarter.
+#include "OriginalHidDeviceABI.h"
+#include "M2582HidReportDescriptor.h"
+
+#include <IOKit/IOLib.h>
+#include <IOKit/IOWorkLoop.h>
+#include <IOKit/IOTimerEventSource.h>
+#include <libkern/c++/OSBoolean.h>
+#include <libkern/c++/OSNumber.h>
+#include <libkern/c++/OSString.h>
+#include <pexpert/pexpert.h>
+
+extern "C" {
+extern volatile uint32_t native_touch_seq;
+extern volatile uint32_t native_touch_count;
+extern volatile uint32_t native_touch_hid_reports;
+extern volatile int native_touch_xs[12];
+extern volatile int native_touch_ys[12];
+extern volatile int native_touch_ids[12];
+
+IOService *m2582_hid_device_create(void);
+uint32_t m2582_hid_abi_base_size(void);
+}
+
+#define super IOHIDDevice
+
+class M2582HidDevice : public IOHIDDevice {
+    OSDeclareDefaultStructors(M2582HidDevice)
+
+public:
+    using IOHIDDevice::getReport;
+    using IOHIDDevice::setReport;
+
+    bool handleStart(IOService *provider) override;
+    void handleStop(IOService *provider) override;
+
+    OSString *newTransportString() const override;
+    OSString *newManufacturerString() const override;
+    OSString *newProductString() const override;
+    OSNumber *newVendorIDNumber() const override;
+    OSNumber *newProductIDNumber() const override;
+    OSNumber *newVersionNumber() const override;
+    OSNumber *newPrimaryUsageNumber() const override;
+    OSNumber *newPrimaryUsagePageNumber() const override;
+    OSNumber *newLocationIDNumber() const override;
+    OSNumber *newReportIntervalNumber() const override;
+
+    IOReturn newReportDescriptor(IOMemoryDescriptor **descriptor) const override;
+    IOReturn getReport(IOMemoryDescriptor *report, IOHIDReportType reportType, IOOptionBits options) override;
+    IOReturn setReport(IOMemoryDescriptor *report, IOHIDReportType reportType, IOOptionBits options = 0) override;
+
+private:
+    static void pollTimer(OSObject *owner, IOTimerEventSource *sender);
+    void pollTouch(void);
+    uint16_t scaleCoord(int raw, uint32_t rawMax, uint16_t logicalMax) const;
+    IOReturn emitTouchReport(uint8_t contactId, uint8_t tipSwitch, uint16_t x, uint16_t y);
+    IOReturn emitCountReport(uint8_t count);
+
+    IOWorkLoop *fWorkLoop;
+    IOTimerEventSource *fTimer;
+    IOBufferMemoryDescriptor *fTouchBuf;
+    IOBufferMemoryDescriptor *fCountBuf;
+    uint32_t fPollMs;
+    uint32_t fMaxX;
+    uint32_t fMaxY;
+    uint32_t fLastSeq;
+    uint8_t fLastCount;
+    uint8_t fActiveMask;
+    uint16_t fLastX[kM2582HidMaxContacts];
+    uint16_t fLastY[kM2582HidMaxContacts];
+    bool fStopping;
+};
+
+OSDefineMetaClassAndStructors(M2582HidDevice, IOHIDDevice)
+
+static_assert(sizeof(IOHIDDevice) == 0xd0, "IOHIDDevice ABI size mismatch for 24A446");
+
+uint32_t
+m2582_hid_abi_base_size(void)
+{
+    return sizeof(IOHIDDevice);
+}
+
+IOService *
+m2582_hid_device_create(void)
+{
+    return new M2582HidDevice;
+}
+
+bool
+M2582HidDevice::handleStart(IOService *provider)
+{
+    if (!super::handleStart(provider)) {
+        IOLog("m2582-hid: super::handleStart failed\n");
+        return false;
+    }
+
+    fPollMs = 8;
+    PE_parse_boot_argn("m2582-hid-poll-ms", &fPollMs, sizeof(fPollMs));
+    if (fPollMs < 1 || fPollMs > 100) {
+        fPollMs = 8;
+    }
+
+    fMaxX = kM2582HidCoordinateMaxX;
+    PE_parse_boot_argn("m2582-hid-max-x", &fMaxX, sizeof(fMaxX));
+    if (fMaxX == 0 || fMaxX > 65535) {
+        fMaxX = kM2582HidCoordinateMaxX;
+    }
+
+    fMaxY = kM2582HidCoordinateMaxY;
+    PE_parse_boot_argn("m2582-hid-max-y", &fMaxY, sizeof(fMaxY));
+    if (fMaxY == 0 || fMaxY > 65535) {
+        fMaxY = kM2582HidCoordinateMaxY;
+    }
+
+    // Wire sizes include the 1-byte report ID because the descriptor defines two report IDs.
+    fTouchBuf = IOBufferMemoryDescriptor::withCapacity(1 + sizeof(M2582HidTouchReport), kIODirectionOut);
+    fCountBuf = IOBufferMemoryDescriptor::withCapacity(1 + sizeof(M2582HidCountReport), kIODirectionOut);
+    if (!fTouchBuf || !fCountBuf) {
+        IOLog("m2582-hid: cannot allocate report buffers\n");
+        OSSafeReleaseNULL(fTouchBuf);
+        OSSafeReleaseNULL(fCountBuf);
+        super::handleStop(provider);
+        return false;
+    }
+
+    fWorkLoop = getWorkLoop();
+    if (!fWorkLoop) {
+        IOLog("m2582-hid: getWorkLoop returned null\n");
+        OSSafeReleaseNULL(fTouchBuf);
+        OSSafeReleaseNULL(fCountBuf);
+        super::handleStop(provider);
+        return false;
+    }
+    fWorkLoop->retain();
+
+    fTimer = IOTimerEventSource::timerEventSource(this, &M2582HidDevice::pollTimer);
+    if (!fTimer || fWorkLoop->addEventSource(fTimer) != kIOReturnSuccess) {
+        IOLog("m2582-hid: cannot attach poll timer to workLoop\n");
+        OSSafeReleaseNULL(fTimer);
+        OSSafeReleaseNULL(fWorkLoop);
+        OSSafeReleaseNULL(fTouchBuf);
+        OSSafeReleaseNULL(fCountBuf);
+        super::handleStop(provider);
+        return false;
+    }
+
+    setProperty(kIOHIDBuiltInKey, kOSBooleanTrue);
+    setProperty("DisplayIntegrated", kOSBooleanTrue);
+    setProperty(kIOHIDMaxInputReportSizeKey, (uint64_t)(1 + sizeof(M2582HidTouchReport)), 32);
+
+    fLastSeq = native_touch_seq;
+    fLastCount = 0;
+    fActiveMask = 0;
+    fStopping = false;
+
+    fTimer->enable();
+    fTimer->setTimeoutMS(fPollMs);
+    IOLog("m2582-hid: M2582HidDevice started (poll=%ums range=%ux%u -> %ux%u)\n",
+          fPollMs, fMaxX, fMaxY, kM2582HidCoordinateMaxX, kM2582HidCoordinateMaxY);
+    return true;
+}
+
+void
+M2582HidDevice::handleStop(IOService *provider)
+{
+    fStopping = true;
+    if (fTimer) {
+        fTimer->cancelTimeout();
+        fTimer->disable();
+        if (fWorkLoop) {
+            fWorkLoop->removeEventSource(fTimer);
+        }
+        OSSafeReleaseNULL(fTimer);
+    }
+    OSSafeReleaseNULL(fWorkLoop);
+    OSSafeReleaseNULL(fTouchBuf);
+    OSSafeReleaseNULL(fCountBuf);
+    super::handleStop(provider);
+}
+
+OSString *
+M2582HidDevice::newTransportString() const
+{
+    return OSString::withCString("SPI");
+}
+
+OSString *
+M2582HidDevice::newManufacturerString() const
+{
+    return OSString::withCString("Synaptics");
+}
+
+OSString *
+M2582HidDevice::newProductString() const
+{
+    return OSString::withCString("Meizu 22 Touch Screen");
+}
+
+OSNumber *
+M2582HidDevice::newVendorIDNumber() const
+{
+    return OSNumber::withNumber(0x06cbULL, 32);
+}
+
+OSNumber *
+M2582HidDevice::newProductIDNumber() const
+{
+    return OSNumber::withNumber(0x2582ULL, 32);
+}
+
+OSNumber *
+M2582HidDevice::newVersionNumber() const
+{
+    return OSNumber::withNumber(0x0100ULL, 32);
+}
+
+OSNumber *
+M2582HidDevice::newPrimaryUsagePageNumber() const
+{
+    return OSNumber::withNumber(0x0dULL, 32);  // Digitizer
+}
+
+OSNumber *
+M2582HidDevice::newPrimaryUsageNumber() const
+{
+    return OSNumber::withNumber(0x04ULL, 32);  // Touch Screen
+}
+
+OSNumber *
+M2582HidDevice::newLocationIDNumber() const
+{
+    return OSNumber::withNumber(0x00a90000ULL, 32);  // QUPv3 SE4 base
+}
+
+OSNumber *
+M2582HidDevice::newReportIntervalNumber() const
+{
+    return OSNumber::withNumber((uint64_t)fPollMs * 1000ULL, 32);
+}
+
+IOReturn
+M2582HidDevice::newReportDescriptor(IOMemoryDescriptor **descriptor) const
+{
+    if (!descriptor) {
+        return kIOReturnBadArgument;
+    }
+    IOBufferMemoryDescriptor *mem = IOBufferMemoryDescriptor::withBytes(
+        kM2582HidReportDescriptor, kM2582HidReportDescriptorLength, kIODirectionNone);
+    if (!mem) {
+        return kIOReturnNoMemory;
+    }
+    *descriptor = mem;
+    return kIOReturnSuccess;
+}
+
+IOReturn
+M2582HidDevice::getReport(IOMemoryDescriptor *report, IOHIDReportType reportType, IOOptionBits options)
+{
+    if (!report || reportType != kIOHIDReportTypeInput) {
+        return kIOReturnUnsupported;
+    }
+    uint8_t reportId = (uint8_t)(options & 0xff);
+    if (reportId == kM2582HidReportIdCount) {
+        uint8_t buf[1 + sizeof(M2582HidCountReport)] = { kM2582HidReportIdCount, fLastCount };
+        if (report->writeBytes(0, buf, sizeof(buf)) != sizeof(buf)) {
+            return kIOReturnUnderrun;
+        }
+        return kIOReturnSuccess;
+    }
+    if (reportId == kM2582HidReportIdTouch) {
+        uint8_t buf[1 + sizeof(M2582HidTouchReport)] = { kM2582HidReportIdTouch, 0 };
+        if (report->writeBytes(0, buf, sizeof(buf)) != sizeof(buf)) {
+            return kIOReturnUnderrun;
+        }
+        return kIOReturnSuccess;
+    }
+    return kIOReturnUnsupported;
+}
+
+IOReturn
+M2582HidDevice::setReport(IOMemoryDescriptor *, IOHIDReportType, IOOptionBits)
+{
+    return kIOReturnUnsupported;
+}
+
+void
+M2582HidDevice::pollTimer(OSObject *owner, IOTimerEventSource *)
+{
+    M2582HidDevice *self = OSDynamicCast(M2582HidDevice, owner);
+    if (!self || self->fStopping) {
+        return;
+    }
+    self->pollTouch();
+    if (!self->fStopping && self->fTimer) {
+        self->fTimer->setTimeoutMS(self->fPollMs);
+    }
+}
+
+uint16_t
+M2582HidDevice::scaleCoord(int raw, uint32_t rawMax, uint16_t logicalMax) const
+{
+    if (raw <= 0) {
+        return 0;
+    }
+    uint32_t v = (uint32_t)raw;
+    if (rawMax != logicalMax && rawMax > 0) {
+        v = (uint32_t)(((uint64_t)v * logicalMax + (rawMax / 2)) / rawMax);
+    }
+    return (v > logicalMax) ? logicalMax : (uint16_t)v;
+}
+
+IOReturn
+M2582HidDevice::emitTouchReport(uint8_t contactId, uint8_t tipSwitch, uint16_t x, uint16_t y)
+{
+    uint8_t wire[1 + sizeof(M2582HidTouchReport)];
+    M2582HidTouchReport payload;
+    payload.contactId = contactId;
+    payload.tipSwitch = tipSwitch;
+    payload.x = x;
+    payload.y = y;
+    wire[0] = kM2582HidReportIdTouch;
+    __builtin_memcpy(wire + 1, &payload, sizeof(payload));
+    fTouchBuf->writeBytes(0, wire, sizeof(wire));
+    return super::handleReport(fTouchBuf, kIOHIDReportTypeInput, 0);
+}
+
+IOReturn
+M2582HidDevice::emitCountReport(uint8_t count)
+{
+    uint8_t wire[1 + sizeof(M2582HidCountReport)];
+    wire[0] = kM2582HidReportIdCount;
+    wire[1] = count;
+    fCountBuf->writeBytes(0, wire, sizeof(wire));
+    return super::handleReport(fCountBuf, kIOHIDReportTypeInput, 0);
+}
+
+void
+M2582HidDevice::pollTouch(void)
+{
+    uint32_t count = 0;
+    int xs[kM2582HidMaxContacts];
+    int ys[kM2582HidMaxContacts];
+    int ids[kM2582HidMaxContacts];
+    uint32_t seq1 = 0;
+    bool stable = false;
+
+    for (unsigned attempt = 0; attempt < 8; attempt++) {
+        seq1 = native_touch_seq;
+        __asm__ volatile("dmb ishld" : : : "memory");
+        if (seq1 & 1u) {
+            continue;
+        }
+        uint32_t rawCount = native_touch_count;
+        count = (rawCount > kM2582HidMaxContacts) ? kM2582HidMaxContacts : rawCount;
+        for (uint32_t i = 0; i < count; i++) {
+            xs[i] = native_touch_xs[i];
+            ys[i] = native_touch_ys[i];
+            ids[i] = native_touch_ids[i];
+        }
+        __asm__ volatile("dmb ishld" : : : "memory");
+        uint32_t seq2 = native_touch_seq;
+        if (seq1 == seq2) {
+            stable = true;
+            break;
+        }
+    }
+
+    if (!stable || seq1 == fLastSeq) {
+        return;
+    }
+    fLastSeq = seq1;
+
+    uint8_t nextMask = 0;
+    uint16_t nextX[kM2582HidMaxContacts] = {};
+    uint16_t nextY[kM2582HidMaxContacts] = {};
+    uint8_t activeCount = 0;
+
+    for (uint32_t i = 0; i < count; i++) {
+        int rawId = ids[i];
+        uint8_t cid = (rawId >= 0 && rawId < kM2582HidMaxContacts) ? (uint8_t)rawId : (uint8_t)i;
+        if (nextMask & (1u << cid)) {
+            continue;
+        }
+        nextMask |= (uint8_t)(1u << cid);
+        nextX[cid] = scaleCoord(xs[i], fMaxX, kM2582HidCoordinateMaxX);
+        nextY[cid] = scaleCoord(ys[i], fMaxY, kM2582HidCoordinateMaxY);
+        activeCount++;
+    }
+
+    uint8_t liftedMask = (uint8_t)(fActiveMask & ~nextMask);
+    uint8_t emitted = 0;
+
+    for (uint8_t cid = 0; cid < kM2582HidMaxContacts; cid++) {
+        if (nextMask & (1u << cid)) {
+            fLastX[cid] = nextX[cid];
+            fLastY[cid] = nextY[cid];
+            emitTouchReport(cid, 1, nextX[cid], nextY[cid]);
+            emitted++;
+        } else if (liftedMask & (1u << cid)) {
+            emitTouchReport(cid, 0, fLastX[cid], fLastY[cid]);
+            emitted++;
+        }
+    }
+
+    if (emitted > 0 || fLastCount != 0 || activeCount != 0) {
+        emitCountReport(activeCount);
+    }
+    fActiveMask = nextMask;
+    fLastCount = activeCount;
+}

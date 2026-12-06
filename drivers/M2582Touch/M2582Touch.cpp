@@ -105,6 +105,9 @@ static const unsigned kDefaultPollMs = 4;               // 120 Hz input, four po
 static void publish(const TcmReport &report)
 {
     uint32_t count = report.count < 12 ? report.count : 12;
+    if (report.has_active_count && report.active_objects < count) {
+        count = report.active_objects;
+    }
     native_touch_seq = native_touch_seq + 1;
     for (uint32_t i = 0; i < count; i++) {
         native_touch_xs[i] = report.objects[i].x;
@@ -201,11 +204,13 @@ private:
     static void delayUS (void *context, unsigned us);
     bool mapWindow (uint64_t physical, uint64_t bytes, OSSharedPtr<IOMemoryMap> &map, uintptr_t *base);
     bool seBringUp (void);
+    void probeGpi (uint64_t gpiBase, uintptr_t seBase);
     void sendEnableReport (void);
 
     struct geni_spi fSpi;
     OSSharedPtr<IOMemoryMap> fSeMap;
     OSSharedPtr<IOMemoryMap> fQupMap;
+    OSSharedPtr<IOMemoryMap> fGpiMap;
     uint8_t fBuffer[TCM_MESSAGE_HEADER + TCM_MAX_REPORT];
     volatile bool fRunning;
     volatile bool fReportEnabled;
@@ -475,6 +480,14 @@ M2582Touch::start (IOService *provider)
                              : "FIFO mode is available");
     }
 
+    unsigned gpiProbe = 0;
+    unsigned long long gpiBase = 0xa00000;
+    (void) PE_parse_boot_argn ("m2582-touch-gpi", &gpiProbe, sizeof (gpiProbe));
+    (void) PE_parse_boot_argn ("m2582-touch-gpi-base", &gpiBase, sizeof (gpiBase));
+    if (gpiProbe == 1 && gpiBase != 0 && (gpiBase & 0xfff) == 0) {
+        probeGpi (gpiBase, seBase);
+    }
+
     int result = geni_spi_init (&fSpi);
     if (result != 0) {
         IOLog ("M2582Touch: geni_spi_init failed: %d\n", result);
@@ -508,6 +521,30 @@ M2582Touch::start (IOService *provider)
     }
     IOLog ("M2582Touch: polling every %u ms\n", kDefaultPollMs);
     return true;
+}
+
+// Read-only probe of gpi_dma1 (ee_offset = 0x10000 per qcom,sm6350-gpi-dma; GPII n at 0x10000 + 0x4000*n
+// from gpi_dma1 base) and SE4 GENI_DMA_MODE_EN (0x258). Requires seBringUp() to have opened QUP1 AHB clocks.
+void
+M2582Touch::probeGpi (uint64_t gpiPhys, uintptr_t seBase)
+{
+    uintptr_t gpi = 0;
+    if (!mapWindow (gpiPhys, 0x60000, fGpiMap, &gpi)) {
+        IOLog ("M2582Touch: cannot map gpi_dma1 window %llx\n", (unsigned long long) gpiPhys);
+        return;
+    }
+    uint32_t dmaEn = *(volatile uint32_t *) (seBase + 0x258);
+    uint32_t geniStatus = *(volatile uint32_t *) (seBase + 0x40);
+    IOLog ("M2582Touch: gpi@%llx se4 dma_mode_en=%08x geni_status=%08x\n",
+        (unsigned long long) gpiPhys, dmaEn, geniStatus);
+    for (uint32_t gpii = 1; gpii <= 4; gpii++) {
+        uintptr_t base = gpi + 0x10000u + 0x4000u * gpii;
+        uint32_t ch0 = *(volatile uint32_t *) (base + 0x000);
+        uint32_t ch1 = *(volatile uint32_t *) (base + 0x080);
+        uint32_t ev0 = *(volatile uint32_t *) (base + 0x1000);
+        IOLog ("M2582Touch: gpii%u ch0_cntxt0=%08x ch1_cntxt0=%08x ev0_cntxt0=%08x\n",
+            gpii, ch0, ch1, ev0);
+    }
 }
 
 // ENABLE_REPORT (0x05) is one of the verified command bytes: 0xa5, code, length little endian, then
