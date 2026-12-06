@@ -79,3 +79,10 @@
 
 ["payload"."adt"]
 "root_match_volume_uuid" = "EC9BF0DA-59A1-45AD-8488-E9A736C65655"
+
+[[source]]
+name = "IOHIDFamily"
+kind = "refer"
+git = "https://github.com/apple-oss-distributions/IOHIDFamily.git"
+ref = "IOHIDFamily-2238.120.5"
+commit = "e31e90a24c27ad6cbe981650d12a1a4124065b03"

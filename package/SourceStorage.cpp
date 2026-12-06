@@ -269,6 +269,69 @@ extern "C" const OSMetaClass *native_source_storage_parent(void)
     return storageParent;
 }
 
+extern "C" volatile uint32_t native_data_persist_state __attribute__((weak_import));
+extern "C" volatile uint32_t native_data_persist_header __attribute__((weak_import));
+extern "C" volatile uint32_t native_data_persist_gpt __attribute__((weak_import));
+extern "C" volatile uint32_t native_data_persist_gpt_after __attribute__((weak_import));
+extern "C" volatile uint64_t native_data_persist_pages __attribute__((weak_import));
+extern "C" volatile uint64_t native_data_persist_loaded __attribute__((weak_import));
+extern "C" volatile uint64_t native_data_persist_writes __attribute__((weak_import));
+extern "C" volatile uint64_t native_data_persist_syncs __attribute__((weak_import));
+extern "C" volatile uint64_t native_data_persist_errors __attribute__((weak_import));
+extern "C" volatile uint64_t native_data_persist_first_lba __attribute__((weak_import));
+extern "C" volatile uint64_t native_data_persist_present __attribute__((weak_import));
+extern "C" volatile uint64_t native_ufs_store_rd_ops __attribute__((weak_import));
+extern "C" volatile uint64_t native_ufs_store_wr_ops __attribute__((weak_import));
+extern "C" volatile uint64_t native_ufs_store_sync_ops __attribute__((weak_import));
+
+static void persist_monitor(void *, wait_result_t)
+{
+    if (!&native_data_persist_state) return;
+    thread_set_thread_name(current_thread(), "m2582_persist_mon");
+    uint32_t last_state = 0;
+    uint64_t last_pres = 0, last_wr = 0, last_sync = 0, last_err = 0;
+    uint64_t last_ufs_wr = 0, last_ufs_sync = 0;
+    bool printed_open = false;
+
+    for (unsigned i = 0; i < 45; ++i) {
+        uint32_t st = native_data_persist_state;
+        uint64_t pres = &native_data_persist_present ? native_data_persist_present : 0;
+        uint64_t wr = &native_data_persist_writes ? native_data_persist_writes : 0;
+        uint64_t syncs = &native_data_persist_syncs ? native_data_persist_syncs : 0;
+        uint64_t errs = &native_data_persist_errors ? native_data_persist_errors : 0;
+        uint64_t ufs_rd = &native_ufs_store_rd_ops ? native_ufs_store_rd_ops : 0;
+        uint64_t ufs_wr = &native_ufs_store_wr_ops ? native_ufs_store_wr_ops : 0;
+        uint64_t ufs_sync = &native_ufs_store_sync_ops ? native_ufs_store_sync_ops : 0;
+
+        if (st != 0 && (!printed_open || st != last_state || pres != last_pres || wr != last_wr ||
+                        syncs != last_sync || errs != last_err || ufs_wr != last_ufs_wr || ufs_sync != last_ufs_sync)) {
+            printf("SourceStorage: persist %s st=%u hdr=%u gpt=%x/%x lba=0x%llx pres=%llu/%llu ld=%llu wr=%llu cm=%llu er=%llu ufs(r=%llu w=%llu s=%llu)\n",
+                   printed_open ? "update" : "open", st,
+                   &native_data_persist_header ? native_data_persist_header : 9u,
+                   &native_data_persist_gpt ? native_data_persist_gpt : 0xffu,
+                   &native_data_persist_gpt_after ? native_data_persist_gpt_after : 0xffu,
+                   &native_data_persist_first_lba ? (unsigned long long)native_data_persist_first_lba : 0ULL,
+                   (unsigned long long)pres,
+                   &native_data_persist_pages ? (unsigned long long)native_data_persist_pages : 0ULL,
+                   &native_data_persist_loaded ? (unsigned long long)native_data_persist_loaded : 0ULL,
+                   (unsigned long long)wr, (unsigned long long)syncs, (unsigned long long)errs,
+                   (unsigned long long)ufs_rd, (unsigned long long)ufs_wr, (unsigned long long)ufs_sync);
+            printed_open = true;
+            last_state = st;
+            last_pres = pres;
+            last_wr = wr;
+            last_sync = syncs;
+            last_err = errs;
+            last_ufs_wr = ufs_wr;
+            last_ufs_sync = ufs_sync;
+        }
+        IOSleep(1000);
+    }
+    if (!printed_open) {
+        printf("SourceStorage: persist st=%u after 45s (Data seed overlay did not attach)\n", native_data_persist_state);
+    }
+}
+
 // The Data seed the loader placed in /chosen/memory-map. Its disk starts after UFS, whose store window
 // keeps the changed pages of the seed when the board enables persistence.
 static void start_data_disk(IOService *provider)
@@ -282,6 +345,12 @@ static void start_data_disk(IOService *provider)
     const char *step = !disk->init() ? "init" : !disk->attach(provider) ? "attach" : !disk->start(provider) ? "start" : nullptr;
     if (step) panic("SourceStorage: Data disk %s failed", step);
     printf("SourceStorage: Data disk started\n");
+    unsigned persistMode = 0;
+    if (PE_parse_boot_argn("m2582-data-persist", &persistMode, sizeof(persistMode)) && persistMode != 0) {
+        thread_t mon = THREAD_NULL;
+        if (kernel_thread_start(persist_monitor, nullptr, &mon) == KERN_SUCCESS)
+            thread_deallocate(mon);
+    }
 }
 
 extern "C" void native_source_storage_start(void)

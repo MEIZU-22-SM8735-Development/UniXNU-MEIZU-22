@@ -83,6 +83,9 @@ def find_hid_headers(tree: Path, device: Path) -> Path:
     staged = tree / 'scripts/m2582-hid/include'
     if (staged / 'IOHIDDevice.h').is_file():
         return staged
+    refer = tree / 'refer/IOHIDFamily/IOHIDFamily'
+    if (refer / 'IOHIDDevice.h').is_file():
+        return refer
     pinned = 'e31e90a24c27ad6cbe981650d12a1a4124065b03'
     roots = [p / 'feeds' for p in (tree, *tree.parents) if (p / 'feeds').is_dir()]
     roots.extend([p / 'out/feeds' for p in (tree, *tree.parents) if (p / 'out/feeds').is_dir()])
