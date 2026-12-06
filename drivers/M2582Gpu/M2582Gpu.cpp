@@ -2060,8 +2060,9 @@ M2582Gpu::spaceEnable (void)
     // implementation specific error") somewhere between the firmware load and the SCM call, and an
     // SError is asynchronous: it can surface at any later instruction, so the last line printed is
     // the only attribution available. Bracket each group of device writes with one.
-    IOLog ("M2582Gpu: 2: space: idr0=%08x scr0=%08x page=%#x pages=%u\n",
-        mmioLoad32 (fGmuSmmu.base, 0), mmioLoad32 (fGmuSmmu.base, 0x14), fSmmuPage, fSmmuPages);
+    IOLog ("M2582Gpu: 2: space: sCR0=%08x idr1=%08x page=%#x numpage=%u cb%u=%#x\n",
+        mmioLoad32 (fGmuSmmu.base, kSmmuScr0), mmioLoad32 (fGmuSmmu.base, kSmmuIdr1), fSmmuPage,
+        fSmmuPages, kGmuCtx, fSmmuCbBase);
     for (unsigned i = 0; i < fPtCount; ++i) {
         if (fPt[i].dirty) {
             cleanCache (fPt[i].virt, 4096);
@@ -2271,6 +2272,7 @@ bool
 M2582Gpu::phaseGmuBoot (void)
 {
     fPhase = 2;
+
     if (!mapWindow (fGpuCore, "gpu_core", kGpuCoreBase, kGpuCoreBytes) ||
         !mapWindow (fCxMem, "cx_mem", kCxMemBase, kCxMemBytes) ||
         !mapWindow (fGmuSmmu, "gpu_smmu", kGmuSmmuBase, kGmuSmmuBytes)) {
@@ -2418,6 +2420,39 @@ M2582Gpu::phaseGmuBoot (void)
         return false;
     }
     IOLog ("M2582Gpu: 2: spaceEnable returned\n");
+
+    // Raise the GX rail before the firmware starts, which is what Linux does: a6xx_gmu_resume()
+    // calls a6xx_gmu_gxpd_get() right after pm_runtime_get_sync(), and its comment says that on a8xx
+    // this is the only place raising the rail before the firmware starts (the vendor's
+    // gen8_gmu_boot() votes it the same way). The rail here is the mxc.lvl voter. It sits after
+    // spaceEnable() rather than before it so a failure in either step stays attributable.
+    //
+    // Level: 0x38 is index 2, the lowest mxc.lvl corner the command DB reports (MIN_SVS clamps up to
+    // it), and it is the level the GPU's own lowest OPP uses. Nothing votes a fixed 384 here -- 384 is
+    // 0x180, a *value* in that table, and passing a value as cmd.data is the recorded way to break the
+    // GPU's first hw init (-110). m2582-gpu-gx=<index> overrides it; m2582-gpu-gx=0 skips the vote.
+    unsigned gxLevel = 2;
+    if (!PE_parse_boot_argn ("m2582-gpu-gx", &gxLevel, sizeof (gxLevel))) {
+        gxLevel = 2;
+    }
+    if (gxLevel != 0) {
+        if (fMxcLevelAddr == 0) {
+            IOLog ("M2582Gpu: 2: no mxc.lvl address from the command DB; the GX rail stays unvoted "
+                "(the firmware clock HAL may time out)\n");
+        } else if (fMxcLevelCount != 0 && gxLevel >= fMxcLevelCount) {
+            IOLog ("M2582Gpu: 2: -gx=%u is out of range for mxc.lvl (%u corners); not voting\n",
+                gxLevel, fMxcLevelCount);
+        } else if (!rscVote (fMxcLevelAddr, gxLevel, "mxc.lvl")) {
+            IOLog ("M2582Gpu: 2: the mxc.lvl vote was refused; continuing without a GX rail\n");
+        } else {
+            fVotedMxc = true;
+            fMxcVoteCorner = gxLevel;
+            IOLog ("M2582Gpu: 2: mxc.lvl voted at index %u (the GX rail)\n", gxLevel);
+        }
+    } else {
+        IOLog ("M2582Gpu: 2: -gx=0: skipping the GX rail vote (measurement only)\n");
+    }
+
 
     volatile HfiTableHeader *tbl = (volatile HfiTableHeader *) fGmuHfi.virt;
     tbl->version = 0;
