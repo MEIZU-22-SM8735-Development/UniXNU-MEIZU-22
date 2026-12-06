@@ -196,6 +196,8 @@ constexpr uint32_t kGmuDebugBytes     = 0x7000u;
 constexpr uint32_t kGmuNmiPatchAddr   = 0x13694u;
 
 constexpr uint32_t kHfiQueues         = 3;
+// HFI_TABLE_QHDRS in a6xx_hfi.h: 3 default queues plus 14 dispatch slots the firmware fills in.
+constexpr uint32_t kHfiTableQhdrs     = 17;
 constexpr uint32_t kHfiQueueWords     = 1024;
 constexpr uint32_t kHfiMsgBwTable     = 3;
 constexpr uint32_t kHfiMsgStart       = 10;
@@ -208,7 +210,13 @@ constexpr uint32_t kHfiTableGpuPerf   = 1;
 
 constexpr uint32_t kSmmuIdr0          = 0x20;
 constexpr uint32_t kSmmuIdr1          = 0x24;
+constexpr uint32_t kSmmuIdr2          = 0x28;
 constexpr uint32_t kSmmuScr0          = 0x00;
+constexpr uint32_t kSmmuGfsr          = 0x48;
+constexpr uint32_t kSmmuTlbAllNsnH    = 0x68;
+constexpr uint32_t kSmmuTlbAllH       = 0x6c;
+constexpr uint32_t kSmmuTlbGSync      = 0x70;
+constexpr uint32_t kSmmuTlbGStatus    = 0x74;
 constexpr uint32_t kSmmuSmrValid      = 1u << 31;
 constexpr uint32_t kSmmuS2crFault     = 2u << 16;
 constexpr uint32_t kSmmuCbarStage1    = (1u << 16) | (3u << 8) | (0xfu << 12);
@@ -225,7 +233,10 @@ constexpr uint32_t kSmmuCbFsynr0      = 0x68;
 constexpr uint32_t kSmmuCbTlbiasid    = 0x610;
 constexpr uint32_t kSmmuCbTlbsync     = 0x7f0;
 constexpr uint32_t kSmmuCbTlbstatus   = 0x7f4;
-constexpr uint32_t kSmmuSctlrOn       = (1u << 0) | (1u << 1) | (1u << 2) | (1u << 5) | (1u << 12);
+// M | TRE | AFE | CFRE | CFIE | S1_ASIDPNE, the set arm-smmu.c:1723-1731 programs for a stage-1
+// context. CFIE (BIT(6)) is what turns a context fault into an interrupt instead of a silent stall.
+constexpr uint32_t kSmmuSctlrOn       = (1u << 0) | (1u << 1) | (1u << 2) | (1u << 5) |
+                                        (1u << 6) | (1u << 12);
 constexpr uint32_t kSmmuTcr39Bits     = 25u | (1u << 8) | (1u << 10) | (3u << 12) | (1u << 23);
 constexpr uint32_t kSmmuTcr2          = 1u | (1u << 4) | (7u << 15);
 constexpr uint32_t kSmmuMair0         = 0xf404ff44u;
@@ -366,8 +377,10 @@ static int32_t
 smcCall (uint64_t fn, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t *out1)
 {
     uint64_t session = 0;
+    bool resume = false;
+    int busyRetries = 0;
     for (int i = 0; i < 100; ++i) {
-        register uint64_t x0 __asm__("x0") = (i == 0) ? fn : 1ULL;
+        register uint64_t x0 __asm__("x0") = resume ? 1ULL : fn;
         register uint64_t x1 __asm__("x1") = a1;
         register uint64_t x2 __asm__("x2") = a2;
         register uint64_t x3 __asm__("x3") = a3;
@@ -380,12 +393,23 @@ smcCall (uint64_t fn, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64
             :
             : "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
         session = x6;
-        if (x0 != 1ULL) {
-            if (out1) {
-                *out1 = x1;
-            }
-            return (int32_t) x0;
+        if (x0 == 1ULL) {
+            /* Interrupted: the session in x6 continues the call. */
+            resume = true;
+            continue;
         }
+        int32_t ret = (int32_t) x0;
+        /* QCOM_SCM_V2_EBUSY: the secure firmware is not ready yet. qcom_scm-smc.c backs off 30 ms
+         * for up to 20 rounds instead of failing the call. */
+        if (ret == -12 && busyRetries < 20) {
+            ++busyRetries;
+            IODelay (30000);
+            continue;
+        }
+        if (out1) {
+            *out1 = x1;
+        }
+        return ret;
     }
     return -1;
 }
@@ -615,6 +639,8 @@ private:
     GpuBlock fGmuIcache{}, fGmuDummy{}, fGmuLog{}, fGmuHfi{}, fGmuDebug{};
     uint32_t fSmmuPage{0x1000};
     uint32_t fSmmuPages{32};
+    uint32_t fSmmuNumCb{0};
+    uint32_t fSmmuCbBase{0};
     uint32_t fHfiSeq{0};
     bool fGmuSpaceOn{false};
     bool fGmuRuns{false};
@@ -2014,7 +2040,7 @@ M2582Gpu::spaceFaulted (void) const
     if (fGmuSmmu.base == nullptr) {
         return false;
     }
-    uint32_t ctxOff = (fSmmuPages + kGmuCtx) * fSmmuPage;
+    uint32_t ctxOff = fSmmuCbBase;
     uint32_t fsr = mmioLoad32 (fGmuSmmu.base, ctxOff + kSmmuCbFsr);
     if ((fsr & kSmmuFsrAll) == 0) {
         return false;
@@ -2043,7 +2069,31 @@ M2582Gpu::spaceEnable (void)
         }
     }
     IOLog ("M2582Gpu: 2: space: %u page tables cleaned\n", fPtCount);
-    uint32_t ctxOff = (fSmmuPages + kGmuCtx) * fSmmuPage;
+    // arm-smmu.c:1679-1737 does these before it programs any context: clear the global fault status,
+    // drop the whole TLB, then put sCR0 into a known state (fault reporting on, TLB broadcast and
+    // barrier upgrades off, client access enabled, unmatched streams fault). We used to inherit
+    // whatever XBL left -- scr0 read back 002c0406, correct only by luck -- and never invalidated
+    // the TLB, so a stale translation from the bootloader could survive into the GMU's first fetch.
+    uint32_t gfsr = mmioLoad32 (fGmuSmmu.base, kSmmuGfsr);
+    mmioStore32 (fGmuSmmu.base, kSmmuGfsr, gfsr);
+    mmioStore32 (fGmuSmmu.base, kSmmuTlbAllH, 0);
+    mmioStore32 (fGmuSmmu.base, kSmmuTlbAllNsnH, 0);
+    mmioStore32 (fGmuSmmu.base, kSmmuTlbGSync, 0);
+    for (unsigned i = 0; i < 1000; ++i) {
+        if ((mmioLoad32 (fGmuSmmu.base, kSmmuTlbGStatus) & 1u) == 0) {
+            break;
+        }
+        IODelay (10);
+    }
+    // sCR0: GFRE|GFIE|GCFGFRE|GCFGFIE, VMIDPNE|PTM, USFCFG; clear CLIENTPD|FB|BSU.
+    uint32_t scr0 = mmioLoad32 (fGmuSmmu.base, kSmmuScr0);
+    scr0 |= (1u << 1) | (1u << 2) | (1u << 4) | (1u << 5) |
+            (1u << 10) | (1u << 11) | (1u << 12);
+    scr0 &= ~((1u << 0) | (1u << 13) | (3u << 14));
+    mmioStore32 (fGmuSmmu.base, kSmmuScr0, scr0);
+    __asm__ volatile ("dsb sy" : : : "memory");
+    IOLog ("M2582Gpu: 2: space: gfsr=%08x cleared, sCR0 -> %08x\n", gfsr, scr0);
+    uint32_t ctxOff = fSmmuCbBase;
     uint64_t ttbr0 = fPt[0].phys | ((uint64_t) kGmuCtx << 48);
     uint32_t smr = kSmmuSmrValid | kGmuStream;
 
@@ -2100,7 +2150,7 @@ M2582Gpu::spaceDisable (void)
     if (!fGmuSpaceOn || fGmuSmmu.base == nullptr) {
         return;
     }
-    uint32_t ctxOff = (fSmmuPages + kGmuCtx) * fSmmuPage;
+    uint32_t ctxOff = fSmmuCbBase;
     mmioStore32 (fGmuSmmu.base, 0x800u + 4u * kGmuMatch, 0);
     mmioStore32 (fGmuSmmu.base, 0xc00u + 4u * kGmuMatch, kSmmuS2crFault);
     mmioStore32 (fGmuSmmu.base, ctxOff + kSmmuCbSctlr, 0);
@@ -2231,11 +2281,24 @@ M2582Gpu::phaseGmuBoot (void)
     uint32_t idr0 = mmioLoad32 (fGmuSmmu.base, kSmmuIdr0);
     uint32_t idr1 = mmioLoad32 (fGmuSmmu.base, kSmmuIdr1);
     uint32_t scr0 = mmioLoad32 (fGmuSmmu.base, kSmmuScr0);
-    fSmmuPage = (idr1 & (1u << 8)) ? 0x10000u : 0x1000u;
-    fSmmuPages = idr1 & 0xffu;
-    IOLog ("M2582Gpu: 2: gpu_smmu idr0=%08x idr1=%08x scr0=%08x page=%#x pages=%u\n",
-        idr0, idr1, scr0, fSmmuPage, fSmmuPages);
-    if (fSmmuPages == 0 || fSmmuPage != 0x1000u) {
+    uint32_t idr2 = mmioLoad32 (fGmuSmmu.base, kSmmuIdr2);
+    // IDR1 is not "page count in the low byte": BIT(31) selects the page size shift,
+    // GENMASK(30,28) is NUMPAGENDXB and GENMASK(7,0) is the *context bank count*.
+    // arm-smmu.c:1864-1871 derives numpage = 1 << (NUMPAGENDXB + 1) precisely because
+    // SMMU_CB(n) = (numpage + n) * page_size. With IDR1 = 0x40000016 that means numpage
+    // 32 and CB1 at 0x21000; reading NUMCB (22) instead put every context register write
+    // at 0x17000, inside the reserved half of the global register file.
+    fSmmuPage = (idr1 & (1u << 31)) ? 0x10000u : 0x1000u;
+    fSmmuPages = 1u << (((idr1 >> 28) & 0x7u) + 1u);
+    fSmmuNumCb = idr1 & 0xffu;
+    fSmmuCbBase = (fSmmuPages + kGmuCtx) * fSmmuPage;
+    IOLog ("M2582Gpu: 2: gpu_smmu idr0=%08x idr1=%08x idr2=%08x scr0=%08x page=%#x numpage=%u "
+        "numcb=%u cb%u=%#x ias=%u oas=%u\n",
+        idr0, idr1, idr2, scr0, fSmmuPage, fSmmuPages, fSmmuNumCb, kGmuCtx, fSmmuCbBase,
+        ((idr2 >> 0) & 0xfu) ? (32u + 4u * (((idr2 >> 0) & 0xfu) - 1u)) : 32u,
+        ((idr2 >> 4) & 0xfu) ? (32u + 4u * (((idr2 >> 4) & 0xfu) - 1u)) : 32u);
+    if (fSmmuNumCb <= kGmuCtx || fSmmuPage != 0x1000u ||
+        fSmmuCbBase + fSmmuPage > kGmuSmmuBytes) {
         IOLog ("M2582Gpu: 2: unexpected gpu_smmu geometry; stopping before writing SMMU\n");
         return false;
     }
@@ -2333,9 +2396,14 @@ M2582Gpu::phaseGmuBoot (void)
     if (origInsn == 0x6008u) {
         memcpy (fGmuIcache.virt + patchOff, &nopInsn, 2);
     }
-    IOLog ("M2582Gpu: 2: TCM %u words (wrong=%u), mem %u bytes, fwver=%08x, M3 0x%x %04x -> %04x\n",
-        words, wrong, inMem, gpuReg (kG8GmuCoreFwVer), kGmuNmiPatchAddr, origInsn,
-        origInsn == 0x6008u ? nopInsn : origInsn);
+    // 0x1d3f8 is CM3 DTCM offset 0xff8, i.e. memory, not a status register (a6xx_gmu.c:311-313
+    // reads it only to print a version). The firmware image never writes that word -- its four
+    // data blocks end at 0xff0 -- so a plausible value here is retention from a previous boot with
+    // the same firmware, not evidence that this CM3 is alive. Liveness is CM3_FW_INIT_RESULT.
+    IOLog ("M2582Gpu: 2: TCM %u words (wrong=%u), mem %u bytes, M3 0x%x %04x -> %04x, "
+        "dtcm[0xff8]=%08x (retained, not liveness)\n",
+        words, wrong, inMem, kGmuNmiPatchAddr, origInsn,
+        origInsn == 0x6008u ? nopInsn : origInsn, gpuReg (kG8GmuCoreFwVer));
 
     // The 16 MiB icache block reaches DRAM for the first time here: zeroBlock and the firmware copy
     // only filled cache lines, so this writeback is the first bus traffic to those pages.
@@ -2353,7 +2421,11 @@ M2582Gpu::phaseGmuBoot (void)
 
     volatile HfiTableHeader *tbl = (volatile HfiTableHeader *) fGmuHfi.virt;
     tbl->version = 0;
-    tbl->size = sizeof (HfiTableHeader) + kHfiQueues * sizeof (HfiQueueHeader);
+    // a6xx_hfi.c:1128-1142 sizes the table for 17 header slots (3 default + 14 dispatch) while
+    // declaring only the 3 active ones: the firmware writes the hardware-scheduling dispatch
+    // queues it creates into the spare slots, so a table sized for 3 headers puts those writes
+    // outside the declared region. Only 3 are active either way.
+    tbl->size = sizeof (HfiTableHeader) + kHfiTableQhdrs * sizeof (HfiQueueHeader);
     tbl->qhdr0_offset = sizeof (HfiTableHeader) / 4u;
     tbl->qhdr_size = sizeof (HfiQueueHeader) / 4u;
     tbl->num_queues = kHfiQueues;
@@ -2361,7 +2433,8 @@ M2582Gpu::phaseGmuBoot (void)
     for (unsigned i = 0; i < kHfiQueues; ++i) {
         volatile HfiQueueHeader *h = hfiHeader (i);
         h->iova = kGmuHfiIova + 4096u * (i + 1u);
-        h->type = (10u << 8) | i;
+        // Vendor priorities (a6xx_hfi.c:1145-1161): command 10, response 10, debug 40.
+        h->type = ((i == 2u ? 40u : 10u) << 8) | i;
         h->status = 1;
         h->size = kHfiQueueWords;
         h->msg_size = 0;
@@ -2372,6 +2445,13 @@ M2582Gpu::phaseGmuBoot (void)
         h->tx_request = 0;
         h->read_index = 0;
         h->write_index = 0;
+    }
+    // The remaining header slots belong to the firmware; leave them zero.
+    for (unsigned i = kHfiQueues; i < kHfiTableQhdrs; ++i) {
+        volatile HfiQueueHeader *h = hfiHeader (i);
+        for (unsigned w = 0; w < sizeof (HfiQueueHeader) / 4u; ++w) {
+            ((volatile uint32_t *) h)[w] = 0;
+        }
     }
 
     // Mainline a6xx_gmu.c:1161-1175: GENERAL_11 boot-walk queue in dummy +0x1000/+0x2000.
@@ -2391,8 +2471,12 @@ M2582Gpu::phaseGmuBoot (void)
     uint64_t smcOut = ~0ULL;
     int32_t smcRet = smcCall ((1ULL << 30) | (2ULL << 24) | (0x28ULL << 8) | 1ULL,
         1ULL, (1ULL << 0) | (1ULL << 3), 0, 0, &smcOut);
-    IOLog ("M2582Gpu: 2: SCM gpu_init_regs -> %d (%#llx), sw_fuse=%08x\n",
-        smcRet, (unsigned long long) smcOut, cxMiscReg (kG8CxMiscSwFuse));
+    // qcom_scm_gpu_init_regs() passes res = NULL (qcom_scm.c:2029-2038), so x1 carries nothing;
+    // the fuse it sets is readable from CX_MISC and its low three bits are RAYTRACING|LPAC|FASTBLEND,
+    // which is the only evidence that the call actually landed.
+    uint32_t swFuse = cxMiscReg (kG8CxMiscSwFuse);
+    IOLog ("M2582Gpu: 2: SCM gpu_init_regs -> %d, sw_fuse=%08x (bits0-2=%u)\n",
+        smcRet, swFuse, swFuse & 0x7u);
 
     if (rsccReg (kG8RsccStatus0Drv0) & (1u << 16)) {
         gpuRegWrite (kG8GmuRsccReq, 2u);
