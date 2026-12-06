@@ -117,6 +117,7 @@ constexpr uint32_t kRscV2CmdStatus = 0x3c;
 // CMD_MSGID_LEN (8 bytes) | CMD_MSGID_WRITE | CMD_MSGID_RESP_REQ, as rpmh-rsc.c builds it for a request
 // that wants a completion.
 constexpr uint32_t kRscMsgIdWriteAck = 8u | (1u << 8) | (1u << 16);
+constexpr uint32_t kRscCmdStatusIssued = 1u << 8;
 constexpr uint32_t kRscCmdStatusComplete = 1u << 16;
 // The ACTIVE group's first TCS. rpmh_probe_tcs_config() walks the DT's (type, count) pairs in order and
 // hands out ids to every non-CONTROL group with a non-zero count, so the id depends on pair order. This
@@ -1263,10 +1264,17 @@ M2582Gpu::rscVote (uint32_t address, uint32_t corner, const char *name)
     __asm__ volatile ("dsb sy" : : : "memory");
 
     // A second, not ten milliseconds: rpmh_write() waits ten seconds, and a rail vote is not fast.
-    bool done = false;
-    for (uint32_t i = 0; i < 1000000; i++) {
+    // A stale completion from an earlier transfer on this TCS would read as success, so clear it and
+    // then require the command to be seen issued before it is seen complete.
+    *(volatile uint32_t *) (fRsc.base + tcs + cmdStatus) = 0;
+    __asm__ volatile ("dsb sy" : : : "memory");
+    bool done = false, issued = false;
+    for (uint32_t i = 0; i < 100000; i++) {
         uint32_t cmd = read32 (fRsc, tcs + cmdStatus);
-        if (cmd & kRscCmdStatusComplete) {
+        if (cmd & kRscCmdStatusIssued) {
+            issued = true;
+        }
+        if ((cmd & kRscCmdStatusComplete) && issued) {
             done = true;
             break;
         }
@@ -1307,17 +1315,16 @@ M2582Gpu::requestCxUp (void)
 
     IOLog ("M2582Gpu: CX request: GDSCR was %08x (collapse %u, retain_ff %u)\n", gdscr,
         (gdscr & kGdscCollapse) ? 1u : 0u, (gdscr & kGdscRetainFf) ? 1u : 0u);
-    if (!writeTracked (fGpucc, kCxGdscr, (gdscr | kGdscRetainFf) & ~kGdscCollapse)) {
-        return false;
-    }
-    // The vendor's own wake path allows up to 1250 ms for this domain and gdsc.c deliberately gives up
-    // early because this SoC's status bit "never comes good". So: wait a long time, and on failure leave
-    // the domain requested rather than collapsing it again -- re-collapsing a domain that is still
-    // sequencing is the one sequence this module's header says must not happen.
-    bool up = waitBits (fGpucc, kCxGdscr, kGdscPowerOn, kGdscPowerOn, 1250000);
-    IOLog ("M2582Gpu: CX request: GDSCR now %08x, status %08x -> %s\n", read32 (fGpucc, kCxGdscr),
-        read32 (fGpucc, kCxGdsHwCtrl), up ? "powered" : "still not reporting powered");
-    return up;
+    // Written untracked on purpose: gdsc.c's own enable path leaves this domain requested and does not
+    // wait for it (its status bit "never comes good" here), and a rollback that writes the collapse bit
+    // back would collapse a domain this same run just asked up -- the sequence the header forbids.
+    *(volatile uint32_t *) (fGpucc.base + kCxGdscr) = (gdscr | kGdscRetainFf) & ~kGdscCollapse;
+    __asm__ volatile ("dsb sy" : : : "memory");
+    // A short sample only, for the log. Nobody waits 1250 ms inside the I/O config thread's match.
+    (void) waitBits (fGpucc, kCxGdscr, kGdscPowerOn, kGdscPowerOn, 20000);
+    IOLog ("M2582Gpu: CX request: GDSCR now %08x, status %08x (a short sample; gdsc.c does not wait "
+        "for this domain either)\n", read32 (fGpucc, kCxGdscr), read32 (fGpucc, kCxGdsHwCtrl));
+    return true;
 }
 
 // Give the rail back. The GDSCR is not touched here: requestCxUp() wrote it through writeTracked, so the
@@ -1488,21 +1495,14 @@ M2582Gpu::start (IOService *provider)
                     IOLog ("M2582Gpu: cx.lvl voted at %#x; CX may now be requested\n", fCxVoteLevel);
                 }
             }
-            if (voteGfx != 0 && fMxcLevelCount != 0 && (uint32_t) voteGfx >= fMxcLevelCount) {
-                IOLog ("M2582Gpu: -vote-gfx=%llu is past the %u corners mxc.lvl has; nothing voted\n",
-                    voteGfx, fMxcLevelCount);
-            } else if (voteGfx != 0) {
-                // mxc.lvl, not gfx.lvl: this board's vdd_gx-supply is the mxc voter (meizu-m2582-power.dtsi),
-                // and gfx.lvl has no consumer here at all. The argument keeps its old name so an existing
-                // command line does not silently change meaning, but the log says which resource it hits.
-                if (fMxcLevelAddr == 0) {
-                    IOLog ("M2582Gpu: -vote-gfx requested but the command DB did not report mxc.lvl\n");
-                } else if (!rscVote (fMxcLevelAddr, (uint32_t) voteGfx, "mxc.lvl (the GX supply)")) {
-                    IOLog ("M2582Gpu: the mxc.lvl vote was refused\n");
-                } else {
-                    fVotedMxc = true;
-                    fMxcVoteCorner = (uint32_t) voteGfx;
-                }
+            if (voteGfx != 0) {
+                // Refused, deliberately. This board's GX rail is the mxc.lvl voter, and the board's own
+                // notes say the APPS RSC must not vote Gx/mxc at all: an AP always-on 384 vote on mxc.lvl
+                // is the recorded cause of the GPU's first hw init failing with -110. The GX rail belongs
+                // to the GMU firmware and its voter, not to this module.
+                IOLog ("M2582Gpu: -vote-gfx=%llu refused: mxc.lvl is the GX rail and this board records "
+                    "an AP vote on it breaking the GPU's first hw init (-110); the GMU owns that rail\n",
+                    voteGfx);
             }
             // Only with the rail voted is clearing SW_COLLAPSE a backed request rather than the unqualified
             // write the earlier phase deliberately refused to make.
