@@ -125,6 +125,14 @@ M2582HidStarter::bringUp(void)
         OSSafeReleaseNULL(platform);
         return;
     }
+    // The slots this archive does not override branch to absolute addresses derived from the pinned
+    // kernelcache (original-addresses.S), so they are only valid when the prelinked image carries
+    // that same IOHIDFamily at the same rebased offsets. getClassSize() cannot distinguish the two
+    // -- a stale collection_slide still reports 0xd0 -- so record the metaclass the registry holds.
+    // Do not compare it against a bound symbol here: that would dereference an address this check
+    // exists to distrust, and the address of the bound pointer variable is never the class object.
+    // A build-time check of native_original_branches is the honest place for this.
+    IOLog("m2582-hid: IOHIDDevice metaclass %p size=%u\n", (void *)baseMeta, baseMeta->getClassSize());
 
     void *handle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
     if (!handle) {

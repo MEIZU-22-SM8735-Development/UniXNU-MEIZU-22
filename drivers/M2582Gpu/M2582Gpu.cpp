@@ -244,6 +244,7 @@ struct GpuBlock {
     IOBufferMemoryDescriptor *desc;
     uint8_t *virt;
     uint64_t phys0;
+    bool uncached;
 };
 
 struct GpuPt {
@@ -311,6 +312,29 @@ zeroBlock (void *ptr, uint32_t bytes)
     }
     for (uint32_t i = wordCount << 2; i < bytes; ++i) {
         bytesPtr[i] = 0;
+    }
+}
+
+// Same reason as zeroBlock: a bulk copy into an uncached block is not a plain store loop on this
+// core, so place firmware bytes through volatile 32-bit stores when the destination is uncached.
+// Every block this firmware targets today is cacheable (the large 0x15868-byte ICACHE segment);
+// the uncached DMEM/HFI blocks only ever carry runtime structures that are written word by word.
+static void
+copyBlockBytes (void *dst, const void *src, uint32_t bytes, bool uncached)
+{
+    if (!uncached) {
+        memcpy (dst, src, bytes);
+        return;
+    }
+    volatile uint32_t *words = (volatile uint32_t *) dst;
+    const uint32_t *srcWords = (const uint32_t *) src;
+    uint32_t wordCount = bytes >> 2;
+    for (uint32_t i = 0; i < wordCount; ++i) {
+        words[i] = srcWords[i];
+    }
+    volatile uint8_t *bytesPtr = (volatile uint8_t *) dst;
+    for (uint32_t i = wordCount << 2; i < bytes; ++i) {
+        bytesPtr[i] = ((const uint8_t *) src)[i];
     }
 }
 
@@ -1980,7 +2004,7 @@ M2582Gpu::allocGpuBlock (GpuBlock &blk, uint32_t iova, uint32_t bytes, bool unca
             return false;
         }
     }
-    blk = { iova, aligned, d, v, phys0 };
+    blk = { iova, aligned, d, v, phys0, uncached };
     return true;
 }
 
@@ -2270,7 +2294,8 @@ M2582Gpu::phaseGmuBoot (void)
             for (GpuBlock *target : memBlocks) {
                 if (blk.address >= target->iova &&
                     blk.size <= target->iova + target->size - blk.address) {
-                    memcpy (target->virt + (blk.address - target->iova), data, blk.size);
+                    copyBlockBytes (target->virt + (blk.address - target->iova), data, blk.size,
+                        target->uncached);
                     inMem += blk.size;
                     placed = true;
                     break;
