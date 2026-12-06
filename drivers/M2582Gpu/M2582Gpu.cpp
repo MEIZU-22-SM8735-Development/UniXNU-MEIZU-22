@@ -118,12 +118,17 @@ constexpr uint32_t kRscV2CmdStatus = 0x3c;
 // that wants a completion.
 constexpr uint32_t kRscMsgIdWriteAck = 8u | (1u << 8) | (1u << 16);
 constexpr uint32_t kRscCmdStatusComplete = 1u << 16;
-// From this board's qcom,tcs-config in the vendor's five-type enumeration: WAKE 0-2, MASTER 3-4,
-// SLEEP 5-6, CONTROL none, ACTIVE 7. The probe prints the per-TCS words so a wrong derivation is visible.
-constexpr uint32_t kRscActiveTcs   = 7;
+// The ACTIVE group's first TCS. rpmh_probe_tcs_config() walks the DT's (type, count) pairs in order and
+// hands out ids to every non-CONTROL group with a non-zero count, so the id depends on pair order. This
+// board's rsc node (tuna.dtsi) is <ACTIVE_TCS 3> <SLEEP_TCS 2> <WAKE_TCS 2> <CONTROL_TCS 0>, so ACTIVE
+// is 0..2. The probe prints every TCS's words, and the vote refuses if the id it would use is past the
+// count the controller reports, so a wrong ordering shows up as a refusal rather than a stray write.
+constexpr uint32_t kRscActiveTcs   = 0;
+// DRV_PRNT_CHLD_CONFIG carries one 6-bit TCS count per DRV; this module talks to drv 2.
+constexpr uint32_t kRscDrvId       = 2;
 constexpr uint32_t kRscAmcEnable   = 1u << 16;
 constexpr uint32_t kRscAmcTrigger  = 1u << 24;
-constexpr uint32_t kRscMaxTcs      = 16;
+constexpr uint32_t kRscMaxTcs      = 8;    // per drv; mainline's MAX_TCS_PER_TYPE bound
 
 constexpr uint32_t kGccBytes    = 0x80000;
 constexpr uint32_t kGpuccBytes  = 0x9800;
@@ -329,6 +334,10 @@ private:
     bool fRestoredValid{false};
     uint32_t fCxLevelAddr{0};
     uint32_t fGfxLevelAddr{0};
+    uint32_t fMxcLevelAddr{0};
+    uint32_t fCxLevelCount{0};
+    bool fVotedMxc{false};
+    uint32_t fMxcVoteCorner{0};
     bool fCxRequested{false};
     bool fVotedCx{false};
     uint32_t fCxVoteLevel{0};
@@ -871,6 +880,10 @@ M2582Gpu::reportCmdDb (void)
                 fCxLevelAddr = address;
             } else if (sameId (name, "gfx.lvl")) {
                 fGfxLevelAddr = address;
+            } else if (sameId (name, "mxc.lvl")) {
+                // The GX domain's supply is this board's vdd_gx-supply, which the device tree wires to the
+                // mxc.lvl voter -- not to gfx.lvl, which has no consumer here.
+                fMxcLevelAddr = address;
             }
             uint32_t offset = read16 (fCmdDb, at + 22);
             uint32_t data = kCmdDbDataOffset + dataOffset + offset;
@@ -882,6 +895,9 @@ M2582Gpu::reportCmdDb (void)
             unsigned levels = length / 2u < kCmdDbMaxLevels ? length / 2u : kCmdDbMaxLevels;
             if (data + 2 * levels > kCmdDbBytes) {
                 levels = (kCmdDbBytes > data) ? (kCmdDbBytes - data) / 2 : 0;
+            }
+            if (sameId (name, "cx.lvl")) {
+                fCxLevelCount = levels;
             }
             IOLog ("M2582Gpu: cmd_db %s addr=%08x levels=%u:", name, address, levels);
             for (unsigned l = 0; l < levels; l++) {
@@ -1098,7 +1114,7 @@ M2582Gpu::reportRsc (void)
     uint32_t status = (major >= 3) ? kRscV3Status : kRscV2Status;
     uint32_t cmdEnable = (major >= 3) ? kRscV3CmdEnable : kRscV2CmdEnable;
     uint32_t config = read32 (fRsc, kRscPrtnChld);
-    uint32_t tcsCount = (config >> kRscNumTcsShift) & 0x3fu;
+    uint32_t tcsCount = (config >> (kRscNumTcsShift * kRscDrvId)) & 0x3fu;
     uint32_t ncpt = (config >> kRscNcptShift) & 0x1fu;
 
     IOLog ("M2582Gpu: rsc id=%08x (v%u.%u) config=%08x tcs=%u cmds_per_tcs=%u\n", id, major, minor,
@@ -1141,12 +1157,13 @@ M2582Gpu::rscActiveTcsIdle (void)
 }
 
 
-// One active-only vote on the APSS RSC (rpmh-rsc.c's sequence, with the layout chosen from the version the
-// probe read). It is only reachable through a boot argument that names the resource and the level, because
-// this block is the one the board's device tree records as stalling and resetting the phone when a vote is
-// refused. Everything it is about to assume is printed before the first write.
+// One active-only vote on the APSS RSC. The value is the CORNER INDEX into the resource's level table, not
+// the level's value: rpmhpd_send_corner() puts the index in cmd.data, and the table is what
+// reportCmdDb() prints with indices. The sequence follows rpmh-rsc.c's __tcs_set_trigger(): clear the
+// trigger, then the mode enable, then raise them in order, each write read back, and never tear down a
+// transfer that has not been seen to finish -- a TCS that is still running is left alone and reported.
 bool
-M2582Gpu::rscVote (uint32_t address, uint32_t value, const char *name)
+M2582Gpu::rscVote (uint32_t address, uint32_t corner, const char *name)
 {
     if (fRsc.base == nullptr) {
         IOLog ("M2582Gpu: vote %s: the RSC window is not mapped\n", name);
@@ -1154,6 +1171,10 @@ M2582Gpu::rscVote (uint32_t address, uint32_t value, const char *name)
     }
     uint32_t id = read32 (fRsc, kRscId);
     uint32_t major = (id >> 16) & 0xffu;
+    if (id == 0xffffffffu || id == 0) {
+        IOLog ("M2582Gpu: vote %s: the RSC reads %08x, which is not a version; refusing\n", name, id);
+        return false;
+    }
     bool v3 = major >= 3;
     uint32_t control = v3 ? kRscV3Control : kRscV2Control;
     uint32_t status = v3 ? kRscV3Status : kRscV2Status;
@@ -1163,44 +1184,54 @@ M2582Gpu::rscVote (uint32_t address, uint32_t value, const char *name)
     uint32_t cmdData = v3 ? kRscV3CmdData : kRscV2CmdData;
     uint32_t cmdStatus = v3 ? kRscV3CmdStatus : kRscV2CmdStatus;
     uint32_t config = read32 (fRsc, kRscPrtnChld);
-    uint32_t tcsCount = (config >> kRscNumTcsShift) & 0x3fu;
+    uint32_t tcsCount = (config >> (kRscNumTcsShift * kRscDrvId)) & 0x3fu;
     uint32_t tcs = kRscTcsOff + kRscTcsStride * kRscActiveTcs;
     uint32_t ctl = read32 (fRsc, tcs + control);
+    uint32_t enabled = read32 (fRsc, tcs + cmdEnable);
 
-    // Refuse rather than compete: a TCS that is already enabled or triggered belongs to a transfer this
-    // module knows nothing about, and the derived id is only a derivation until the probe has been read.
     if (kRscActiveTcs >= tcsCount) {
-        IOLog ("M2582Gpu: vote %s: derived TCS%u but the controller reports only %u TCSes\n", name,
-            kRscActiveTcs, tcsCount);
+        IOLog ("M2582Gpu: vote %s: TCS%u is past the %u TCSes drv%u reports; the pair order is not what "
+            "this module assumed\n", name, kRscActiveTcs, tcsCount, kRscDrvId);
         return false;
     }
-    if (ctl & (kRscAmcEnable | kRscAmcTrigger)) {
-        IOLog ("M2582Gpu: vote %s: TCS%u is busy (control %08x); not competing with it\n", name,
-            kRscActiveTcs, ctl);
+    if ((ctl & (kRscAmcEnable | kRscAmcTrigger)) || enabled != 0) {
+        IOLog ("M2582Gpu: vote %s: TCS%u is still in use (control %08x cmd_enable %08x); not competing\n",
+            name, kRscActiveTcs, ctl, enabled);
         return false;
     }
-    IOLog ("M2582Gpu: vote %s: addr=%08x value=%08x on TCS%u, layout v%u, control=%08x status=%08x "
-        "cmd_enable=%08x\n", name, address, value, kRscActiveTcs, v3 ? 3u : 2u, ctl,
-        read32 (fRsc, tcs + status), read32 (fRsc, tcs + cmdEnable));
+    // Everything the write depends on, before the first store.
+    IOLog ("M2582Gpu: vote %s: addr=%08x corner=%u on TCS%u of %u, layout v%u, base=%llx stride=%#x "
+        "control=%08x status=%08x cmd_enable=%08x\n", name, address, corner, kRscActiveTcs, tcsCount,
+        v3 ? 3u : 2u, (unsigned long long) fRsc.physical, kRscTcsStride, ctl, read32 (fRsc, tcs + status),
+        enabled);
 
-    // Clear the TCS, then program its one command.
-    *(volatile uint32_t *) (fRsc.base + tcs + control) = 0;
+    // Ordered clears with a read-back each, as rpmh-rsc.c requires.
+    *(volatile uint32_t *) (fRsc.base + tcs + control) = ctl & ~kRscAmcTrigger;
+    __asm__ volatile ("dsb sy" : : : "memory");
+    if (read32 (fRsc, tcs + control) & kRscAmcTrigger) {
+        IOLog ("M2582Gpu: vote %s: the trigger will not clear; leaving TCS%u alone\n", name,
+            kRscActiveTcs);
+        return false;
+    }
+    *(volatile uint32_t *) (fRsc.base + tcs + control) = read32 (fRsc, tcs + control) & ~kRscAmcEnable;
+    __asm__ volatile ("dsb sy" : : : "memory");
+
     *(volatile uint32_t *) (fRsc.base + tcs + cmdMsgId) = kRscMsgIdWriteAck;
     *(volatile uint32_t *) (fRsc.base + tcs + cmdAddr) = address;
-    *(volatile uint32_t *) (fRsc.base + tcs + cmdData) = value;
+    *(volatile uint32_t *) (fRsc.base + tcs + cmdData) = corner;
     *(volatile uint32_t *) (fRsc.base + tcs + cmdEnable) = 1u;
     __asm__ volatile ("dsb sy" : : : "memory");
 
-    // Enable the automatic mode, then trigger it: rpmh-rsc.c requires the trigger to be cleared before the
-    // enable bit, which the zero write above did.
     *(volatile uint32_t *) (fRsc.base + tcs + control) = kRscAmcEnable;
     __asm__ volatile ("dsb sy" : : : "memory");
     *(volatile uint32_t *) (fRsc.base + tcs + control) = kRscAmcEnable | kRscAmcTrigger;
     __asm__ volatile ("dsb sy" : : : "memory");
 
+    // A second, not ten milliseconds: rpmh_write() waits ten seconds, and a rail vote is not fast.
     bool done = false;
-    for (uint32_t i = 0; i < 10000; i++) {
-        if (read32 (fRsc, tcs + cmdStatus) & kRscCmdStatusComplete) {
+    for (uint32_t i = 0; i < 1000000; i++) {
+        uint32_t cmd = read32 (fRsc, tcs + cmdStatus);
+        if (cmd & kRscCmdStatusComplete) {
             done = true;
             break;
         }
@@ -1209,11 +1240,23 @@ M2582Gpu::rscVote (uint32_t address, uint32_t value, const char *name)
     uint32_t cmdStatusValue = read32 (fRsc, tcs + cmdStatus);
     uint32_t statusValue = read32 (fRsc, tcs + status);
 
-    // Leave the channel as it was found, success or not.
-    *(volatile uint32_t *) (fRsc.base + tcs + control) = 0;
-    __asm__ volatile ("dsb sy" : : : "memory");
+    if (done) {
+        // Only a finished transfer may be taken down: clear the command, then the trigger and the enable.
+        *(volatile uint32_t *) (fRsc.base + tcs + cmdEnable) = 0;
+        __asm__ volatile ("dsb sy" : : : "memory");
+        *(volatile uint32_t *) (fRsc.base + tcs + control) =
+            read32 (fRsc, tcs + control) & ~kRscAmcTrigger;
+        __asm__ volatile ("dsb sy" : : : "memory");
+        *(volatile uint32_t *) (fRsc.base + tcs + control) =
+            read32 (fRsc, tcs + control) & ~kRscAmcEnable;
+        __asm__ volatile ("dsb sy" : : : "memory");
+    } else {
+        // Do not touch a TCS whose transfer has not been seen to end: clearing its control word under a
+        // running AMC is how the RSC is left wedged.
+        IOLog ("M2582Gpu: vote %s: no completion after 1 s; the TCS is left as it is on purpose\n", name);
+    }
     IOLog ("M2582Gpu: vote %s: %s (cmd_status %08x status %08x control %08x)\n", name,
-        done ? "completed" : "did not report completion", cmdStatusValue, statusValue,
+        done ? "completed" : "did NOT complete", cmdStatusValue, statusValue,
         read32 (fRsc, tcs + control));
     return done;
 }
@@ -1365,6 +1408,18 @@ M2582Gpu::start (IOService *provider)
         cfgAhbBefore, read32 (fGcc, kGccGpuCfgAhbCbcr));
 
     reportGccGpucc ("before");
+    // The command DB has to be read before the vote: it is where cx.lvl's and mxc.lvl's addresses come
+    // from, and an earlier version had the scan after the vote, which made the whole path a no-op.
+    if (cmddb != 0) {
+        if (mapWindow (fCmdDb, "cmd_db", cmddbBase, kCmdDbBytes)) {
+            reportCmdDb ();
+        } else {
+            IOLog ("M2582Gpu: could not map the command DB at %llu; no rail data reported\n",
+                cmddbBase);
+        }
+    } else {
+        IOLog ("M2582Gpu: command DB scan disabled (m2582-gpu-cmddb=0); no rail data reported\n");
+    }
     if (rsc != 0) {
         if (mapWindow (fRsc, "rsc", kRscBase, kRscBytes)) {
             reportRsc ();
@@ -1385,10 +1440,16 @@ M2582Gpu::start (IOService *provider)
                 }
             }
             if (voteGfx != 0) {
-                if (fGfxLevelAddr == 0) {
-                    IOLog ("M2582Gpu: gfx.lvl vote requested but the command DB did not report it\n");
-                } else if (!rscVote (fGfxLevelAddr, (uint32_t) voteGfx, "gfx.lvl")) {
-                    IOLog ("M2582Gpu: the gfx.lvl vote was refused\n");
+                // mxc.lvl, not gfx.lvl: this board's vdd_gx-supply is the mxc voter (meizu-m2582-power.dtsi),
+                // and gfx.lvl has no consumer here at all. The argument keeps its old name so an existing
+                // command line does not silently change meaning, but the log says which resource it hits.
+                if (fMxcLevelAddr == 0) {
+                    IOLog ("M2582Gpu: -vote-gfx requested but the command DB did not report mxc.lvl\n");
+                } else if (!rscVote (fMxcLevelAddr, (uint32_t) voteGfx, "mxc.lvl (the GX supply)")) {
+                    IOLog ("M2582Gpu: the mxc.lvl vote was refused\n");
+                } else {
+                    fVotedMxc = true;
+                    fMxcVoteCorner = (uint32_t) voteGfx;
                 }
             }
             // Only with the rail voted is clearing SW_COLLAPSE a backed request rather than the unqualified
@@ -1402,17 +1463,6 @@ M2582Gpu::start (IOService *provider)
         }
     } else {
         IOLog ("M2582Gpu: RSC probe disabled (m2582-gpu-rsc=0)\n");
-    }
-    if (cmddb == 0) {
-        IOLog ("M2582Gpu: command DB scan disabled (m2582-gpu-cmddb=0); no rail data reported\n");
-    } else {
-        if (mapWindow (fCmdDb, "cmd_db", cmddbBase, kCmdDbBytes)) {
-            reportCmdDb ();
-        } else {
-            // Silence here would read as "the command DB has no rails", which is a different finding.
-            IOLog ("M2582Gpu: could not map the command DB at %llx; no rail data reported\n",
-                cmddbBase);
-        }
     }
 
     // The read-only mode stops here on purpose. It has sampled GCC, GPUCC and the command DB, all of
