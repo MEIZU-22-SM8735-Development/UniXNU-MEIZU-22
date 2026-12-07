@@ -145,6 +145,14 @@ dsc = "Platforms/Meizu/m2582Pkg/m2582.dsc"
 # scripts/install-core-overlay.sh (unixnu only looks for scripts in its own tree).
 preflight = [
   "scripts/build-m2582-dtb.py",
+  # Runs after the edk2 checkout exists and before `patches` below are applied. AsmMacroLib.patch
+  # rewrites the two ASM_FUNC section-name defines, and microsoft/mu_basecore changed exactly those
+  # lines: release/202608 moved from cfb9372 (what the patch expects) to 286aab2a, which wraps them in
+  # `#ifdef __ELF__` and adds PE-style `.text$<name>` variants. The edk2 checkout this build receives is
+  # whatever unixnu resolved, which is not always the commit feeds.toml pins -- CI run 47865708632 lost a
+  # complete kernel build to that. The script puts the header back into the shape the patch was written
+  # against, byte for byte and with the file's own line endings, so the patch applies to either tree.
+  "scripts/preflight-edk2-asmfunclib.py",
 ]
 fd = "Build/m2582Pkg/{target}_CLANGPDB/FV/SILICIUM_UEFI.fd"
 # [placeholder] FD base/size are compiled into BootShim and checked again by bootimg; they must
