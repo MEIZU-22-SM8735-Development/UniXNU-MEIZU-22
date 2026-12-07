@@ -635,22 +635,33 @@ M2582Touch::powerTouchRails (void)
         vddMv = kRailDefaultVddMv;
     }
 
-    // Resolve both addresses before writing anything, and refuse to proceed unless the pair makes sense.
+    // Resolve both addresses before writing anything, and refuse to proceed unless both were found.
     // This is the one place in this module where a bad number is not caught downstream: a corner vote
     // carries a level-table index the AOP can reject, but a VRM vote carries a raw register address, so a
-    // wrong resource means "put 2.7 V on some other rail and enable it". The 8-byte name compare makes a
-    // misparse fail closed, and these checks are the second fence: non-zero, distinct, and the same
-    // RPMh slave family as the one the GPU module already votes on (cx.lvl is 0x00030000).
+    // wrong resource means "put 2.7 V on some other rail and enable it". The 8-byte name compare is what
+    // makes a misparse fail closed -- a shifted or wrong header offset mismatches every name and both
+    // lookups return 0.
+    //
+    // The checks stay deliberately weak, and that is a decision, not laziness: avdd sits on the PMXR2230
+    // and vdd on PM8550VS instance d (meizu-m2582-regulators.dtsi:15,123), i.e. two different PMICs, so
+    // any "same slave" or address-family rule would be a guess about the AOP's encoding -- and a guess
+    // here rejects a correct pair and silently disables the whole feature. What is certain is checked
+    // (both found, distinct, sane range, 4-byte aligned because the two writes are addr+0 and addr+4), and
+    // the pair is printed so the operator can compare it against the command DB.
     const uint32_t avddAddr = cmdDbAddress (db, "ldob22");
     const uint32_t vddAddr = cmdDbAddress (db, "ldod1");
-    if (avddAddr == 0 || vddAddr == 0 || avddAddr == vddAddr ||
-        (avddAddr >> 20) != 0u || (vddAddr >> 20) != 0u ||
-        ((avddAddr ^ vddAddr) >> 16) != 0u || (avddAddr & 0xfu) != 0u || (vddAddr & 0xfu) != 0u) {
-        IOLog ("M2582Touch: cmd_db gave avdd=%08x vdd=%08x, which is not a plausible pair; "
+    if (avddAddr == 0 || vddAddr == 0) {
+        IOLog ("M2582Touch: cmd_db gave avdd=%08x vdd=%08x, so at least one resource is missing; "
             "writing nothing\n", avddAddr, vddAddr);
         return false;
     }
-    IOLog ("M2582Touch: rails are avdd=ldob22@%08x vdd=ldod1@%08x\n", avddAddr, vddAddr);
+    if (avddAddr == vddAddr || (avddAddr & 0x3u) != 0u || (vddAddr & 0x3u) != 0u ||
+        avddAddr > 0x00ffffffu || vddAddr > 0x00ffffffu) {
+        IOLog ("M2582Touch: cmd_db gave avdd=%08x vdd=%08x, which cannot be two RPMh registers; "
+            "writing nothing\n", avddAddr, vddAddr);
+        return false;
+    }
+    IOLog ("M2582Touch: rails resolved: avdd=ldob22@%08x vdd=ldod1@%08x\n", avddAddr, vddAddr);
 
     struct Rail {
         const char *resource;
