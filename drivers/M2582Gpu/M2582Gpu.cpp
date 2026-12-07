@@ -3354,6 +3354,23 @@ M2582Gpu::phaseCpInit (unsigned stopAt)
             "use m2582-gpu=5 to release it\n");
         return true;
     }
+    // Attribution for whatever the release produces. The context bank went live earlier in this phase
+    // (phase 4's spaceEnable), but SQE_INSTR_BASE/AQE_INSTR_BASE_0 are only written a few lines above:
+    // any instruction fetch the SQE or AQE makes in between lands on IOVA 0, which nothing maps on
+    // purpose, so it faults with TF. The first hardware run of level 5 (2026-12-07) sampled FSR only
+    // *after* the release and therefore could not tell that pre-release window apart from a fault the
+    // release itself caused -- it reported cb0_fsr=0x402 far=0 and both readings fit. Sample and clear
+    // here so the post-release sample belongs to the release alone.
+    uint32_t preFsr = mmioLoad32 (fGmuSmmu.base, fGfxCbBase + kSmmuCbFsr);
+    if ((preFsr & kSmmuFsrAll) != 0u) {
+        IOLog ("M2582Gpu: 4: ctx%u had already faulted before the release (fsr=%08x far=%08x): a "
+            "fetch from an instruction base that was still 0; clearing it\n",
+            kGfxCtx, preFsr, mmioLoad32 (fGmuSmmu.base, fGfxCbBase + kSmmuCbFar));
+    } else {
+        IOLog ("M2582Gpu: 4: ctx%u clean before the release\n", kGfxCtx);
+    }
+    mmioStore32 (fGmuSmmu.base, fGfxCbBase + kSmmuCbFsr, kSmmuFsrAll);
+    __asm__ volatile ("dsb sy" : : : "memory");
     IOLog ("M2582Gpu: 4: about to release the SQE (sqe_cntl=%08x oob_g2h=%08x)\n",
         gpuReg (A8XX_CP_SQE_CNTL), gpuReg (kG8GmuG2hIntrInfo));
     gpuRegWrite (A8XX_CP_SQE_CNTL, 1u);
@@ -3381,9 +3398,16 @@ M2582Gpu::phaseCpInit (unsigned stopAt)
         uint32_t gfsynr0 = mmioLoad32 (fGmuSmmu.base, kSmmuGfsynr0);
         uint32_t gfsynr1 = mmioLoad32 (fGmuSmmu.base, kSmmuGfsynr1);
         uint32_t cbfrsynra = mmioLoad32 (fGmuSmmu.base, fSmmuPage + 0x400u + 4u * kGfxCtx);
+        // CBFSYNR0 names the type of the faulting access; SCTLR/TTBR0 prove the context is still
+        // enabled and still points at our tables. Without that readback "no fault" is ambiguous: the
+        // block could also have turned the context off, and a disabled context that stops translating
+        // looks exactly like a context that translates everything.
+        uint32_t cbFsynr0 = mmioLoad32 (fGmuSmmu.base, fGfxCbBase + kSmmuCbFsynr0);
+        uint32_t cbSctlr = mmioLoad32 (fGmuSmmu.base, fGfxCbBase + kSmmuCbSctlr);
+        uint32_t cbTtbr0 = mmioLoad32 (fGmuSmmu.base, fGfxCbBase + kSmmuCbTtbr0);
         IOLog ("M2582Gpu: 4: SQE released, GPU untouched after it: smmu_gfsr=%08x "
-            "gfsynr=%08x/%08x cb%u_fsr=%08x far=%08x frsynra=%08x\n",
-            gfsr, gfsynr0, gfsynr1, kGfxCtx, cbFsr, cbFar, cbfrsynra);
+            "gfsynr=%08x/%08x cb%u_fsr=%08x far=%08x frsynra=%08x fsynr0=%08x sctlr=%08x ttbr0=%08x\n",
+            gfsr, gfsynr0, gfsynr1, kGfxCtx, cbFsr, cbFar, cbfrsynra, cbFsynr0, cbSctlr, cbTtbr0);
         if (gfsr != 0u) {
             // sGFSYNR1[15:0] carries the stream id of an unmatched-stream fault -- that is what
             // arm-smmu.c:495,503-506 prints as the blocked unknown Stream ID, and what XNU's own SMMU
@@ -3401,8 +3425,10 @@ M2582Gpu::phaseCpInit (unsigned stopAt)
             IOLog ("M2582Gpu: 4: context %u faulted (sid=%u iova=%#x): the page tables or the PTE "
                 "attributes are wrong\n", kGfxCtx, cbfrsynra & 0xffffu, cbFar);
         } else {
-            IOLog ("M2582Gpu: 4: no SMMU fault after the release; the SQE is fetching through ctx %u\n",
-                kGfxCtx);
+            // Necessary, not sufficient: an empty ring keeps the CP silent, so a clean sample proves
+            // only that the release did not fault. Levels 6..7 are what prove the SQE advances.
+            IOLog ("M2582Gpu: 4: no SMMU fault after the release; the SQE is fetching through ctx %u "
+                "(level 6 is what proves it advances)\n", kGfxCtx);
         }
         IOLog ("M2582Gpu: 4: stopping after the SQE release (m2582-gpu=5); "
             "use m2582-gpu=6 to hand it the ring\n");
