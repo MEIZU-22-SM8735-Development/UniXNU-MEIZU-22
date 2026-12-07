@@ -39,6 +39,18 @@ LEGACY_LF = (
 )
 
 
+# The tree after the patch has been applied: `.text` instead of `.text.<name>`. A CI run left an edk2
+# checkout in exactly this shape (the reverse apply in the firmware step's finally block did not run, and
+# the checkout is reused), and then `git apply --check` fails because the change is already there. Undoing
+# it is what makes the patch applicable again.
+PATCHED_FUNC = re.compile(
+    rb"#define ASM_FUNC\(Name\)  _ASM_FUNC\(ASM_PFX\(Name\), \.text\)(\r?\n)"
+)
+PATCHED_ALIGN = re.compile(
+    rb"  _ASM_FUNC_ALIGN\(ASM_PFX\(Name\), \.text, Align\)(\r?\n)"
+)
+
+
 def feed_dirs(tree: Path):
     """Every edk2 checkout unixnu may have materialised for this build."""
     out = tree
@@ -55,8 +67,21 @@ def feed_dirs(tree: Path):
 def rewrite(path: Path) -> str:
     """Restore the pre-286aab2a defines, byte for byte, keeping the file's line endings."""
     data = path.read_bytes()
-    if b'#ifdef __ELF__' not in data or b'.text$' not in data:
-        return 'already the shape the patch expects'
+    if b'#ifdef __ELF__' in data and b'.text$' in data:
+        legacy = LEGACY_LF.replace(b'\n', b'\r\n') if b'\r\n' in data else LEGACY_LF
+        new_data, count = MODERN.subn(legacy, data, count=1)
+        if count == 1 and new_data != data:
+            path.write_bytes(new_data)
+            return f'rewritten from the 286aab2a shape ({len(data) - len(new_data)} bytes removed)'
+        return 'modern block found but not rewritten; leaving it alone'
+    # Already patched? Undo it so the patch applies again.
+    new_data, n1 = PATCHED_FUNC.subn(rb"#define ASM_FUNC(Name)  _ASM_FUNC(ASM_PFX(Name), .text. ## Name)\1", data, count=1)
+    new_data, n2 = PATCHED_ALIGN.subn(rb"  _ASM_FUNC_ALIGN(ASM_PFX(Name), .text. ## Name, Align)\1", new_data, count=1)
+    if n1 or n2:
+        path.write_bytes(new_data)
+        return f'was already patched ({n1} func, {n2} align); undone so the patch applies'
+    return 'already the shape the patch expects'
+
     legacy = LEGACY_LF.replace(b'\n', b'\r\n') if b'\r\n' in data else LEGACY_LF
     new, count = MODERN.subn(legacy, data, count=1)
     if count != 1 or new == data:
