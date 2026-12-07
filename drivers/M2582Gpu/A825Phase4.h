@@ -58,6 +58,11 @@ enum {
 #define A8XX_CP_PROTECT_PIPE(i)                     (0x008a0u + (uint32_t)(i))
 #define A8XX_CP_HW_FAULT_STATUS_MASK_PIPE           0x008b4u
 #define A8XX_CP_HW_FAULT_STATUS_PIPE                0x008b3u
+#define A8XX_CP_INTERRUPT_STATUS_PIPE               0x008b7u
+#define A8XX_CP_SQE_STATUS_PIPE                     0x008bbu
+// Not behind the aperture: a8xx_gpu.c:1262-1267 reads these two in its CP_AHB_ERROR handler.
+#define A6XX_CP_RL_ERROR_DETAILS_0                  0x00840u
+#define A6XX_CP_RL_ERROR_DETAILS_1                  0x00841u
 #define A8XX_CP_INTERRUPT_STATUS_MASK_GLOBAL        0x008b6u
 #define A8XX_CP_INTERRUPT_STATUS_MASK_PIPE          0x008b8u
 #define A8XX_CP_PERFCTR_CP_SEL(i)                   (0x008d0u + (uint32_t)(i))

@@ -174,6 +174,24 @@ static void se_init_gpi_mode(struct gpi_spi *s)
     se_wr(s, SE_GSI_EVENT_EN, se_rd(s, SE_GSI_EVENT_EN) | 0xfu);
 
     se_wr(s, SE_SPI_TRANS_CFG, se_rd(s, SE_SPI_TRANS_CFG) & ~GENI_CS_TOGGLE);
+
+    // The chip-select routing, written explicitly instead of inherited from the bootloader.
+    //
+    // Linux's FIFO path writes these three (GeniSpi.c:102-106, 131, 135) and its FIFO fallback comment
+    // says the SPI setup "assumes these registers start at 0" (spi-geni-qcom.c:681-684) -- i.e. they are
+    // not safe to trust as they are. The GPI path (this one) writes none of them, so on this board the
+    // static CS routing is whatever XBL/ABL left behind, and there is no log that would show it.
+    //
+    // That matters because the controller answers every read with 32 zero bits while the GPI ring proves
+    // the transfer really happened (the 0x5a receive canary is overwritten, and the RX ring pointer
+    // advances). A real sample of all-zero means MISO was never driven -- which is what a chip that is
+    // never selected looks like -- so a demux selection that does not route CS to this pad, or an inverted
+    // output on it, is the one failure that matches every observation at once.
+    //
+    // 0 and 0 are the values Linux programs: output 0, no inversion (demo0 active low for CS).
+    se_wr(s, SE_SPI_DEMUX_SEL, 0u);
+    se_wr(s, SE_SPI_DEMUX_OUTPUT_INV, 0u);
+    se_wr(s, SE_SPI_LOOPBACK, 0u);
     mem_barrier(s);
 }
 

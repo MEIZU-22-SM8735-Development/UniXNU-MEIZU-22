@@ -1391,6 +1391,16 @@ M2582Touch::bringUpGpi (uint64_t gpiPhys, uintptr_t seBase, uintptr_t qupBase)
         fGpiSpi.gpii, fGpiSpi.info.protocol, fGpiSpi.info.fw_revision, fGpiSpi.info.qup_hw_version,
         (unsigned long long) slabPhys, fGpiSpi.clk_div, fGpiSpi.clk_src,
         fGpiSpi.last_ch0_state, fGpiSpi.last_ch1_state, fGpiSpi.last_ev_state);
+    // The chip-select routing, read back. These are the one group of SPI registers the GPI path neither
+    // programs nor reports (see se_init_gpi_mode in GpiSpi.c, which now writes demux 0/no-invert and is
+    // fall-through for the read-back below). If a read of this controller comes back as 32 zero bits while
+    // the GPI ring shows the transfer happened, "the chip was never selected" is the explanation that fits,
+    // and this line is what distinguishes it from "the chip is not powered".
+    IOLog ("M2582Touch: se spi routing: demux_sel=%08x output_inv=%08x trans_cfg=%08x word_len=%08x "
+        "dma_mode_en=%08x\n",
+        readSE ((void *) seBase, 0x250u), readSE ((void *) seBase, 0x24cu),
+        readSE ((void *) seBase, 0x25cu), readSE ((void *) seBase, 0x268u),
+        readSE ((void *) seBase, 0x258u));
     return true;
 }
 
@@ -1447,15 +1457,32 @@ M2582Touch::tcmV1ReadFrame (uint8_t *msgBuf, size_t capacity, uint8_t *codeOut, 
     }
 
     uint8_t discard = 0xff;
-    uint8_t *tailDst = (verdict == 0) ? (msgBuf + TCM_MESSAGE_HEADER) : &discard;
-    if (spiTransfer (nullptr, tailDst, tailLen, 0) != 0) {
+    // Read two bytes more than the payload needs, because CS is released between the header and the tail
+    // (keep_cs=0 below): if the SE's FRAGMENTATION never held the line, the chip prefixes the rest of the
+    // message with 0xa5 0x03 -- a "continued read", no length -- and starts again from where it stopped
+    // (the Xiaomi 15 port reads exactly this way, hakios_dada_touch.c "continued read"; its GENI path
+    // requires the prefix and copies from have-2). Without this, that prefix would be taken as the first
+    // two payload bytes: every byte shifts by two, the 0x5a EOM check lands two bytes early and a perfectly
+    // good IDENTIFY reads as a corrupt frame.
+    uint8_t tailBuf[GPI_DMA_BUF_BYTES + 2u];
+    uint8_t *tailDst = (verdict == 0) ? tailBuf : &discard;
+    const size_t tailAsk = (verdict == 0) ? (tailLen + 2u) : tailLen;
+    if (verdict == 0 && (sizeof (tailBuf) < tailAsk)) {
+        return -2;
+    }
+    if (spiTransfer (nullptr, tailDst, tailAsk, 0) != 0) {
         return -1;
     }
     if (verdict != 0) {
         return verdict;
     }
 
+    const bool continued = (tailBuf[0] == TCM_MESSAGE_MARKER && tailBuf[1] == 0x03u);
+    if (continued && fRawDumps < 4u) {
+        IOLog ("M2582Touch: continued read behind a5 03 (code=%02x len=%u)\n", code, length);
+    }
     __builtin_memcpy (msgBuf, hdrRx, sizeof (hdrRx));
+    __builtin_memcpy (msgBuf + TCM_MESSAGE_HEADER, tailBuf + (continued ? 2u : 0u), tailLen);
     bool eomOk = (msgBuf[TCM_MESSAGE_HEADER + length] == TCM_V1_EOM);
     if (codeOut != nullptr) *codeOut = code;
     if (lenOut != nullptr) *lenOut = length;

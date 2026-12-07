@@ -2334,6 +2334,10 @@ M2582Gpu::spaceEnable (void)
         mmioLoad32 (fGmuSmmu.base, kSmmuScr0), mmioLoad32 (fGmuSmmu.base, kSmmuIdr1), fSmmuPage,
         fSmmuPages, kGmuCtx, fSmmuCbBase);
     uint32_t gfsr = mmioLoad32 (fGmuSmmu.base, kSmmuGfsr);
+    // Logged because this clear is the only place a global fault raised while ctx0 was coming up is ever
+    // visible: with the SQE halt now ahead of this function, an unmatched-stream abort (the AQE path,
+    // which CP_SQE_CNTL does not control) lands here and would otherwise be wiped without a trace.
+    IOLog ("M2582Gpu: 4: clearing sGFSR=%08x right after ctx%u went live\n", gfsr, kGfxCtx);
     mmioStore32 (fGmuSmmu.base, kSmmuGfsr, gfsr);
     mmioStore32 (fGmuSmmu.base, kSmmuTlbAllH, 0);
     mmioStore32 (fGmuSmmu.base, kSmmuTlbAllNsnH, 0);
@@ -3156,11 +3160,26 @@ M2582Gpu::rbFlushAndIdle (const char *tag)
         setAperture (A8XX_PIPE_BR);
         uint32_t cpFault = gpuReg (A8XX_CP_HW_FAULT_STATUS_PIPE);
         uint32_t cpProtect = gpuReg (A8XX_CP_PROTECT_STATUS_PIPE);
+        uint32_t cpIntr = gpuReg (A8XX_CP_INTERRUPT_STATUS_PIPE);
+        uint32_t cpSqeState = gpuReg (A8XX_CP_SQE_STATUS_PIPE);
         setAperture (A8XX_PIPE_NONE);
+        // RL error details are not behind the aperture; a8xx_gpu.c:1262-1267 reads them in its
+        // CP_AHB_ERROR handler, which makes them the direct answer to "did the CP's AHB access bounce".
+        uint32_t rlErr0 = gpuReg (A6XX_CP_RL_ERROR_DETAILS_0);
+        uint32_t rlErr1 = gpuReg (A6XX_CP_RL_ERROR_DETAILS_1);
         IOLog ("M2582Gpu: 4: %s timeout wptr=%u wptr_reg=%u rptr=%u shadow=%u rbbm=%08x cp_busy=%u "
-            "int0=%08x cp_hw_fault_br=%08x cp_protect_br=%08x\n",
+            "int0=%08x cp_hw_fault_br=%08x cp_protect_br=%08x cp_intr_br=%08x cp_sqe_br=%08x "
+            "rl_err=%08x/%08x\n",
             tag, fRbWptr, wptrReg, rptr, shadow, status, (status >> 2) & 1u,
-            gpuReg (kG8RbbmInt0Status), cpFault, cpProtect);
+            gpuReg (kG8RbbmInt0Status), cpFault, cpProtect, cpIntr, cpSqeState, rlErr0, rlErr1);
+        // CP_PROTECT_STATUS is a field, not a number: ADDR[17:0] | READ(20) | CP_HALTED(21) |
+        // ACCESS_VIOLATION(22) (mesa a6xx.xml, A8XX variant). CP_HALTED set with ACCESS_VIOLATION is the
+        // hardware's own way of saying "the engine started and then stopped".
+        if (cpProtect != 0u) {
+            IOLog ("M2582Gpu: 4: cp_protect_br: addr=%#x read=%u cp_halted=%u access_violation=%u\n",
+                cpProtect & 0x3ffffu, (cpProtect >> 20) & 1u, (cpProtect >> 21) & 1u,
+                (cpProtect >> 22) & 1u);
+        }
         (void) cbFaulted (kGfxCtx, fGfxCbBase);
         (void) spaceFaulted ();
         gmuLogTail ();
@@ -3194,10 +3213,15 @@ M2582Gpu::phaseCpInit (unsigned stopAt)
     // what lives in that gap: a privileged instruction fetch (FSYNR0 0x00110062: IND=1, PNU=1, WNR=0,
     // PTWF=0) recorded against ctx0 with FAR=0 before the release -- the SQE/AQE fetching from whatever
     // the bootloader had left in their instruction-base registers, which is 0, and IOVA 0 is deliberately
-    // unmapped. Mainline never has this window: its SMMU context is live from probe and a8xx_hw_init()
-    // halts the CP before it programs a single base. So the halt moves here, where the context cannot
-    // translate yet -- an unmatched stream is aborted by the S2CR fault type instead of leaving a fault
-    // latched in a context bank.
+    // unmapped. So the halt moves here, where the context cannot translate yet -- an unmatched stream is
+    // aborted by the S2CR fault type instead of leaving a fault latched in a context bank.
+    //
+    // The reason mainline does not live with this is narrower than "hw_init halts first": a8xx_hw_init()
+    // never writes CP_SQE_CNTL=3 at all (that write exists in a8xx_recover() at a8xx_gpu.c:912-915,
+    // a6xx_recover() and the crash dump). What mainline has instead is a CP that comes out of *reset* into
+    // hw_init, because its resume path powers the GX domain down and up rather than inheriting a core that
+    // someone else already started. That difference is worth keeping in mind: if this board's phase 3 hands
+    // over a CP that is already running, no amount of halt-then-run re-creates a fresh start.
     //
     // Fail-safe gate, unchanged in meaning: the writes below are the ones that can stall the bus, and a
     // stall costs the whole boot (watchdog reset, no output). RBBM_STATUS idle means `(status & ~1) == 0`,
@@ -3232,6 +3256,24 @@ M2582Gpu::phaseCpInit (unsigned stopAt)
         IOLog ("M2582Gpu: 4: halted the SQE before the context bank is enabled (%08x -> %08x); the bases "
             "it had were sqe=%#llx aqe=%#llx\n", before, gpuReg (A8XX_CP_SQE_CNTL),
             (unsigned long long) beforeSqe, (unsigned long long) beforeAqe);
+        // Did the halt actually take? CP_SQE_CNTL cannot answer that (its readback is an echo), but
+        // RBBM_STATUS bit 2 is CP_BUSY, and a halted SQE must stop being busy. Without this check a halt
+        // that did nothing looks exactly like one that worked -- and then "the halt is now ahead of the
+        // window" would be a claim with no evidence behind it.
+        bool cpQuiet = false;
+        for (unsigned i = 0; i < 200u; ++i) {
+            if ((gpuReg (kG8RbbmStatus) & (1u << 2)) == 0u) {
+                cpQuiet = true;
+                break;
+            }
+            IODelay (10);
+        }
+        IOLog ("M2582Gpu: 4: after the halt RBBM_STATUS=%08x cp_busy=%u\n", gpuReg (kG8RbbmStatus),
+            (gpuReg (kG8RbbmStatus) >> 2) & 1u);
+        if (!cpQuiet) {
+            IOLog ("M2582Gpu: 4: the CP is still busy after the halt; the instruction bases below are "
+                "written while it may be fetching, so a fault here is not attributable\n");
+        }
     }
     if (!gfxSpaceEnable ()) {
         return false;
@@ -3447,6 +3489,15 @@ M2582Gpu::phaseCpInit (unsigned stopAt)
         IOLog ("M2582Gpu: 4: ctx%u had already faulted before the release (fsr=%08x fault=%08x "
             "format=%u far=%08x%08x fsynr0=%08x frsynra=%08x gfsr=%08x); clearing it\n", kGfxCtx, preFsr,
             preFsr & kSmmuFsrAll, (preFsr >> 9) & 3u, preFarHi, preFarLo, preFsynr0, preFrsynra, preGfsr);
+        // FSYNR0's own fields, because the whole story rests on them: PLVL[1:0] is the privilege level,
+        // PNU[5]/IND[6] say privileged and instruction, WNR[4] says write, PTWF[10] says the fault was in
+        // the walk rather than on the access (arm-smmu.h:229-235). CFNDX[23:16] is S1CBNDX, the context
+        // bank the SMMU says the fault belongs to -- and it has to be ctx0 here, because that is the only
+        // bank whose FSR we just read. A different value would mean the attribution, not the fetch, is what
+        // needs explaining.
+        IOLog ("M2582Gpu: 4:   fsynr0: plvl=%u wnr=%u pnu=%u ind=%u ptfw=%u s1cbndx=%u\n",
+            preFsynr0 & 3u, (preFsynr0 >> 4) & 1u, (preFsynr0 >> 5) & 1u, (preFsynr0 >> 6) & 1u,
+            (preFsynr0 >> 10) & 1u, (preFsynr0 >> 16) & 0xffu);
     } else {
         IOLog ("M2582Gpu: 4: ctx%u clean before the release (fsr=%08x gfsr=%08x)\n", kGfxCtx, preFsr,
             preGfsr);
