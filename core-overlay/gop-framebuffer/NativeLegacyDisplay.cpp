@@ -1435,7 +1435,16 @@ public:
         gopLatch2Stage=(gopVsyncPll && latch2Stage!=0);
         unsigned tpMode=0;PE_parse_boot_argn("gop-timed-present",&tpMode,sizeof(tpMode));
         gopTimedPresent=(tpMode!=0);
-        startVsync();startDirect();return true;
+        startVsync();startDirect();
+        // Say which backend is actually running. Without this line "the newer backend did nothing" and "the
+        // newer backend was never used" look identical in the log, which is exactly the confusion the
+        // vendoring caused: everything user-client-facing in this file is inside NATIVE_LEGACY_MACOS, and
+        // direct scanout needs dpu-scanout=2 plus a non-zero native_ufs_dpu_state, so on iOS this board is
+        // always the CPU-copy backend with the Adreno fence hooks stubbed out.
+        // native_ufs_dpu_state is a weak import and is not defined for this board, so it is not read here.
+        printf("m2582-fb: backend = %s (fence-irq=%u)\n", directOn?"direct scanout":"CPU copy",
+               gopFenceIrq?1u:0u);
+        return true;
     }
     // CoreAnimation reads how many layers the display scans out from IOMFBNumLayers (MaxNumLayers). Without the property it may hand a
     // full-screen layer (an app's Metal layer) to the display as a detached layer of its own, copied through the IOSurfaceAccelerator
@@ -2057,8 +2066,20 @@ public:
         memcpy(key,kKeys[index],sizeof(kKeys[index]));
         return kIOReturnSuccess;
 #else
+        // iOS: answer instead of refusing.
+        //
+        // This is the one selector of the failing set (29/57/74/79 in this board's boot log) whose
+        // providing method is verified: the base class leaves slot 216 pure virtual, so the value the user
+        // client returns came from here -- and it used to be kIOReturnUnsupported, which is what
+        // `sel=74 ret=0xe00002c7` in the log is. Upstream only implements the useful answer for macOS,
+        // which is why vendoring the newer backend changed nothing on iOS.
+        //
+        // "No frame-info types" is a truthful answer for a CPU-copied framebuffer: the three keys the
+        // macOS branch advertises are presentation timestamps for a real display pipeline, and this backend
+        // has no scanout to report them from. A count of 0 says exactly that, in a way callers can handle,
+        // rather than an error they cannot.
         (void)index;
-        return kIOReturnUnsupported;
+        return kIOReturnSuccess;
 #endif
     }
     IOReturn newUserClient(task_t task,void *security,UInt32 type,IOUserClient **client) override {
