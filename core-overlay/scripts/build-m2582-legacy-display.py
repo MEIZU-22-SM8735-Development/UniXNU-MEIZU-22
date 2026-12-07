@@ -409,6 +409,22 @@ extern "C" uint64_t native_legacy_surface_allocation(OSObject *surface) {
 extern "C" {
 __attribute__((weak, visibility("hidden"))) bool native_adreno_fences(uint32_t *, uint32_t *) { return false; }
 __attribute__((weak, visibility("hidden"))) bool native_adreno_fences_detail(uint32_t *, uint32_t *, uint32_t *) { return false; }
+/*
+ * The four display-watch hooks upstream's NativeLegacyDisplay.cpp imports. It declares them
+ * __attribute__((weak_import)) and guards every call with &symbol, expecting a board without an Adreno
+ * driver to run the CPU-only backend. Weak imports still have to resolve in a static kernel link, and CI
+ * run 47911215228 failed exactly there: the archive built, then the kernel link reported these four as
+ * undefined. Defined here, they answer "no GPU", which is the truth on this board -- surface_fence returns
+ * false so the display copies the frame itself and polls a 200 us timer instead of waiting on a GPU
+ * interrupt. Remove them (not just override them) once an Adreno driver is linked, so upstream's real
+ * implementations are the ones the display finds.
+ */
+struct NativeAdrenoSurfaceFenceInfo;
+__attribute__((weak, visibility("hidden"))) bool native_adreno_surface_fence(
+    uint64_t, uint64_t, uint64_t, NativeAdrenoSurfaceFenceInfo *) { return false; }
+__attribute__((weak, visibility("hidden"))) void native_adreno_register_display_wake(void (*)(void *), void *) {}
+__attribute__((weak, visibility("hidden"))) void native_adreno_arm_display_watch(uint32_t, uint32_t, uint32_t, bool) {}
+__attribute__((weak, visibility("hidden"))) void native_adreno_disarm_display_watch(void) {}
 __attribute__((weak, visibility("hidden"))) int native_gpu_trace_enabled(void) { return 0; }
 __attribute__((weak, visibility("hidden"))) void native_gpu_trace_record(uint32_t, uint32_t, const uint64_t *, uint32_t) {}
 __attribute__((weak, visibility("hidden"))) uint32_t native_ufs_dpu_map(unsigned, const uint64_t *, unsigned) { return 0; }
