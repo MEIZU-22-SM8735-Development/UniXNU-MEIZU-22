@@ -110,10 +110,84 @@ static const uint32_t kTlmmOeBit = 9;
 static const uint32_t kTlmmEgpioPresent = 1u << 11;
 static const uint32_t kTlmmEgpioEnable = 1u << 12;
 static const uint32_t kTlmmSe4Mux = 1u;                     // index of qup1_se4_lX in the pin's funcs
-static const uint32_t kSe4FirstPin = 16;                    // CLK, MOSI, MISO, CS
+static const uint32_t kSe4FirstPin = 16;
 static const uint32_t kSe4Pins = 4;
+// The four pads are not in the order their numbers suggest. meizu-m2582-touch.dtsi:40-66 names them and
+// pinctrl-tuna.c:1863-1870 confirms the function each one carries:
+//   gpio16 = qup1_se4_l0 = MISO, gpio17 = l1 = MOSI, gpio18 = l2 = CLK, gpio19 = l3 = CS.
+// All four mux with value 1 (l0..l3 are index 1 in each of those four function lists, right after gpio),
+// so the mux write does not depend on this order -- the labels in the log do.
+static const char *const kSe4PinNames[kSe4Pins] = { "MISO", "MOSI", "CLK", "CS" };
+// Pull and drive fields, from the PINGROUP macro this board uses (pinctrl-tuna.c:24-30):
+//   .pull_bit = 0 (2 bits), .drv_bit = 6 (3 bits), .mux_bit = 2, .oe_bit = 9, .egpio_enable = 12.
+// A pull of 3 is pull up and 0 is none (pinctrl-msm.c:327-331, decoded the same way at :693), and drive
+// register value N means (N + 1) * 2 mA (pinctrl-msm.c:333-336), so 2 mA is 0.
+static const uint32_t kTlmmPullShift = 0;
+static const uint32_t kTlmmPullMask = 0x3u << kTlmmPullShift;
+static const uint32_t kTlmmPullUp = 3u;
+static const uint32_t kTlmmPullNone = 0u;
+static const uint32_t kTlmmDrvShift = 6;
+static const uint32_t kTlmmDrvMask = 0x7u << kTlmmDrvShift;
+static const uint32_t kTlmmDrv2mA = 0u;
 static const uint32_t kGpioTouchAttn = 176;                 // active-low ATTN (interrupts = <176 IRQ_TYPE_LEVEL_LOW>)
 static const uint32_t kGpioTouchReset = 189;                // active-low RESET (reset-gpios = <&tlmm 189 GPIO_ACTIVE_LOW>)
+
+// Board power for the panel: two RPMh LDOs that nothing in this kernel turns on.
+//
+// A working boot of mainline Linux on this board (2026-12-07) shows where they are and what they carry:
+//   /sys/kernel/debug/regulator/regulator_summary
+//     ldod1    1 1 0 unknown 1712mV     <- vdd,  PM8550VS instance d LDO1 (1.71..1.95 V)
+//     ldob22   1 1 0 unknown 2704mV     <- avdd, PMXR2230 LDO22           (2.70..3.40 V)
+// Both have enable count 1, and drivers/input/touchscreen/synaptics_tcm_spi.c:96-111 is that consumer:
+// syna_spi_power_on() enables avdd, waits 5 ms, then vdd (power down is vdd, 10 ms, avdd). Nothing else
+// guarantees them, the bootloader leaves them off, and this kernel has no PMIC driver at all -- which is
+// the standing explanation for a controller that answers every read with 0x00 and never raises ATTN.
+//
+// The vote encoding is drivers/regulator/qcom-rpmh-regulator.c:63-65,247-248,298:
+//   addr + 0x0 (VRM_VOLTAGE) <- volts in millivolts
+//   addr + 0x4 (ENABLE)      <- 1 to enable
+// and addr is what the AOP command DB carries for that resource name. Sending it is the same TCS write
+// the GPU module already uses for its corner votes; that path is proven on this board (phase 1 votes
+// cx.lvl and mxc.lvl and both complete).
+static const uint64_t kCmdDbBase = 0x81c60000;              // aop_cmd_db_region, no-map
+static const uint32_t kCmdDbBytes = 0x20000;
+static const uint32_t kCmdDbDataOffset = 4 + 4 + 8 * 16 + 4 + 4;
+static const uint32_t kCmdDbMaxEntries = 512;
+static const uint64_t kRscBase = 0x17a20000;                // from the GPU module's dump: id=00030800
+static const uint32_t kRscBytes = 0x4000;
+static const uint32_t kRscTcsOff = 0xd00;
+static const uint32_t kRscTcsStride = 0x2a0;
+static const uint32_t kRscId = 0x00;
+static const uint32_t kRscPrtnChld = 0x0c;
+static const uint32_t kRscNumTcsShift = 6;
+static const uint32_t kRscV3Control = 0x24;
+static const uint32_t kRscV3Status = 0x28;
+static const uint32_t kRscV3CmdEnable = 0x2c;
+static const uint32_t kRscV3CmdMsgId = 0x34;
+static const uint32_t kRscV3CmdAddr = 0x38;
+static const uint32_t kRscV3CmdData = 0x3c;
+static const uint32_t kRscV3CmdStatus = 0x40;
+static const uint32_t kRscV3CmdRespData = 0x44;
+static const uint32_t kRscV2Control = 0x14;
+static const uint32_t kRscV2Status = 0x18;
+static const uint32_t kRscV2CmdEnable = 0x1c;
+static const uint32_t kRscV2CmdMsgId = 0x30;
+static const uint32_t kRscV2CmdAddr = 0x34;
+static const uint32_t kRscV2CmdData = 0x38;
+static const uint32_t kRscV2CmdStatus = 0x3c;
+static const uint32_t kRscV2CmdRespData = 0x40;
+static const uint32_t kRscMsgIdWriteAck = 8u | (1u << 8) | (1u << 16);
+static const uint32_t kRscCmdStatusIssued = 1u << 8;
+static const uint32_t kRscCmdStatusComplete = 1u << 16;
+static const uint32_t kRscActiveTcs = 0;
+static const uint32_t kRscDrvId = 2;
+static const uint32_t kRscAmcEnable = 1u << 16;
+static const uint32_t kRscAmcTrigger = 1u << 24;
+static const uint32_t kRpmhRegVoltage = 0x0;                // RPMH_REGULATOR_REG_VRM_VOLTAGE
+static const uint32_t kRpmhRegEnable = 0x4;                 // RPMH_REGULATOR_REG_ENABLE
+static const uint32_t kRailDefaultVddMv = 1712u;            // ldod1 as a working boot leaves it
+static const uint32_t kRailDefaultAvddMv = 2704u;           // ldob22 as a working boot leaves it
+static const unsigned kRailSettleMs = 5;                    // syna_spi_power_on(): avdd, 5 ms, vdd
 
 static const uint64_t kAppsSmmuBase = 0x15000000ULL;
 static const uint32_t kAppsSmmuBytes = 0x100000u;
@@ -263,6 +337,9 @@ private:
     static void writeQUP (void *context, uint32_t reg, uint32_t value);
     static void delayUS (void *context, unsigned us);
     bool mapWindow (uint64_t physical, uint64_t bytes, OSSharedPtr<IOMemoryMap> &map, uintptr_t *base);
+    bool powerTouchRails (void);
+    uint32_t cmdDbAddress (uintptr_t db, const char *name) const;
+    bool rscWrite (uintptr_t rsc, uint32_t address, uint32_t data, const char *what);
     bool seBringUp (void);
     void probeGpi (uint64_t gpiBase, uintptr_t seBase);
     bool bypassAppsSmmuStream (uint16_t stream, uint64_t dmaPhys, uint64_t dmaBytes, const char *label);
@@ -356,6 +433,201 @@ M2582Touch::mapWindow (uint64_t physical, uint64_t bytes, OSSharedPtr<IOMemoryMa
     }
     *base = (uintptr_t) map->getVirtualAddress ();
     return *base != 0;
+}
+
+// Find one resource in the AOP command DB and return the RPMh address it carries, or 0.
+//
+// Layout, as the GPU module already reads it (its dump on this board prints cx.lvl at 0x00030000):
+// a 4-byte header, the magic db 30 03 0c, then eight 16-byte per-slave descriptors at offset 8, then the
+// entries: 24 bytes each, an 8-byte NUL-padded name, the address at +16 and a length at +20.
+uint32_t
+M2582Touch::cmdDbAddress (uintptr_t db, const char *name) const
+{
+    uint8_t magic[4];
+    for (unsigned i = 0; i < 4; i++) {
+        magic[i] = *(volatile uint8_t *) (db + 4 + i);
+    }
+    if (magic[0] != 0xdb || magic[1] != 0x30 || magic[2] != 0x03 || magic[3] != 0x0c) {
+        IOLog ("M2582Touch: cmd_db has no magic (%02x%02x%02x%02x); cannot look up %s\n",
+            magic[0], magic[1], magic[2], magic[3], name);
+        return 0;
+    }
+    uint8_t key[8] = { 0 };
+    for (unsigned i = 0; i < 8 && name[i] != '\0'; i++) {
+        key[i] = (uint8_t) name[i];
+    }
+    for (unsigned slave = 0; slave < 8; slave++) {
+        uint32_t base = 8 + 16 * slave;
+        uint32_t id = *(volatile uint16_t *) (db + base);
+        uint32_t headerOffset = *(volatile uint16_t *) (db + base + 2);
+        uint32_t count = *(volatile uint16_t *) (db + base + 6);
+        if (id == 0 || count == 0 || count > kCmdDbMaxEntries) {
+            continue;
+        }
+        for (unsigned entry = 0; entry < count; entry++) {
+            uint32_t at = kCmdDbDataOffset + headerOffset + 24 * entry;
+            if (at + 24 > kCmdDbBytes) {
+                break;
+            }
+            bool match = true;
+            for (unsigned i = 0; i < 8 && match; i++) {
+                match = (*(volatile uint8_t *) (db + at + i) == key[i]);
+            }
+            if (!match) {
+                continue;
+            }
+            return *(volatile uint32_t *) (db + at + 16);
+        }
+    }
+    return 0;
+}
+
+// One RPMh command through the RSC's ACTIVE TCS, exactly the sequence rpmh-rsc.c requires and the GPU
+// module already runs for its corner votes: refuse a TCS that is still busy, clear the trigger and the
+// enable with a read-back each, program the command, then pulse enable|trigger and require the command to
+// be seen issued before it is seen complete.
+bool
+M2582Touch::rscWrite (uintptr_t rsc, uint32_t address, uint32_t data, const char *what)
+{
+    const uint32_t id = *(volatile uint32_t *) (rsc + kRscId);
+    const uint32_t major = (id >> 16) & 0xffu;
+    if (id == 0 || id == 0xffffffffu) {
+        IOLog ("M2582Touch: %s: the RSC reads %08x, which is not a version; refusing\n", what, id);
+        return false;
+    }
+    const bool v3 = major >= 3u;
+    const uint32_t control    = v3 ? kRscV3Control    : kRscV2Control;
+    const uint32_t status     = v3 ? kRscV3Status     : kRscV2Status;
+    const uint32_t cmdEnable  = v3 ? kRscV3CmdEnable  : kRscV2CmdEnable;
+    const uint32_t cmdMsgId   = v3 ? kRscV3CmdMsgId   : kRscV2CmdMsgId;
+    const uint32_t cmdAddr    = v3 ? kRscV3CmdAddr    : kRscV2CmdAddr;
+    const uint32_t cmdData    = v3 ? kRscV3CmdData    : kRscV2CmdData;
+    const uint32_t cmdStatus  = v3 ? kRscV3CmdStatus  : kRscV2CmdStatus;
+    const uint32_t cmdResp    = v3 ? kRscV3CmdRespData : kRscV2CmdRespData;
+    const uint32_t config = *(volatile uint32_t *) (rsc + kRscPrtnChld);
+    const uint32_t tcsCount = (config >> (kRscNumTcsShift * kRscDrvId)) & 0x3fu;
+    if (kRscActiveTcs >= tcsCount || tcsCount < 3u) {
+        IOLog ("M2582Touch: %s: TCS%u of %u on drv%u does not match the ACTIVE layout; refusing\n",
+            what, kRscActiveTcs, tcsCount, kRscDrvId);
+        return false;
+    }
+    const uint32_t tcs = kRscTcsOff + kRscTcsStride * kRscActiveTcs;
+    volatile uint32_t *ctl = (volatile uint32_t *) (rsc + tcs + control);
+    volatile uint32_t *stat = (volatile uint32_t *) (rsc + tcs + status);
+    if ((*ctl & (kRscAmcEnable | kRscAmcTrigger)) != 0 ||
+        *(volatile uint32_t *) (rsc + tcs + cmdEnable) != 0) {
+        IOLog ("M2582Touch: %s: TCS%u is still in use (control %08x cmd_enable %08x); not competing\n",
+            what, kRscActiveTcs, *ctl, *(volatile uint32_t *) (rsc + tcs + cmdEnable));
+        return false;
+    }
+    IOLog ("M2582Touch: %s: addr=%08x data=%u on TCS%u of %u, layout v%u control=%08x status=%08x\n",
+        what, address, data, kRscActiveTcs, tcsCount, v3 ? 3u : 2u, *ctl, *stat);
+
+    *ctl = *ctl & ~kRscAmcTrigger;
+    __asm__ volatile ("dsb sy" : : : "memory");
+    if ((*ctl & kRscAmcTrigger) != 0) {
+        IOLog ("M2582Touch: %s: the trigger will not clear; leaving TCS%u alone\n", what, kRscActiveTcs);
+        return false;
+    }
+    *ctl = *ctl & ~kRscAmcEnable;
+    __asm__ volatile ("dsb sy" : : : "memory");
+
+    *(volatile uint32_t *) (rsc + tcs + cmdMsgId) = kRscMsgIdWriteAck;
+    *(volatile uint32_t *) (rsc + tcs + cmdAddr) = address;
+    *(volatile uint32_t *) (rsc + tcs + cmdData) = data;
+    *(volatile uint32_t *) (rsc + tcs + cmdEnable) = 1u;
+    __asm__ volatile ("dsb sy" : : : "memory");
+    *ctl = kRscAmcEnable;
+    __asm__ volatile ("dsb sy" : : : "memory");
+    *ctl = kRscAmcEnable | kRscAmcTrigger;
+    __asm__ volatile ("dsb sy" : : : "memory");
+
+    volatile uint32_t *cmdStat = (volatile uint32_t *) (rsc + tcs + cmdStatus);
+    *cmdStat = 0;
+    __asm__ volatile ("dsb sy" : : : "memory");
+    bool done = false, issued = false;
+    for (uint32_t i = 0; i < 100000u; i++) {
+        const uint32_t cmd = *cmdStat;
+        if ((cmd & kRscCmdStatusIssued) != 0) {
+            issued = true;
+        }
+        if (issued && (cmd & kRscCmdStatusComplete) != 0) {
+            done = true;
+            break;
+        }
+        IODelay (1);
+    }
+    IOLog ("M2582Touch: %s: %s (cmd_status %08x tcs_status %08x resp %08x)\n", what,
+        done ? "completed" : "did not complete", *cmdStat, *stat,
+        *(volatile uint32_t *) (rsc + tcs + cmdResp));
+    if (done) {
+        *(volatile uint32_t *) (rsc + tcs + cmdEnable) = 0;
+        __asm__ volatile ("dsb sy" : : : "memory");
+        *ctl = *ctl & ~kRscAmcTrigger;
+        __asm__ volatile ("dsb sy" : : : "memory");
+        *ctl = *ctl & ~kRscAmcEnable;
+        __asm__ volatile ("dsb sy" : : : "memory");
+    }
+    return done;
+}
+
+// avdd, 5 ms, vdd -- the order syna_spi_power_on() uses, and the voltages a working boot leaves them at.
+// Both writes are skipped when the resource is not in the command DB, so a board without these names just
+// logs that and carries on.
+bool
+M2582Touch::powerTouchRails (void)
+{
+    OSSharedPtr<IOMemoryMap> dbMap, rscMap;
+    uintptr_t db = 0, rsc = 0;
+    if (!mapWindow (kCmdDbBase, kCmdDbBytes, dbMap, &db)) {
+        IOLog ("M2582Touch: cannot map the command DB; the rails stay as they are\n");
+        return false;
+    }
+    if (!mapWindow (kRscBase, kRscBytes, rscMap, &rsc)) {
+        IOLog ("M2582Touch: cannot map the RSC; the rails stay as they are\n");
+        return false;
+    }
+    uint32_t avddMv = kRailDefaultAvddMv, vddMv = kRailDefaultVddMv;
+    (void) PE_parse_boot_argn ("m2582-touch-avdd-mv", &avddMv, sizeof (avddMv));
+    (void) PE_parse_boot_argn ("m2582-touch-vdd-mv", &vddMv, sizeof (vddMv));
+    if (avddMv < 2700u || avddMv > 3400u) {
+        IOLog ("M2582Touch: avdd %u mV is outside 2700..3400; using %u\n", avddMv, kRailDefaultAvddMv);
+        avddMv = kRailDefaultAvddMv;
+    }
+    if (vddMv < 1710u || vddMv > 1950u) {
+        IOLog ("M2582Touch: vdd %u mV is outside 1710..1950; using %u\n", vddMv, kRailDefaultVddMv);
+        vddMv = kRailDefaultVddMv;
+    }
+
+    struct Rail {
+        const char *resource;
+        const char *label;
+        uint32_t    millivolts;
+    };
+    const Rail rails[2] = {
+        { "ldob22", "avdd (ldob22)", avddMv },
+        { "ldod1",  "vdd (ldod1)",   vddMv  },
+    };
+    bool all = true;
+    for (unsigned i = 0; i < 2; i++) {
+        const uint32_t addr = cmdDbAddress (db, rails[i].resource);
+        if (addr == 0) {
+            IOLog ("M2582Touch: %s: %s is not in the command DB; left alone\n", rails[i].label,
+                rails[i].resource);
+            all = false;
+            continue;
+        }
+        const bool volt = rscWrite (rsc, addr + kRpmhRegVoltage, rails[i].millivolts, rails[i].label);
+        const bool on   = rscWrite (rsc, addr + kRpmhRegEnable, 1u, rails[i].label);
+        if (!volt || !on) {
+            all = false;
+        }
+        // avdd settles before vdd comes up; the last rail still gets the same quiet time before the reset.
+        IOSleep (kRailSettleMs);
+    }
+    IOLog ("M2582Touch: rails %s (avdd %u mV, vdd %u mV)\n", all ? "voted on" : "incomplete",
+        avddMv, vddMv);
+    return all;
 }
 
 // Light SE4 and mux its four pins, then verify the clock from gcc's halt bit. Everything here is a
@@ -472,8 +744,38 @@ M2582Touch::seBringUp (void)
             uint32_t before = *ctl;
             *ctl = (before & ~kTlmmMuxMask) | (kTlmmSe4Mux << kTlmmMuxShift);
             __asm__ volatile ("dsb sy" : : : "memory");
-            IOLog ("M2582Touch: gpio%u ctl %08x -> %08x (mux %u)\n", pin, before, *ctl,
+            IOLog ("M2582Touch: gpio%u(%s) ctl %08x -> %08x (mux %u)\n", pin,
+                kSe4PinNames[pin - kSe4FirstPin], before, *ctl,
                 (unsigned) ((*ctl & kTlmmMuxMask) >> kTlmmMuxShift));
+        }
+        // ATTN and RESET configured the way a working boot has them. Linux's debugfs/gpio prints
+        //   gpio176 : in  high func0 2mA pull up
+        //   gpio189 : out high func0 2mA no pull
+        // and the cold-boot word here is 00000801, whose pull field (bits [1:0]) is 1 = pull down. Until
+        // this runs ATTN is therefore pulled down and its in-bit says nothing at all about the controller:
+        // it reads 0 whether the part is alive or not. With the pull-up in place the bit becomes evidence.
+        {
+            volatile uint32_t *attn = (volatile uint32_t *) (tlmm + kTlmmRegBase +
+                kTlmmCtlStride * kGpioTouchAttn);
+            uint32_t before = attn[0];
+            uint32_t want = (before & ~(kTlmmMuxMask | kTlmmPullMask | kTlmmDrvMask |
+                (1u << kTlmmOeBit)));
+            want |= (0u << kTlmmMuxShift) | (kTlmmPullUp << kTlmmPullShift) |
+                (kTlmmDrv2mA << kTlmmDrvShift);
+            attn[0] = want;
+            __asm__ volatile ("dsb sy" : : : "memory");
+            IOLog ("M2582Touch: gpio%u(ATTN) ctl %08x -> %08x (func 0, pull up, 2 mA, input); in=%u\n",
+                kGpioTouchAttn, before, attn[0], attn[1] & 1u);
+        }
+        {
+            volatile uint32_t *rst = (volatile uint32_t *) (tlmm + kTlmmRegBase +
+                kTlmmCtlStride * kGpioTouchReset);
+            uint32_t before = rst[0];
+            rst[0] = (before & ~(kTlmmPullMask | kTlmmDrvMask)) |
+                (kTlmmPullNone << kTlmmPullShift) | (kTlmmDrv2mA << kTlmmDrvShift);
+            __asm__ volatile ("dsb sy" : : : "memory");
+            IOLog ("M2582Touch: gpio%u(RESET) pull none, 2 mA (ctl %08x -> %08x)\n",
+                kGpioTouchReset, before, rst[0]);
         }
         const uint32_t touchPins[2] = { kGpioTouchAttn, kGpioTouchReset };
         for (unsigned i = 0; i < 2; i++) {
@@ -639,6 +941,17 @@ M2582Touch::start (IOService *provider)
 
     // Light SE4's clock and mux its pins before anything reads the GENI window. m2582-touch-force=1
     // continues even if the halt bit stays set, for a boot where that bit is the thing being doubted.
+    //
+    // Power comes first, and separately, because it is the one thing here that is not a QUP register: the
+    // panel's two rails are the LDOs a working Linux boot enables at probe, and without them the rest of
+    // this bring-up measures a part that is simply off. Off by default -- a rail vote changes board power
+    // state, so it is opt-in and attributable.
+    unsigned touchPower = 0;
+    if (PE_parse_boot_argn ("m2582-touch-power", &touchPower, sizeof (touchPower)) && touchPower == 1) {
+        if (!powerTouchRails ()) {
+            IOLog ("M2582Touch: the rails are not confirmed on; the rest of the bring-up runs anyway\n");
+        }
+    }
     unsigned touchForce = 0;
     (void) PE_parse_boot_argn ("m2582-touch-force", &touchForce, sizeof (touchForce));
     if (!seBringUp ()) {
