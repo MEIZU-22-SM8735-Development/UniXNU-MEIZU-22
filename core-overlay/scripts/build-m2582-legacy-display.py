@@ -147,6 +147,35 @@ def main():
 
     OUT.mkdir(parents=True, exist_ok=True)
     abi = json.loads(abi_path.read_text())
+
+    # The core vendors an old GopFramebuffer; this board carries a newer one.
+    #
+    # Upstream's NativeLegacyDisplay.cpp is 2315 lines against the core copy's 1244, and the difference is
+    # exactly what this board is missing: its comments name the symptom we see on hardware -- "the user
+    # client's wait (selector 6) answers kIOReturnBusy forever and the compositor never presents" -- which is
+    # the family of selectors (29/57/74/79) that answer kIOReturnUnsupported in our boot log. Both trees
+    # derive from Apple's class rather than replacing it, and their OriginalMobileFramebufferABI.h has the
+    # same 94 virtuals in the same order as the core's (checked with diff), so the vtable layout the slot
+    # check below verifies is unchanged and the existing fixture still applies.
+    #
+    # The files are copied over the tree's copies before compiling; the slot verification that follows is
+    # what proves the copy is still the same ABI.
+    vendored = device / 'core-overlay/gop-framebuffer'
+    if vendored.is_dir():
+        target = tree / 'drivers/GopFramebuffer'
+        copied = []
+        for entry in sorted(vendored.iterdir()):
+            if entry.suffix not in ('.cpp', '.h'):
+                continue
+            destination = target / entry.name
+            if destination.is_file() and destination.read_bytes() == entry.read_bytes():
+                continue
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(entry, destination)
+            copied.append(entry.name)
+        if copied:
+            print(f'm2582 legacy display: vendored {len(copied)} file(s) over the core copy: '
+                  + ', '.join(copied), flush=True)
     base_slots = abi.get('base_slots', 168)
     slide = int(abi['collection_slide'], 16)
     slots = [(int(t, 16), int(d, 16)) for t, d in abi['slots']]
