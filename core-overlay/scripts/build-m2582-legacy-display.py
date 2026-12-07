@@ -160,22 +160,47 @@ def main():
     #
     # The files are copied over the tree's copies before compiling; the slot verification that follows is
     # what proves the copy is still the same ABI.
-    vendored = device / 'core-overlay/gop-framebuffer'
-    if vendored.is_dir():
-        target = tree / 'drivers/GopFramebuffer'
-        copied = []
-        for entry in sorted(vendored.iterdir()):
-            if entry.suffix not in ('.cpp', '.h'):
-                continue
-            destination = target / entry.name
-            if destination.is_file() and destination.read_bytes() == entry.read_bytes():
-                continue
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(entry, destination)
-            copied.append(entry.name)
-        if copied:
-            print(f'm2582 legacy display: vendored {len(copied)} file(s) over the core copy: '
-                  + ', '.join(copied), flush=True)
+    # Fail closed. Compiling the core's older copy is the one failure mode that looks like success: the
+    # slot verification passes for it too, so a missing overlay would produce a green build that silently
+    # is not the backend we think we shipped.
+    vendored = (device / 'core-overlay/gop-framebuffer').resolve()
+    if not vendored.is_dir():
+        raise SystemExit(f'm2582 legacy display: no vendored backend at {vendored}; set --device or '
+                         f'UNIXNU_DEVICE, the core copy is not what this board builds')
+    target = tree / 'drivers/GopFramebuffer'
+    provided, copied = set(), []
+    # No restore pass. `build-xnu-4k-baseline.sh:797` compares sha256(drivers/GopFramebuffer/<name>) with the
+    # digests this recipe records in build-report.json right before it links ("Rebuild the owned Legacy
+    # archive after changing ..."), so the vendored bytes have to stay on disk for the link to be accepted.
+    # Restoring them after the build is therefore not an option -- CI run 47947523263 failed exactly there.
+    # The cost is that this component's checkout carries 13 modified files after a build; `unixnu fetch`
+    # will then not move it to a new pin, so a pin bump needs `git -C drivers/GopFramebuffer checkout .`
+    # (and a submodule update) first. That is what building a vendored copy means here; it is not silent,
+    # because the digest below is printed on every build.
+    for entry in sorted(vendored.iterdir()):
+        if entry.suffix not in ('.cpp', '.h'):
+            continue
+        destination = target / entry.name
+        provided.add(entry.name)
+        if destination.is_file() and destination.read_bytes() == entry.read_bytes():
+            continue
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(entry, destination)
+        copied.append(entry.name)
+    # Deliberately no delete pass and no manifest inside the target. `{tree}/drivers/GopFramebuffer` is a
+    # symbolic link to this component's feed checkout (unixnu/tree.py: `_link` resolves the module path), so
+    # writing or unlinking there would modify the pinned checkout itself -- dirtying it for every other
+    # profile that uses the same feed -- and the delete branch would never even run in CI, where every run
+    # assembles a fresh tree and there is nothing to remember. Nothing stale can leak into the build anyway:
+    # this recipe compiles by name (build-arm-driver.py NativeLegacyDisplay plus an explicit archive list).
+    # The digest below is the audit trail; it is written to this recipe's own output directory.
+    digest = hashlib.sha256(''.join(
+        f'{name}:{hashlib.sha256((vendored / name).read_bytes()).hexdigest()}\n' for name in sorted(provided)
+    ).encode()).hexdigest()
+    (OUT / 'gop-overlay.sha256').write_text(
+        ''.join(f'{hashlib.sha256((vendored / n).read_bytes()).hexdigest()}  {n}\n' for n in sorted(provided)))
+    print(f'm2582 legacy display: vendored backend {digest[:16]} ({len(provided)} file(s), '
+          f'{len(copied)} copied)', flush=True)
     base_slots = abi.get('base_slots', 168)
     slide = int(abi['collection_slide'], 16)
     slots = [(int(t, 16), int(d, 16)) for t, d in abi['slots']]

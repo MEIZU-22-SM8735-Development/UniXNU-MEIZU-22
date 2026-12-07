@@ -886,7 +886,16 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         }
         uint32_t submitted=0,retired=0,detail[3]={0,0,4};
         // Preserve the CPU-only backend when no GPU fence interface is linked.
-        if(!&native_adreno_surface_fence && !&native_adreno_fences_detail && !&native_adreno_fences) {
+        //
+        // Upstream expresses that as "the symbol is absent" and the guarded calls can test it. This board
+        // cannot: the kernel is a static link, so the four Adreno display-watch hooks are *defined* here as
+        // weak "no GPU" stubs (build-m2582-legacy-display.py) and every `&symbol` test is true. Without the
+        // explicit constant below the CPU-only branch would be dead code, a swap would wait for a fence
+        // nothing will ever raise, and the 200 us retry would spin at 5 kHz until the family's 5 s cancel --
+        // one dropped frame every 5 s, never a picture. Flip it to false only when a real Adreno driver
+        // replaces those stubs.
+        constexpr bool kNoGpuFenceHere=true;
+        if(kNoGpuFenceHere || (!&native_adreno_surface_fence && !&native_adreno_fences_detail && !&native_adreno_fences)) {
             *outE1={};
             gpuTraceEvent(GpuTraceDisplayFence,0,traceId(request),0,0,0,0,0,0,0,4);return true;
         }
@@ -1442,8 +1451,8 @@ public:
         // direct scanout needs dpu-scanout=2 plus a non-zero native_ufs_dpu_state, so on iOS this board is
         // always the CPU-copy backend with the Adreno fence hooks stubbed out.
         // native_ufs_dpu_state is a weak import and is not defined for this board, so it is not read here.
-        printf("m2582-fb: backend = %s (fence-irq=%u)\n", directOn?"direct scanout":"CPU copy",
-               gopFenceIrq?1u:0u);
+        IOLog("m2582-fb: backend = %s (fence-irq=%u)\n", directOn?"direct scanout":"CPU copy",
+              gopFenceIrq?1u:0u);
         return true;
     }
     // CoreAnimation reads how many layers the display scans out from IOMFBNumLayers (MaxNumLayers). Without the property it may hand a
