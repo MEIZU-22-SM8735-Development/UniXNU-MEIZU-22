@@ -192,6 +192,13 @@ static const uint32_t kRscAmcEnable = 1u << 16;
 static const uint32_t kRscAmcTrigger = 1u << 24;
 static const uint32_t kRpmhRegVoltage = 0x0;                // RPMH_REGULATOR_REG_VRM_VOLTAGE
 static const uint32_t kRpmhRegEnable = 0x4;                 // RPMH_REGULATOR_REG_ENABLE
+// MOTOR: the third command a working reference sends. The Xiaomi 15 (SM8750, same Synaptics TCM part
+// family on SPI) votes every rail as {voltage, enable, mode=LDO_HPM} in one RPMh transaction
+// (hakios-arm64e-dada, bsd/dev/hakios_dada_touch.c: VRM_MODE=8, VRM_MODE_LDO_HPM=7). Without the mode
+// command the LDO is left in whatever mode it was in, which for a rail that has to source the panel is
+// not the high-power one. Same device-tree range as ours: PMXR2230 LDO22 and PM8550VS-d LDO1.
+static const uint32_t kRpmhRegMode = 0x8;
+static const uint32_t kRpmhLdoHpm = 7u;
 static const uint32_t kRailDefaultVddMv = 1712u;            // ldod1 as a working boot leaves it
 static const uint32_t kRailDefaultAvddMv = 2704u;           // ldob22 as a working boot leaves it
 static const unsigned kRailSettleMs = 5;                    // syna_spi_power_on(): avdd, 5 ms, vdd
@@ -691,8 +698,11 @@ M2582Touch::powerTouchRails (void)
         PE_parse_boot_argn ("m2582-touch-rail-any", &anyRail, sizeof (anyRail)) && anyRail == 1;
     // The waiver drops only the identity check. The cheap structural ones stay in both paths: waiving them
     // too would leave the riskiest route -- an unread board -- as the least checked one.
+    // RPMh regulator resources live in slave family 4 -- the working reference checks exactly this
+    // ((address >> 16) & 0xf) == 4 before voting (hakios_dada_touch.c, ldo_on), and both of our rails
+    // (0x42d00, 0x41e00) satisfy it. Anything outside that family is not an LDO and is not touched.
     if (avddAddr == vddAddr || (avddAddr & 0x3u) != 0u || (vddAddr & 0x3u) != 0u ||
-        avddAddr > 0x00ffffffu || vddAddr > 0x00ffffffu) {
+        ((avddAddr >> 16) & 0xfu) != 4u || ((vddAddr >> 16) & 0xfu) != 4u) {
         IOLog ("M2582Touch: cmd_db gave avdd=%08x vdd=%08x, which cannot be two RPMh registers; "
             "writing nothing\n", avddAddr, vddAddr);
         return false;
@@ -746,6 +756,12 @@ M2582Touch::powerTouchRails (void)
         }
         const bool on = rscWrite (rsc, addr + kRpmhRegEnable, 1u, rails[i].label);
         if (!on) {
+            all = false;
+        }
+        // The mode command the reference sends alongside the enable. A rail that has to source the panel
+        // must be in high-power mode; leaving it in whatever the boot chain left can keep the output weak
+        // enough that the controller never comes up even though both votes above "completed".
+        if (on && !rscWrite (rsc, addr + kRpmhRegMode, kRpmhLdoHpm, rails[i].label)) {
             all = false;
         }
         // avdd settles before vdd comes up; the last rail still gets the same quiet time before the reset.
