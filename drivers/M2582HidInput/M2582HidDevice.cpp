@@ -81,6 +81,37 @@ private:
 
 OSDefineMetaClassAndStructors(M2582HidDevice, IOHIDDevice)
 
+// Fill a report descriptor without writeBytes() when the descriptor will let us.
+//
+// writeBytes() starts with `assert(!(kIOMemoryPreparedReadOnly & _flags))`
+// (IOMemoryDescriptor.cpp:2877), and a report that came from IOHIDFamily can be prepared for input at
+// that moment: IOHIDInterface::handleReport() wraps its own read in report->prepare()/complete()
+// (IOHIDInterface.cpp:639-643) and hands pooled report descriptors back to the device. XNU's own
+// IOHIDDevice::handleReportWithTime() takes the same route for exactly this reason -- cast to
+// IOBufferMemoryDescriptor and use getBytesNoCopy() instead of going through the UPL
+// (IOHIDDevice.cpp:2350-2353).
+//
+// The 2026-12-07 hidchain run panicked there on the first synthetic report:
+//   panic(cpu 0): IOMemoryDescriptor.cpp:2877 Assertion failed: !(kIOMemoryPreparedReadOnly & _flags)
+// so this is not a hypothetical. Returns the number of bytes written, like writeBytes().
+static IOByteCount
+writeReportBytes (IOMemoryDescriptor *report, const void *src, IOByteCount length)
+{
+    IOBufferMemoryDescriptor *bmd = OSDynamicCast (IOBufferMemoryDescriptor, report);
+    if (bmd != nullptr) {
+        void *dst = bmd->getBytesNoCopy ();
+        if (dst != nullptr) {
+            IOByteCount room = bmd->getLength ();
+            if (length > room) {
+                length = room;
+            }
+            __builtin_memcpy (dst, src, (size_t) length);
+            return length;
+        }
+    }
+    return report->writeBytes (0, src, length);
+}
+
 static_assert(sizeof(IOHIDDevice) == 0xd0, "IOHIDDevice ABI size mismatch for 24A446");
 
 uint32_t
@@ -132,8 +163,17 @@ M2582HidDevice::handleStart(IOService *provider)
     }
 
     // Wire sizes include the 1-byte report ID because the descriptor defines two report IDs.
-    fTouchBuf = IOBufferMemoryDescriptor::withCapacity(1 + sizeof(M2582HidTouchReport), kIODirectionOut);
-    fCountBuf = IOBufferMemoryDescriptor::withCapacity(1 + sizeof(M2582HidCountReport), kIODirectionOut);
+    //
+    // Direction is kIODirectionIn, not Out, and that is load-bearing. prepare() derives the UPL flag
+    // from the descriptor's direction (IOMemoryDescriptor.cpp:4459-4475): kIODirectionOut becomes
+    // UPL_COPYOUT_FROM, which sets kIOMemoryPreparedReadOnly for as long as the descriptor stays
+    // prepared (line 4761), and writeBytes() asserts on exactly that flag (line 2877). IOHIDFamily
+    // prepares the report it is handed -- IOHIDInterface::handleReport() wraps its own read in
+    // prepare()/complete() (IOHIDInterface.cpp:639-643) -- so an Out report buffer is read-only to us
+    // from the moment of the first emit. These carry input reports (device -> system), so In is also
+    // the honest direction; with In, uplFlags is 0 and the buffer stays writable.
+    fTouchBuf = IOBufferMemoryDescriptor::withCapacity(1 + sizeof(M2582HidTouchReport), kIODirectionIn);
+    fCountBuf = IOBufferMemoryDescriptor::withCapacity(1 + sizeof(M2582HidCountReport), kIODirectionIn);
     if (!fTouchBuf || !fCountBuf) {
         IOLog("m2582-hid: cannot allocate report buffers\n");
         OSSafeReleaseNULL(fTouchBuf);
@@ -292,14 +332,14 @@ M2582HidDevice::getReport(IOMemoryDescriptor *report, IOHIDReportType reportType
     uint8_t reportId = (uint8_t)(options & 0xff);
     if (reportId == kM2582HidReportIdCount) {
         uint8_t buf[1 + sizeof(M2582HidCountReport)] = { kM2582HidReportIdCount, fLastCount };
-        if (report->writeBytes(0, buf, sizeof(buf)) != sizeof(buf)) {
+        if (writeReportBytes(report, buf, sizeof(buf)) != sizeof(buf)) {
             return kIOReturnUnderrun;
         }
         return kIOReturnSuccess;
     }
     if (reportId == kM2582HidReportIdTouch) {
         uint8_t buf[1 + sizeof(M2582HidTouchReport)] = { kM2582HidReportIdTouch, 0 };
-        if (report->writeBytes(0, buf, sizeof(buf)) != sizeof(buf)) {
+        if (writeReportBytes(report, buf, sizeof(buf)) != sizeof(buf)) {
             return kIOReturnUnderrun;
         }
         return kIOReturnSuccess;
@@ -350,7 +390,13 @@ M2582HidDevice::emitTouchReport(uint8_t contactId, uint8_t tipSwitch, uint16_t x
     payload.y = y;
     wire[0] = kM2582HidReportIdTouch;
     __builtin_memcpy(wire + 1, &payload, sizeof(payload));
-    fTouchBuf->writeBytes(0, wire, sizeof(wire));
+    writeReportBytes(fTouchBuf, wire, sizeof(wire));
+    if (fTouchesEmitted < 8u) {
+        // Bracketing probe: the 2026-12-07 panic landed between "inject 1/3" and the next line, so the
+        // next run has to say whether it was in our fill or inside IOHIDFamily's handleReport.
+        IOLog ("m2582-hid: emit touch id=%u tip=%u (%u,%u) -> IOHIDDevice::handleReport\n",
+            contactId, tipSwitch, x, y);
+    }
     IOReturn rc = super::handleReport(fTouchBuf, kIOHIDReportTypeInput, 0);
     if (++fTouchesEmitted <= 8u || (fTouchesEmitted % 8u) == 0u) {
         setProperty("M2582HidTouches", fTouchesEmitted, 64);
@@ -366,7 +412,7 @@ M2582HidDevice::emitCountReport(uint8_t count)
     uint8_t wire[1 + sizeof(M2582HidCountReport)];
     wire[0] = kM2582HidReportIdCount;
     wire[1] = count;
-    fCountBuf->writeBytes(0, wire, sizeof(wire));
+    writeReportBytes(fCountBuf, wire, sizeof(wire));
     IOReturn rc = super::handleReport(fCountBuf, kIOHIDReportTypeInput, 0);
     if (++fCountEmitted <= 8u || (fCountEmitted % 8u) == 0u) {
         setProperty("M2582HidCounts", fCountEmitted, 64);
