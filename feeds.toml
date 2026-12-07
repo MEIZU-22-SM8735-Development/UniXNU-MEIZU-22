@@ -13,3 +13,31 @@ kind = "soc"
 local = "../UniXNU-SM8735-common"
 # git = "https://github.com/<owner>/UniXNU-SM8735-common.git"
 # commit = "<40 hex>"
+
+# Pin edk2 (microsoft/mu_basecore) here, not upstream, because this board's firmware patch set is
+# written against one specific tree and the `ref` upstream follows is a moving branch.
+#
+# 2026-12-08: a CI run failed at `git apply --check Resources/MuPatches/AsmMacroLib.patch` with
+# "MdePkg/Include/AArch64/AsmMacroLib.h:37 patch does not apply", while the same patch applied cleanly
+# to the pinned commit locally. The cause is upstream drift, not this tree: release/202608 moved from
+# cfb9372 to 286aab2a, and 286aab2a rewrites exactly the lines that patch touches -- it wraps the two
+# ASM_FUNC defines in #ifdef __ELF__ and uses PE-friendly .text$<name> sections otherwise, which is the
+# same defect the patch worked around. Whenever the fetch resolves the branch instead of the commit, the
+# patch set and the tree disagree and the firmware stage fails after a full kernel build.
+#
+# Pinning the commit keeps the firmware patch set and the tree in step. When the patch set is refreshed
+# for a newer mu_basecore, bump this commit in the same change -- and drop AsmMacroLib.patch then, since
+# 286aab2a and later implement it upstream.
+[[source]]
+name = "edk2"
+kind = "refer"
+git = "https://github.com/microsoft/mu_basecore.git"
+ref = "release/202608"
+commit = "cfb93724a06ff86ff5ba971413368a7809ee42a5"
+submodules = [
+  "MdePkg/Library/BaseFdtLib/libfdt",
+  "MdePkg/Library/MipiSysTLib/mipisyst",
+  "BaseTools/Source/C/BrotliCompress/brotli",
+  "MdeModulePkg/Library/BrotliCustomDecompressLib/brotli",
+  "SecurityPkg/DeviceSecurity/SpdmLib/libspdm",
+]
