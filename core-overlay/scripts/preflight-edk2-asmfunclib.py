@@ -19,6 +19,7 @@ Run as: python3 scripts/preflight-edk2-asmfunclib.py
 
 import os
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -90,6 +91,53 @@ def rewrite(path: Path) -> str:
     return f'rewritten to the pre-286aab2a defines ({len(data) - len(new)} bytes removed)'
 
 
+
+def board_patches(device: Path):
+    """The [firmware].patches list, read without requiring tomllib on the build machine."""
+    board = device / 'board.toml'
+    if not board.is_file():
+        return []
+    text = board.read_text()
+    try:
+        import tomllib
+        return list(tomllib.loads(text).get('firmware', {}).get('patches', []))
+    except Exception:
+        block = re.search(r'(?ms)^patches = \[(.*?)^\]', text)
+        return re.findall(r'"([^"]+\.patch)"', block.group(1)) if block else []
+
+
+def undo_if_already_applied(edk2: Path, uefi: Path, patches):
+    """A reused edk2 checkout keeps the patches a previous build applied; undo those.
+
+    The firmware step applies its patches and reverses them in a finally block. When the reverse does not
+    run the edits stay, the checkout is reused, and the next run's `git apply --check` fails with "patch
+    does not apply" on a tree that is *already* patched. CI run 47898043640 got past AsmMacroLib and
+    stopped on Auth-Service exactly this way. For each patch: if the forward check fails but the reverse
+    check succeeds, the tree carries it, so reverse it.
+    """
+    undone = 0
+    for name in patches:
+        patch = uefi / name
+        if not patch.is_file():
+            continue
+        forward = subprocess.run(['git', '-C', str(edk2), 'apply', '--check', str(patch)],
+                                 capture_output=True)
+        if forward.returncode == 0:
+            continue
+        backward = subprocess.run(['git', '-C', str(edk2), 'apply', '--check', '--reverse', str(patch)],
+                                  capture_output=True)
+        if backward.returncode != 0:
+            print(f'preflight-edk2-asmfunclib: {name}: does not apply and is not applied either; left for the build to report')
+            continue
+        done = subprocess.run(['git', '-C', str(edk2), 'apply', '--reverse', str(patch)],
+                              capture_output=True, text=True)
+        if done.returncode == 0:
+            print(f'preflight-edk2-asmfunclib: {name}: already applied, undone')
+            undone += 1
+        else:
+            print(f'preflight-edk2-asmfunclib: {name}: reverse apply failed: {done.stderr.strip()}')
+    return undone
+
 def main() -> int:
     tree = Path.cwd()
     roots = feed_dirs(tree)
@@ -104,6 +152,11 @@ def main() -> int:
         if action.startswith('modern block found but not rewritten'):
             status = 1
     uefi = os.environ.get('UNIXNU_UEFI')
+    device = os.environ.get('UNIXNU_DEVICE')
+    if uefi and device:
+        patches = board_patches(Path(device))
+        for root in roots:
+            undo_if_already_applied(root, Path(uefi), patches)
     if uefi:
         patch = Path(uefi) / 'Resources/MuPatches/AsmMacroLib.patch'
         print(f'preflight-edk2-asmfunclib: patch file {"present" if patch.is_file() else "MISSING"}: {patch}')
