@@ -201,13 +201,33 @@ M2582HidStarter::bringUp(void)
     // whether a driver instance appears for the interface, so wait for one and report the verdict.
     OSDictionary *driverMatch = IOService::serviceMatching("IOHIDEventDriver");
     IOService *driver = driverMatch ? IOService::waitForMatchingService(driverMatch, 3000000000ULL) : nullptr;
-    if (driver != nullptr) {
-        IOLog("m2582-hid: an IOHIDEventDriver instance appeared -> digitizer events will flow\n");
+    // Attach the verdict to *our* interface. Any IOHIDEventDriver instance can satisfy the wait (a keyboard
+    // or a sensor elsewhere in the system would), so the provider chain is what makes the answer mean
+    // something: the driver's provider should be an IOHIDInterface whose own provider is this device.
+    IOService *eventInterface = driver ? driver->getProvider() : nullptr;
+    IOService *eventDevice = eventInterface ? eventInterface->getProvider() : nullptr;
+    const bool ours = driver != nullptr &&
+        ((eventDevice != nullptr && eventDevice == fHidDevice) || eventInterface == fHidDevice);
+    if (ours) {
+        IOLog("m2582-hid: an IOHIDEventDriver attached to THIS interface -> reports reach a digitizer "
+              "driver\n");
         driver->release();
     } else {
-        IOLog("m2582-hid: NO IOHIDEventDriver instance after 3 s: nothing in this image matches a "
-              "Digitizer/TouchScreen IOHIDInterface, so reports reach IOHIDInterface and stop there "
-              "(see docs/FEATURES.md 3.2.a)\n");
+        unsigned fastPath = 0;
+        const bool fastPathSet = PE_parse_boot_argn("m2582-hid-fastpath", &fastPath, sizeof(fastPath)) &&
+            fastPath == 1;
+        if (driver != nullptr) {
+            IOLog("m2582-hid: an IOHIDEventDriver exists but its provider is not this interface "
+                  "(provider=%p); no digitizer driver took our reports (fastpath experiment %s)\n",
+                  (void *) eventInterface, fastPathSet ? "was on" : "was off");
+            driver->release();
+        } else {
+            // Neutral wording on purpose: no match within 3 s means "nothing took this interface", which is
+            // what both a missing personality and a driver that failed its own start look like from here.
+            IOLog("m2582-hid: nothing took our IOHIDInterface within 3 s, so reports stop at IOHIDInterface "
+                  "(fastpath experiment %s; see docs/FEATURES.md 3.2.a)\n",
+                  fastPathSet ? "was on" : "was off");
+        }
     }
     OSSafeReleaseNULL(driverMatch);
     OSSafeReleaseNULL(platform);

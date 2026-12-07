@@ -618,7 +618,8 @@ M2582Touch::start (IOService *provider)
             inject, injectStepMs);
         // Cap the whole sequence: a leave-it-running tap must not outlive the boot's interest in it.
         if ((unsigned long long) inject * injectStepMs * 3ull > 30000ull) {
-            IOLog ("M2582Touch: injection clamped from %u taps to a 30 s total\n", inject);
+            IOLog ("M2582Touch: injection clamped from %u taps to a 30 s total (plus the 2 s defer)\n",
+                inject);
             inject = (unsigned) (30000ull / (3ull * injectStepMs));
             if (inject == 0) {
                 inject = 1;
@@ -1227,6 +1228,9 @@ M2582Touch::stop (IOService *provider)
             // be released either: the running thread may still be using it.
             IOLog ("M2582Touch: poll thread still running at stop; leaving it, its reference and the DMA "
                 "slab alone\n");
+            // The injection thread keeps its own retain and is not joined here: it only writes the global
+            // seqlock, which stays valid for the life of the kernel, and it checks fCancelInject before each
+            // edge. So it may still be asleep for up to one step after this returns.
             fThread = THREAD_NULL;
             IOService::stop (provider);
             return;
