@@ -129,6 +129,7 @@ static const uint32_t kTlmmPullNone = 0u;
 static const uint32_t kTlmmDrvShift = 6;
 static const uint32_t kTlmmDrvMask = 0x7u << kTlmmDrvShift;
 static const uint32_t kTlmmDrv2mA = 0u;
+static const uint32_t kTlmmDrv6mA = 2u;
 static const uint32_t kGpioTouchAttn = 176;                 // active-low ATTN (interrupts = <176 IRQ_TYPE_LEVEL_LOW>)
 static const uint32_t kGpioTouchReset = 189;                // active-low RESET (reset-gpios = <&tlmm 189 GPIO_ACTIVE_LOW>)
 
@@ -194,6 +195,10 @@ static const uint32_t kRpmhRegEnable = 0x4;                 // RPMH_REGULATOR_RE
 static const uint32_t kRailDefaultVddMv = 1712u;            // ldod1 as a working boot leaves it
 static const uint32_t kRailDefaultAvddMv = 2704u;           // ldob22 as a working boot leaves it
 static const unsigned kRailSettleMs = 5;                    // syna_spi_power_on(): avdd, 5 ms, vdd
+// The two addresses this board's command DB actually carries (vendor-ref/cmd_db_dump.txt:41,51).
+static const uint32_t kExpectedAvddAddr = 0x42d00u;         // ldob22, PMXR2230
+static const uint32_t kExpectedVddAddr  = 0x41e00u;         // ldod1,  PM8550VS instance d
+static const unsigned kRailOffMs = 20;                      // Linux's cold start: off, 20 ms, on
 
 static const uint64_t kAppsSmmuBase = 0x15000000ULL;
 static const uint32_t kAppsSmmuBytes = 0x100000u;
@@ -380,7 +385,7 @@ private:
     bool fGccMapped;
     // Set when an RPMh transfer was left armed: every later vote on that TCS would be refused anyway,
     // and a half-powered panel reads exactly like "power was not the problem".
-    bool fRscWedged;
+    bool fRscWedged{false};
     thread_t fThread;
     thread_t fInjectThread;
     unsigned fInjectTaps{0};
@@ -470,7 +475,10 @@ M2582Touch::cmdDbAddress (uintptr_t db, const char *name) const
         uint32_t id = *(volatile uint16_t *) (db + base);
         uint32_t headerOffset = *(volatile uint16_t *) (db + base + 2);
         uint32_t count = *(volatile uint16_t *) (db + base + 6);
-        if (id == 0 || count == 0 || count > kCmdDbMaxEntries) {
+        if (id == 0) {
+            break;              // cmd-db.c:160 stops at the first empty slot, and so do we
+        }
+        if (count == 0 || count > kCmdDbMaxEntries) {
             continue;
         }
         for (unsigned entry = 0; entry < count; entry++) {
@@ -556,14 +564,17 @@ M2582Touch::rscWrite (uintptr_t rsc, uint32_t address, uint32_t data, const char
     *ctl = kRscAmcEnable | kRscAmcTrigger;
     __asm__ volatile ("dsb sy" : : : "memory");
 
-    // Clear the completion status *before* the trigger. Clearing it after the trigger can wipe a
-    // COMPL that the hardware raised while the last register writes were still in flight, which then
-    // waits out the full loop and leaves an armed TCS behind.
+    // Clear the completion status before the trigger (it used to be after, despite this comment).
+    // Clearing it after the trigger can wipe a COMPL the hardware raised while the last register writes
+    // were still in flight, which then waits out the whole loop and leaves an armed TCS behind.
     volatile uint32_t *cmdStat = (volatile uint32_t *) (rsc + tcs + cmdStatus);
     *cmdStat = 0;
     __asm__ volatile ("dsb sy" : : : "memory");
     bool done = false, issued = false;
-    for (uint32_t i = 0; i < 100000u; i++) {
+    // One second, not 100 ms: Linux's RPMh wait is RPMH_TIMEOUT_MS = 10 s (rpmh.c:25) and the AOP is
+    // allowed to be slow. Giving up early does not mean the vote failed -- it may land afterwards -- and
+    // early giving-up sets fRscWedged, which silently drops the *other* rail's votes too.
+    for (uint32_t i = 0; i < 1000000u; i++) {
         const uint32_t cmd = *cmdStat;
         if ((cmd & kRscCmdStatusIssued) != 0) {
             issued = true;
@@ -574,14 +585,24 @@ M2582Touch::rscWrite (uintptr_t rsc, uint32_t address, uint32_t data, const char
         }
         IODelay (1);
     }
+    if (!done) {
+        // Last look: a completion raised between the final poll and here is still a completion.
+        const uint32_t late = *cmdStat;
+        if ((late & kRscCmdStatusComplete) != 0) {
+            done = true;
+        }
+    }
     IOLog ("M2582Touch: %s: %s (cmd_status %08x tcs_status %08x resp %08x)\n", what,
         done ? "completed" : "did not complete", *cmdStat, *stat,
         *(volatile uint32_t *) (rsc + tcs + cmdResp));
     if (done) {
         // A completed transfer raises this driver's IRQ status. Nothing in this kernel handles that GIC
-        // SPI, and the RSC keeps the line asserted until it is cleared (rpmh-rsc.c:463 writes exactly
-        // this), so leaving it set is a level-high interrupt nobody ever acks.
-        *(volatile uint32_t *) (rsc + kRscIrqClear) = 1u << kRscActiveTcs;
+        // SPI, and the RSC keeps the line asserted until it is cleared (rpmh-rsc.c:463). The offset is
+        // against tcs_base, not the driver base: rpmh-rsc.c:974 sets tcs_base = base + qcom,tcs-offset,
+        // and on this board that offset is 0xd00 (tuna.dtsi:1225) -- the same 0xd00 the TCS itself sits
+        // at. Writing base+8 instead lands in the driver page where Linux and UEFI define nothing, which
+        // both misses the ack and pokes an undefined register.
+        *(volatile uint32_t *) (rsc + kRscTcsOff + kRscIrqClear) = 1u << kRscActiveTcs;
         __asm__ volatile ("dsb sy" : : : "memory");
         *(volatile uint32_t *) (rsc + tcs + cmdEnable) = 0;
         __asm__ volatile ("dsb sy" : : : "memory");
@@ -635,19 +656,22 @@ M2582Touch::powerTouchRails (void)
         vddMv = kRailDefaultVddMv;
     }
 
-    // Resolve both addresses before writing anything, and refuse to proceed unless both were found.
-    // This is the one place in this module where a bad number is not caught downstream: a corner vote
-    // carries a level-table index the AOP can reject, but a VRM vote carries a raw register address, so a
-    // wrong resource means "put 2.7 V on some other rail and enable it". The 8-byte name compare is what
-    // makes a misparse fail closed -- a shifted or wrong header offset mismatches every name and both
-    // lookups return 0.
+    // Resolve both addresses before writing anything, and hold them against the values this exact board
+    // is known to carry.
     //
-    // The checks stay deliberately weak, and that is a decision, not laziness: avdd sits on the PMXR2230
-    // and vdd on PM8550VS instance d (meizu-m2582-regulators.dtsi:15,123), i.e. two different PMICs, so
-    // any "same slave" or address-family rule would be a guess about the AOP's encoding -- and a guess
-    // here rejects a correct pair and silently disables the whole feature. What is certain is checked
-    // (both found, distinct, sane range, 4-byte aligned because the two writes are addr+0 and addr+4), and
-    // the pair is printed so the operator can compare it against the command DB.
+    // This is the one place in this module where a bad number is not caught downstream, and the only
+    // failure here that cannot be undone: a corner vote carries a level-table index the AOP can reject,
+    // but a VRM vote carries a raw register address, so a wrong resource means "put 2.7 V on some other
+    // rail and enable it" -- overvolting a 0.9 V DDR/UFS/core rail damages silicon, and reflashing does
+    // not repair it.
+    //
+    // The 8-byte name compare already makes a *uniform* misparse fail closed (a shifted base or header
+    // offset mismatches every name and both lookups return 0), but it cannot tell "the record named
+    // ldob22" from "the address inside that record is right". The expected pair comes from this board's
+    // own command-DB dump (vendor-ref/cmd_db_dump.txt:41 and :51, which is the vendor's
+    // /sys/kernel/debug/cmd-db output): ldob22=0x42d00, ldod1=0x41e00 -- both in the same slave family
+    // (bits 19:16 = 4) as the LDOs around them. m2582-touch-rail-any=1 skips the identity check, for a
+    // board whose dump has not been read.
     const uint32_t avddAddr = cmdDbAddress (db, "ldob22");
     const uint32_t vddAddr = cmdDbAddress (db, "ldod1");
     if (avddAddr == 0 || vddAddr == 0) {
@@ -655,13 +679,18 @@ M2582Touch::powerTouchRails (void)
             "writing nothing\n", avddAddr, vddAddr);
         return false;
     }
-    if (avddAddr == vddAddr || (avddAddr & 0x3u) != 0u || (vddAddr & 0x3u) != 0u ||
-        avddAddr > 0x00ffffffu || vddAddr > 0x00ffffffu) {
-        IOLog ("M2582Touch: cmd_db gave avdd=%08x vdd=%08x, which cannot be two RPMh registers; "
-            "writing nothing\n", avddAddr, vddAddr);
+    unsigned anyRail = 0;
+    const bool identityWaived =
+        PE_parse_boot_argn ("m2582-touch-rail-any", &anyRail, sizeof (anyRail)) && anyRail == 1;
+    if (!identityWaived &&
+        (avddAddr != kExpectedAvddAddr || vddAddr != kExpectedVddAddr)) {
+        IOLog ("M2582Touch: cmd_db gave avdd=%08x vdd=%08x but this board carries %08x/%08x; "
+            "writing nothing (m2582-touch-rail-any=1 overrides)\n", avddAddr, vddAddr,
+            kExpectedAvddAddr, kExpectedVddAddr);
         return false;
     }
-    IOLog ("M2582Touch: rails resolved: avdd=ldob22@%08x vdd=ldod1@%08x\n", avddAddr, vddAddr);
+    IOLog ("M2582Touch: rails resolved: avdd=ldob22@%08x vdd=ldod1@%08x%s\n", avddAddr, vddAddr,
+        identityWaived ? " (identity check waived)" : "");
 
     struct Rail {
         const char *resource;
@@ -669,6 +698,16 @@ M2582Touch::powerTouchRails (void)
         uint32_t    address;
         uint32_t    millivolts;
     };
+    // Cold start first. Linux's own touch driver does on -> 20 ms -> off -> 20 ms -> on
+    // (synaptics_tcm_spi.c:190-207) and records that the controller only ever announced itself after a
+    // real power-up, never after a reset-only cycle. What state these rails were in when XNU took over is
+    // not observable: a hot reboot out of Linux leaves them on, a cold one leaves them off. Forcing the
+    // same shape makes the two cases identical, and both rails have exactly one consumer -- this panel --
+    // so a 20 ms outage costs nothing. Power-down order is the vendor's (vdd, then avdd).
+    (void) rscWrite (rsc, vddAddr + kRpmhRegEnable, 0u, "vdd (ldod1) off");
+    (void) rscWrite (rsc, avddAddr + kRpmhRegEnable, 0u, "avdd (ldob22) off");
+    IOSleep (kRailOffMs);
+
     const Rail rails[2] = {
         { "ldob22", "avdd (ldob22)", avddAddr, avddMv },
         { "ldod1",  "vdd (ldod1)",   vddAddr,  vddMv  },
@@ -814,11 +853,18 @@ M2582Touch::seBringUp (void)
             volatile uint32_t *ctl =
                 (volatile uint32_t *) (tlmm + kTlmmRegBase + kTlmmCtlStride * pin);
             uint32_t before = *ctl;
-            *ctl = (before & ~kTlmmMuxMask) | (kTlmmSe4Mux << kTlmmMuxShift);
+            // mux, and the electrical settings Linux asks for on the same four pads: drive-strength 6,
+            // bias-disable (meizu-m2582-touch.dtsi:40-66). Only the mux used to be written, leaving the
+            // firmware's strength in place; pinctrl-msm turns 6 mA into register 2 ((v + 1) * 2, -Werror
+            // code path in pinctrl-msm.c:333-336) and "no pull" into 0.
+            *ctl = (before & ~(kTlmmMuxMask | kTlmmPullMask | kTlmmDrvMask)) |
+                (kTlmmSe4Mux << kTlmmMuxShift) | (kTlmmPullNone << kTlmmPullShift) |
+                (kTlmmDrv6mA << kTlmmDrvShift);
             __asm__ volatile ("dsb sy" : : : "memory");
-            IOLog ("M2582Touch: gpio%u(%s) ctl %08x -> %08x (mux %u)\n", pin,
+            IOLog ("M2582Touch: gpio%u(%s) ctl %08x -> %08x (mux %u, %u mA, no pull)\n", pin,
                 kSe4PinNames[pin - kSe4FirstPin], before, *ctl,
-                (unsigned) ((*ctl & kTlmmMuxMask) >> kTlmmMuxShift));
+                (unsigned) ((*ctl & kTlmmMuxMask) >> kTlmmMuxShift),
+                (unsigned) (((*ctl & kTlmmDrvMask) >> kTlmmDrvShift) + 1u) * 2u);
         }
         // ATTN and RESET configured the way a working boot has them. Linux's debugfs/gpio prints
         //   gpio176 : in  high func0 2mA pull up
@@ -845,7 +891,12 @@ M2582Touch::seBringUp (void)
             }
             attn[0] = want;
             __asm__ volatile ("dsb sy" : : : "memory");
-            IOLog ("M2582Touch: gpio%u(ATTN) ctl %08x -> %08x (func 0, pull up, 2 mA, input); in=%u\n",
+            // Read the in-bit once here and keep the reading honest: with a pull-up present, a LOW is
+            // strong evidence (something is pulling the line down against it, i.e. the controller is alive
+            // and asserting), while a HIGH is inconclusive -- it is what an idle controller and an absent
+            // one both produce. Do not read "in=1" as "the controller is not there".
+            IOLog ("M2582Touch: gpio%u(ATTN) ctl %08x -> %08x (func 0, pull up, 2 mA, input); in=%u "
+                "(low means the controller is asserting; high proves nothing either way)\n",
                 kGpioTouchAttn, before, attn[0], attn[1] & 1u);
         }
         {
