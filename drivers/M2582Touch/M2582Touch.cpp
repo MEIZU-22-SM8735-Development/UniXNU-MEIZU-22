@@ -146,9 +146,13 @@ static const uint32_t kGpioTouchReset = 189;                // active-low RESET 
 // The vote encoding is drivers/regulator/qcom-rpmh-regulator.c:63-65,247-248,298:
 //   addr + 0x0 (VRM_VOLTAGE) <- volts in millivolts
 //   addr + 0x4 (ENABLE)      <- 1 to enable
-// and addr is what the AOP command DB carries for that resource name. Sending it is the same TCS write
-// the GPU module already uses for its corner votes; that path is proven on this board (phase 1 votes
-// cx.lvl and mxc.lvl and both complete).
+// and addr is what the AOP command DB carries for that resource name, which is "ldo" + the PMIC's letter
+// + the LDO number (qcom-rpmh-regulator.c:56-60,528-543): pmic-id "b" (pmxr2230) LDO22 -> ldob22,
+// pmic-id "d" (pm8550vs-d) LDO1 -> ldod1. The names in the DT are not evidence -- regulator_name is
+// whatever the board author wrote -- but the fact that both regulators registered at all is: without a
+// command-DB address that driver fails with -ENODEV and the rail never appears.
+// Sending the vote is the same TCS write the GPU module already uses for its corner votes, and that path
+// is proven on this board (phase 1 votes cx.lvl and mxc.lvl and both complete).
 static const uint64_t kCmdDbBase = 0x81c60000;              // aop_cmd_db_region, no-map
 static const uint32_t kCmdDbBytes = 0x20000;
 static const uint32_t kCmdDbDataOffset = 4 + 4 + 8 * 16 + 4 + 4;
@@ -159,6 +163,8 @@ static const uint32_t kRscTcsOff = 0xd00;
 static const uint32_t kRscTcsStride = 0x2a0;
 static const uint32_t kRscId = 0x00;
 static const uint32_t kRscPrtnChld = 0x0c;
+// RSC_DRV_IRQ_CLEAR: one bit per TCS, in the driver's own page (rpmh-rsc.c:463 writes BIT(tcs) here).
+static const uint32_t kRscIrqClear = 0x08;
 static const uint32_t kRscNumTcsShift = 6;
 static const uint32_t kRscV3Control = 0x24;
 static const uint32_t kRscV3Status = 0x28;
@@ -372,6 +378,9 @@ private:
     volatile bool fReportEnabled;
     volatile bool fExited;
     bool fGccMapped;
+    // Set when an RPMh transfer was left armed: every later vote on that TCS would be refused anyway,
+    // and a half-powered panel reads exactly like "power was not the problem".
+    bool fRscWedged;
     thread_t fThread;
     thread_t fInjectThread;
     unsigned fInjectTaps{0};
@@ -489,6 +498,11 @@ M2582Touch::cmdDbAddress (uintptr_t db, const char *name) const
 bool
 M2582Touch::rscWrite (uintptr_t rsc, uint32_t address, uint32_t data, const char *what)
 {
+    if (fRscWedged) {
+        IOLog ("M2582Touch: %s: an earlier transfer left TCS%u armed; not voting again\n", what,
+            kRscActiveTcs);
+        return false;
+    }
     const uint32_t id = *(volatile uint32_t *) (rsc + kRscId);
     const uint32_t major = (id >> 16) & 0xffu;
     if (id == 0 || id == 0xffffffffu) {
@@ -542,6 +556,9 @@ M2582Touch::rscWrite (uintptr_t rsc, uint32_t address, uint32_t data, const char
     *ctl = kRscAmcEnable | kRscAmcTrigger;
     __asm__ volatile ("dsb sy" : : : "memory");
 
+    // Clear the completion status *before* the trigger. Clearing it after the trigger can wipe a
+    // COMPL that the hardware raised while the last register writes were still in flight, which then
+    // waits out the full loop and leaves an armed TCS behind.
     volatile uint32_t *cmdStat = (volatile uint32_t *) (rsc + tcs + cmdStatus);
     *cmdStat = 0;
     __asm__ volatile ("dsb sy" : : : "memory");
@@ -561,12 +578,25 @@ M2582Touch::rscWrite (uintptr_t rsc, uint32_t address, uint32_t data, const char
         done ? "completed" : "did not complete", *cmdStat, *stat,
         *(volatile uint32_t *) (rsc + tcs + cmdResp));
     if (done) {
+        // A completed transfer raises this driver's IRQ status. Nothing in this kernel handles that GIC
+        // SPI, and the RSC keeps the line asserted until it is cleared (rpmh-rsc.c:463 writes exactly
+        // this), so leaving it set is a level-high interrupt nobody ever acks.
+        *(volatile uint32_t *) (rsc + kRscIrqClear) = 1u << kRscActiveTcs;
+        __asm__ volatile ("dsb sy" : : : "memory");
         *(volatile uint32_t *) (rsc + tcs + cmdEnable) = 0;
         __asm__ volatile ("dsb sy" : : : "memory");
         *ctl = *ctl & ~kRscAmcTrigger;
         __asm__ volatile ("dsb sy" : : : "memory");
         *ctl = *ctl & ~kRscAmcEnable;
         __asm__ volatile ("dsb sy" : : : "memory");
+    }
+    if (!done) {
+        // The TCS stays armed on purpose -- tearing down a running AMC is how the RSC gets wedged -- but
+        // that also blocks every later vote on it. Record it so no further rail is attempted this boot;
+        // a stale vote is better than a half-powered panel that reads like "power was not the problem".
+        IOLog ("M2582Touch: %s: TCS%u is left armed; no further RPMh votes this boot\n", what,
+            kRscActiveTcs);
+        fRscWedged = true;
     }
     return done;
 }
@@ -587,46 +617,76 @@ M2582Touch::powerTouchRails (void)
         IOLog ("M2582Touch: cannot map the RSC; the rails stay as they are\n");
         return false;
     }
+    // The PMIC5 LDOs step by 8 mV from a fixed base (qcom-rpmh-regulator.c:841-843), so a range check is
+    // not enough: 2705 would be a voltage the part cannot produce and the RSC would answer with a value
+    // that is not what was asked for. The defaults are the two a working boot settles on, which are
+    // themselves steps ((2704 - 1504) / 8 = 150 and (1712 - 320) / 8 = 174).
     uint32_t avddMv = kRailDefaultAvddMv, vddMv = kRailDefaultVddMv;
     (void) PE_parse_boot_argn ("m2582-touch-avdd-mv", &avddMv, sizeof (avddMv));
     (void) PE_parse_boot_argn ("m2582-touch-vdd-mv", &vddMv, sizeof (vddMv));
-    if (avddMv < 2700u || avddMv > 3400u) {
-        IOLog ("M2582Touch: avdd %u mV is outside 2700..3400; using %u\n", avddMv, kRailDefaultAvddMv);
+    if (avddMv < 2704u || avddMv > 3400u || ((avddMv - 2704u) % 8u) != 0u) {
+        IOLog ("M2582Touch: avdd %u mV is not a 8 mV step in 2704..3400; using %u\n", avddMv,
+            kRailDefaultAvddMv);
         avddMv = kRailDefaultAvddMv;
     }
-    if (vddMv < 1710u || vddMv > 1950u) {
-        IOLog ("M2582Touch: vdd %u mV is outside 1710..1950; using %u\n", vddMv, kRailDefaultVddMv);
+    if (vddMv < 1712u || vddMv > 1952u || ((vddMv - 1712u) % 8u) != 0u) {
+        IOLog ("M2582Touch: vdd %u mV is not a 8 mV step in 1712..1952; using %u\n", vddMv,
+            kRailDefaultVddMv);
         vddMv = kRailDefaultVddMv;
     }
+
+    // Resolve both addresses before writing anything, and refuse to proceed unless the pair makes sense.
+    // This is the one place in this module where a bad number is not caught downstream: a corner vote
+    // carries a level-table index the AOP can reject, but a VRM vote carries a raw register address, so a
+    // wrong resource means "put 2.7 V on some other rail and enable it". The 8-byte name compare makes a
+    // misparse fail closed, and these checks are the second fence: non-zero, distinct, and the same
+    // RPMh slave family as the one the GPU module already votes on (cx.lvl is 0x00030000).
+    const uint32_t avddAddr = cmdDbAddress (db, "ldob22");
+    const uint32_t vddAddr = cmdDbAddress (db, "ldod1");
+    if (avddAddr == 0 || vddAddr == 0 || avddAddr == vddAddr ||
+        (avddAddr >> 20) != 0u || (vddAddr >> 20) != 0u ||
+        ((avddAddr ^ vddAddr) >> 16) != 0u || (avddAddr & 0xfu) != 0u || (vddAddr & 0xfu) != 0u) {
+        IOLog ("M2582Touch: cmd_db gave avdd=%08x vdd=%08x, which is not a plausible pair; "
+            "writing nothing\n", avddAddr, vddAddr);
+        return false;
+    }
+    IOLog ("M2582Touch: rails are avdd=ldob22@%08x vdd=ldod1@%08x\n", avddAddr, vddAddr);
 
     struct Rail {
         const char *resource;
         const char *label;
+        uint32_t    address;
         uint32_t    millivolts;
     };
     const Rail rails[2] = {
-        { "ldob22", "avdd (ldob22)", avddMv },
-        { "ldod1",  "vdd (ldod1)",   vddMv  },
+        { "ldob22", "avdd (ldob22)", avddAddr, avddMv },
+        { "ldod1",  "vdd (ldod1)",   vddAddr,  vddMv  },
     };
     bool all = true;
     for (unsigned i = 0; i < 2; i++) {
-        const uint32_t addr = cmdDbAddress (db, rails[i].resource);
-        if (addr == 0) {
-            IOLog ("M2582Touch: %s: %s is not in the command DB; left alone\n", rails[i].label,
-                rails[i].resource);
+        const uint32_t addr = rails[i].address;
+        const bool volt = rscWrite (rsc, addr + kRpmhRegVoltage, rails[i].millivolts, rails[i].label);
+        if (!volt) {
+            // Linux does the same (qcom-rpmh-regulator.c:301-304): a failed voltage vote returns before
+            // the enable, so the rail cannot come up at whatever the PMIC happens to default to while the
+            // log only says "incomplete".
+            IOLog ("M2582Touch: %s: the voltage vote did not land; not enabling it\n", rails[i].label);
             all = false;
             continue;
         }
-        const bool volt = rscWrite (rsc, addr + kRpmhRegVoltage, rails[i].millivolts, rails[i].label);
-        const bool on   = rscWrite (rsc, addr + kRpmhRegEnable, 1u, rails[i].label);
-        if (!volt || !on) {
+        const bool on = rscWrite (rsc, addr + kRpmhRegEnable, 1u, rails[i].label);
+        if (!on) {
             all = false;
         }
         // avdd settles before vdd comes up; the last rail still gets the same quiet time before the reset.
         IOSleep (kRailSettleMs);
     }
-    IOLog ("M2582Touch: rails %s (avdd %u mV, vdd %u mV)\n", all ? "voted on" : "incomplete",
-        avddMv, vddMv);
+    // syna_spi_power_on() waits power-delay-ms (50, from this board's live DT) after the last rail before
+    // it touches reset (synaptics_tcm_spi.c:32,103-118,213-216); the 5 ms between the two rails is the
+    // other half of that sequence. Nothing here can undo a vote, so this is the one and only chance.
+    IOSleep (50);
+    IOLog ("M2582Touch: rails %s (avdd %u mV, vdd %u mV); 50 ms settle before reset\n",
+        all ? "voted on" : "incomplete", avddMv, vddMv);
     return all;
 }
 
@@ -637,8 +697,9 @@ M2582Touch::powerTouchRails (void)
 // sequence: assert for reset-active-ms (20), release, then wait reset-delay-ms (200) before the first
 // command (vendor-ref/runtime-dt/live-fdt.dts:20864-20866; it also says reset-on-state = 0, i.e. reset is
 // asserted low, which matches reset-gpios = <&tlmm 189 GPIO_ACTIVE_LOW> in meizu-m2582-touch.dtsi:104).
-// Nothing in this kernel can touch the vdd/avdd rails (no PMIC driver), so if the rails are off this pulse
-// changes nothing and the ATTN line will simply stay high -- which is the judgement line to look at.
+// The vdd/avdd rails are RPMh LDOs nobody enables for us; m2582-touch-power=1 votes them on (see
+// powerTouchRails()) and runs before this, so by the time the line is released the part should have power.
+// Without that argument this pulse is still the same pulse, just applied to a part that may be off.
 static void
 touchResetPulse (uintptr_t tlmm, uint32_t pin, bool assertLow)
 {
@@ -762,6 +823,15 @@ M2582Touch::seBringUp (void)
                 (1u << kTlmmOeBit)));
             want |= (0u << kTlmmMuxShift) | (kTlmmPullUp << kTlmmPullShift) |
                 (kTlmmDrv2mA << kTlmmDrvShift);
+            // pinctrl-msm.c:238-240 ("Claim ownership of pin if egpio capable") sets this whenever a pin
+            // that has an eGPIO is muxed to a normal function, and the cold-boot word 00000801 has
+            // bit11 set and bit12 clear. Without it the pin is still decoded as eGPIO (pinctrl-msm.c:696
+            // reads bit12 == 0 as "egpio"), so the input path may not reach the TLMM sample register at
+            // all and the in-bit would again mean nothing -- which is the one thing this write exists to
+            // fix. touchResetPulse() already does exactly this for RESET.
+            if ((before & kTlmmEgpioPresent) != 0u) {
+                want |= kTlmmEgpioEnable;
+            }
             attn[0] = want;
             __asm__ volatile ("dsb sy" : : : "memory");
             IOLog ("M2582Touch: gpio%u(ATTN) ctl %08x -> %08x (func 0, pull up, 2 mA, input); in=%u\n",

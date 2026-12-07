@@ -247,6 +247,12 @@ constexpr uint32_t kSmmuSctlrGfx      = kSmmuSctlrOn | (1u << 8); // + HUPCF
 constexpr uint32_t kSmmuTcr36Bits     = 28u | (1u << 8) | (1u << 10) | (3u << 12) | (1u << 23);
 constexpr uint32_t kSmmuTcr2          = 1u | (1u << 4) | (7u << 15);
 constexpr uint32_t kSmmuMair0         = 0xf404ff44u;
+// CBnFSR's fault bits, and exactly arm-smmu.h:218-224's ARM_SMMU_CB_FSR_FAULT:
+// MULTI(31) | SS(30) | UUT(8) | ASF(7) | TLBLKF(6) | TLBMCF(5) | EF(4) | PF(3) | AFF(2) | TF(1).
+// The register is write-1-to-clear, so writing this mask clears them. Two traps live next door:
+// FSR[10:9] is FORMAT (read-only, arm-smmu.h:203) and is 2 for every AArch64 context, so adding those
+// bits to this mask would report a fault forever; bit30 SS is read-only status and ignores the write.
+// The observed 0x402 is therefore FORMAT=2 plus TF, i.e. one translation fault, not two.
 constexpr uint32_t kSmmuFsrAll        = 0xc00001feu;
 constexpr uint64_t kPteTable          = 3ULL;
 constexpr uint64_t kPtePage           = 3ULL;
@@ -3301,10 +3307,17 @@ M2582Gpu::phaseCpInit (unsigned stopAt)
         // as "is it running": halt unconditionally first, which is what the recovery path does too
         // (a8xx_gpu.c:912-915), and then program.
         uint32_t before = gpuReg (A8XX_CP_SQE_CNTL);
+        // Read the instruction bases *before* overwriting them. If the bootloader left them non-zero the
+        // SQE already had somewhere to fetch from, and the "a fetch in the window went to IOVA 0"
+        // explanation loses its producer; if they were 0 it gains one. Nothing below can be read back to
+        // this state, so this is the only chance to record it.
+        uint64_t beforeSqe = gpuReg64 (A8XX_CP_SQE_INSTR_BASE);
+        uint64_t beforeAqe = gpuReg64 (A8XX_CP_AQE_INSTR_BASE_0);
         gpuRegWrite (A8XX_CP_SQE_CNTL, 3u);
         IOSleep (2);
-        IOLog ("M2582Gpu: 4: halted the SQE before programming it (%08x -> %08x)\n",
-            before, gpuReg (A8XX_CP_SQE_CNTL));
+        IOLog ("M2582Gpu: 4: halted the SQE before programming it (%08x -> %08x); the bases it had were "
+            "sqe=%#llx aqe=%#llx\n", before, gpuReg (A8XX_CP_SQE_CNTL),
+            (unsigned long long) beforeSqe, (unsigned long long) beforeAqe);
     }
     IOLog ("M2582Gpu: 4: cp canary gbif=%08x sqe_cntl=%08x rb_cntl=%08x\n",
         gpuReg (A6XX_GBIF_HALT), gpuReg (A8XX_CP_SQE_CNTL), gpuReg (A6XX_CP_RB_CNTL));
@@ -3354,25 +3367,44 @@ M2582Gpu::phaseCpInit (unsigned stopAt)
             "use m2582-gpu=5 to release it\n");
         return true;
     }
-    // Attribution for whatever the release produces. The context bank went live earlier in this phase
-    // (phase 4's spaceEnable), but SQE_INSTR_BASE/AQE_INSTR_BASE_0 are only written a few lines above:
-    // any instruction fetch the SQE or AQE makes in between lands on IOVA 0, which nothing maps on
-    // purpose, so it faults with TF. The first hardware run of level 5 (2026-12-07) sampled FSR only
-    // *after* the release and therefore could not tell that pre-release window apart from a fault the
-    // release itself caused -- it reported cb0_fsr=0x402 far=0 and both readings fit. Sample and clear
-    // here so the post-release sample belongs to the release alone.
+    // Attribution for whatever the release produces.
+    //
+    // The context bank went live earlier (gfxSpaceEnable(), not the GMU's spaceEnable(): that one is
+    // phase 2's stream 5), while SQE_INSTR_BASE/AQE_INSTR_BASE_0 are only written a few lines above --
+    // and nothing reads them before overwriting, so the value the bootloader left there is unknown. An
+    // instruction fetch landing there goes to IOVA 0, which nothing maps on purpose, so it faults. The
+    // first hardware run of level 5 (2026-12-07) sampled FSR only *after* the release and could not tell
+    // that window apart from a fault the release itself caused: it reported cb0_fsr=0x402 far=0, which
+    // fits both. Sample before, clear, then sample after, so the second sample belongs to the release.
+    //
+    // FSR's fault bits are MULTI|SS|UUT|ASF|TLBLKF|TLBMCF|EF|PF|AFF|TF = 0xc00001fe, which is exactly
+    // Linux's ARM_SMMU_CB_FSR_FAULT (arm-smmu.h:218-224). The register is write-1-to-clear (IHI0062), so
+    // writing that mask clears exactly those. FSR[10:9] is FORMAT, read-only (arm-smmu.h:203): 0x402 is
+    // FORMAT=2 (AArch64, the echo of CBA2R's VA64) plus TF, not two faults. Those two bits must never
+    // join the mask -- FORMAT is 2 for every AArch64 context, so it would report a fault forever. bit30
+    // SS is read-only status and ignores writes.
     uint32_t preFsr = mmioLoad32 (fGmuSmmu.base, fGfxCbBase + kSmmuCbFsr);
     if ((preFsr & kSmmuFsrAll) != 0u) {
-        IOLog ("M2582Gpu: 4: ctx%u had already faulted before the release (fsr=%08x far=%08x): a "
-            "fetch from an instruction base that was still 0; clearing it\n",
-            kGfxCtx, preFsr, mmioLoad32 (fGmuSmmu.base, fGfxCbBase + kSmmuCbFar));
+        uint32_t preFar = mmioLoad32 (fGmuSmmu.base, fGfxCbBase + kSmmuCbFar);
+        uint32_t preFsynr0 = mmioLoad32 (fGmuSmmu.base, fGfxCbBase + kSmmuCbFsynr0);
+        uint32_t preFrsynra = mmioLoad32 (fGmuSmmu.base, fSmmuPage + 0x400u + 4u * kGfxCtx);
+        // A fault already recorded before the release. FSR/FAR alone do not say what caused it: TF says
+        // the translation failed, not whether the access was a fetch, a walk or a write (FSYNR0 carries
+        // PTWF/WNR/PLVL), so both are printed and neither is turned into a conclusion here.
+        IOLog ("M2582Gpu: 4: ctx%u had already faulted before the release (fsr=%08x format=%u "
+            "far=%08x fsynr0=%08x frsynra=%08x); clearing it\n", kGfxCtx, preFsr,
+            (preFsr >> 9) & 3u, preFar, preFsynr0, preFrsynra);
     } else {
         IOLog ("M2582Gpu: 4: ctx%u clean before the release\n", kGfxCtx);
     }
-    mmioStore32 (fGmuSmmu.base, fGfxCbBase + kSmmuCbFsr, kSmmuFsrAll);
-    __asm__ volatile ("dsb sy" : : : "memory");
+    // The "about to release" line reads two device registers (one GPU core, one GMU). Those are the last
+    // accesses that can fault this context before the release, so the clear has to come after them --
+    // otherwise a fault they cause would be attributed to the release, which is the whole point of the
+    // sample above.
     IOLog ("M2582Gpu: 4: about to release the SQE (sqe_cntl=%08x oob_g2h=%08x)\n",
         gpuReg (A8XX_CP_SQE_CNTL), gpuReg (kG8GmuG2hIntrInfo));
+    mmioStore32 (fGmuSmmu.base, fGfxCbBase + kSmmuCbFsr, kSmmuFsrAll);
+    __asm__ volatile ("dsb sy" : : : "memory");
     gpuRegWrite (A8XX_CP_SQE_CNTL, 1u);
     if (stopAt <= 5) {
         // Release, then touch the GPU *not at all*. From this write on the SQE is a bus master of its
@@ -3398,16 +3430,23 @@ M2582Gpu::phaseCpInit (unsigned stopAt)
         uint32_t gfsynr0 = mmioLoad32 (fGmuSmmu.base, kSmmuGfsynr0);
         uint32_t gfsynr1 = mmioLoad32 (fGmuSmmu.base, kSmmuGfsynr1);
         uint32_t cbfrsynra = mmioLoad32 (fGmuSmmu.base, fSmmuPage + 0x400u + 4u * kGfxCtx);
-        // CBFSYNR0 names the type of the faulting access; SCTLR/TTBR0 prove the context is still
-        // enabled and still points at our tables. Without that readback "no fault" is ambiguous: the
-        // block could also have turned the context off, and a disabled context that stops translating
-        // looks exactly like a context that translates everything.
+        // CBFSYNR0 names the type of the faulting access. SCTLR and TTBR0 are here to make "no fault"
+        // mean something: the block could also have turned the context off, and a context that stopped
+        // translating looks exactly like one that translates everything. TTBR0's ASID sits in its high
+        // half (programSmmuContext writes phys | ctx << 48 as two words), so both halves are read and
+        // compared, not just the low one.
         uint32_t cbFsynr0 = mmioLoad32 (fGmuSmmu.base, fGfxCbBase + kSmmuCbFsynr0);
         uint32_t cbSctlr = mmioLoad32 (fGmuSmmu.base, fGfxCbBase + kSmmuCbSctlr);
-        uint32_t cbTtbr0 = mmioLoad32 (fGmuSmmu.base, fGfxCbBase + kSmmuCbTtbr0);
-        IOLog ("M2582Gpu: 4: SQE released, GPU untouched after it: smmu_gfsr=%08x "
-            "gfsynr=%08x/%08x cb%u_fsr=%08x far=%08x frsynra=%08x fsynr0=%08x sctlr=%08x ttbr0=%08x\n",
-            gfsr, gfsynr0, gfsynr1, kGfxCtx, cbFsr, cbFar, cbfrsynra, cbFsynr0, cbSctlr, cbTtbr0);
+        uint32_t cbTtbr0Lo = mmioLoad32 (fGmuSmmu.base, fGfxCbBase + kSmmuCbTtbr0);
+        uint32_t cbTtbr0Hi = mmioLoad32 (fGmuSmmu.base, fGfxCbBase + kSmmuCbTtbr0 + 4u);
+        uint64_t cbTtbr0 = ((uint64_t) cbTtbr0Hi << 32) | (uint64_t) cbTtbr0Lo;
+        uint64_t wantTtbr0 = fGfxPt.tables[0].phys | ((uint64_t) kGfxCtx << 48);
+        bool ctxLive = ((cbSctlr & 1u) != 0u) && (cbTtbr0 == wantTtbr0);
+        IOLog ("M2582Gpu: 4: SQE released, no GPU-core register touched after it: smmu_gfsr=%08x "
+            "gfsynr=%08x/%08x cb%u_fsr=%08x(format=%u) far=%08x frsynra=%08x fsynr0=%08x "
+            "sctlr=%08x ttbr0=%016llx ctx_live=%u\n",
+            gfsr, gfsynr0, gfsynr1, kGfxCtx, cbFsr, (cbFsr >> 9) & 3u, cbFar, cbfrsynra, cbFsynr0,
+            cbSctlr, (unsigned long long) cbTtbr0, ctxLive ? 1u : 0u);
         if (gfsr != 0u) {
             // sGFSYNR1[15:0] carries the stream id of an unmatched-stream fault -- that is what
             // arm-smmu.c:495,503-506 prints as the blocked unknown Stream ID, and what XNU's own SMMU
@@ -3424,6 +3463,17 @@ M2582Gpu::phaseCpInit (unsigned stopAt)
         } else if ((cbFsr & kSmmuFsrAll) != 0u) {
             IOLog ("M2582Gpu: 4: context %u faulted (sid=%u iova=%#x): the page tables or the PTE "
                 "attributes are wrong\n", kGfxCtx, cbfrsynra & 0xffffu, cbFar);
+        } else if (!ctxLive) {
+            // The context is not translating: "no fault" here means "no translation", not "the SQE
+            // fetched successfully". A disabled or re-pointed context would otherwise read as success.
+            IOLog ("M2582Gpu: 4: no new fault, but ctx%u is no longer the context we programmed "
+                "(sctlr=%08x ttbr0=%016llx want=%016llx); this run proves nothing\n", kGfxCtx, cbSctlr,
+                (unsigned long long) cbTtbr0, (unsigned long long) wantTtbr0);
+        } else if (preFsr != 0u) {
+            // The only fault this run saw was the one cleared just before the release, so the release
+            // itself is not known to have faulted and is also not known to have fetched anything.
+            IOLog ("M2582Gpu: 4: no *new* SMMU fault after the release; the %08x seen before it was "
+                "cleared, so this run does not show whether the SQE fetches\n", preFsr);
         } else {
             // Necessary, not sufficient: an empty ring keeps the CP silent, so a clean sample proves
             // only that the release did not fault. Levels 6..7 are what prove the SQE advances.
