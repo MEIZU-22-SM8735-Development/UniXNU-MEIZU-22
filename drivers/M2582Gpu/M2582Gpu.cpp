@@ -3485,6 +3485,30 @@ M2582Gpu::phaseCpInit (unsigned stopAt)
         return true;
     }
     fCpInitialized = true;
+    // Level 6 is the first level that reads a GPU register *after* the release, so take the SMMU snapshot
+    // before it: the SMMU is a different slave and reading it cannot stall the way a GPU register read
+    // can, and this is the last window in which "the release faulted the SQE's first fetch" is still
+    // separable from "the SQE never fetched at all". Level 5 has the same sample, so the two stay
+    // comparable. The 2026-12-07 level-6 run had no such sample and left exactly that ambiguity.
+    {
+        uint32_t relFsr = 0, relFar = 0, relFsynr0 = 0;
+        for (unsigned sample = 0; sample < 2; ++sample) {
+            IOSleep (50);
+            relFsr |= mmioLoad32 (fGmuSmmu.base, fGfxCbBase + kSmmuCbFsr);
+            if (relFar == 0u) {
+                relFar = mmioLoad32 (fGmuSmmu.base, fGfxCbBase + kSmmuCbFar);
+            }
+            relFsynr0 |= mmioLoad32 (fGmuSmmu.base, fGfxCbBase + kSmmuCbFsynr0);
+        }
+        uint32_t relFrsynra = mmioLoad32 (fGmuSmmu.base, fSmmuPage + 0x400u + 4u * kGfxCtx);
+        IOLog ("M2582Gpu: 4: release sample (SMMU only, before any GPU read): ctx%u fsr=%08x(format=%u) "
+            "far=%08x frsynra=%08x fsynr0=%08x\n", kGfxCtx, relFsr, (relFsr >> 9) & 3u, relFar,
+            relFrsynra, relFsynr0);
+        if ((relFsr & kSmmuFsrAll) != 0u) {
+            IOLog ("M2582Gpu: 4: the release itself faulted a GPU transaction; the ring cannot advance "
+                "until whatever faulted is fixed\n");
+        }
+    }
     IOLog ("M2582Gpu: 4: SQE released (sqe_cntl=%08x rbbm=%08x oob_g2h=%08x)\n",
         gpuReg (A8XX_CP_SQE_CNTL), gpuReg (kG8RbbmStatus), gpuReg (kG8GmuG2hIntrInfo));
 
@@ -3499,6 +3523,16 @@ M2582Gpu::phaseCpInit (unsigned stopAt)
     rbEmit (kGfxPwrupIova);
     rbEmit (0u);
     rbEmit (1u << 31);
+    // What the CP looks like with the ring written and the SQE released, before anything is waited for.
+    // The 2026-12-07 level-6 run showed RBBM_STATUS going from 00000001 to 00880005 across the release
+    // (`(status & ~1) == 0` is the idle test, so something is busy) while RPTR stayed 0, no interrupt was
+    // raised and no CP fault was recorded: the engine started and then stopped, or never consumed. These
+    // readings are what separates those two, so they are taken while the ring state is still untouched.
+    IOLog ("M2582Gpu: 4: before waiting: sqe_cntl=%08x rbbm=%08x rb_cntl=%08x rptr=%u shadow=%u "
+        "cp_hw_fault=%08x cp_int=%08x\n", gpuReg (A8XX_CP_SQE_CNTL), gpuReg (kG8RbbmStatus),
+        gpuReg (A6XX_CP_RB_CNTL), gpuReg (A6XX_CP_RB_RPTR),
+        ((volatile uint32_t *) fGfxMemptrs.virt)[0], gpuReg (A6XX_CP_HW_FAULT),
+        gpuReg (A8XX_CP_HW_FAULT_STATUS_MASK_PIPE));
     IOLog ("M2582Gpu: 4: ME_INIT emitted (wptr=%u), waiting for idle\n", fRbWptr);
     if (!rbFlushAndIdle ("CP_ME_INIT")) {
         return false;
