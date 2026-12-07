@@ -554,6 +554,17 @@ M2582Touch::rscWrite (uintptr_t rsc, uint32_t address, uint32_t data, const char
     *ctl = *ctl & ~kRscAmcEnable;
     __asm__ volatile ("dsb sy" : : : "memory");
 
+    // Clear the completion status *before* the command is written and triggered. Doing it after the
+    // trigger can wipe a COMPL the hardware raised while the last register writes were still in flight,
+    // which then waits out the whole loop and leaves an armed TCS behind. The value read just before the
+    // clear is logged because Linux never writes this register, so its clear semantics are assumed, not
+    // documented: a non-zero value here means the block was carrying something (and if it is W1C, writing
+    // 0 would leave it in place, which the next vote would then mistake for its own completion).
+    volatile uint32_t *cmdStat = (volatile uint32_t *) (rsc + tcs + cmdStatus);
+    const uint32_t cmdStatusBefore = *cmdStat;
+    *cmdStat = 0;
+    __asm__ volatile ("dsb sy" : : : "memory");
+
     *(volatile uint32_t *) (rsc + tcs + cmdMsgId) = kRscMsgIdWriteAck;
     *(volatile uint32_t *) (rsc + tcs + cmdAddr) = address;
     *(volatile uint32_t *) (rsc + tcs + cmdData) = data;
@@ -563,18 +574,14 @@ M2582Touch::rscWrite (uintptr_t rsc, uint32_t address, uint32_t data, const char
     __asm__ volatile ("dsb sy" : : : "memory");
     *ctl = kRscAmcEnable | kRscAmcTrigger;
     __asm__ volatile ("dsb sy" : : : "memory");
-
-    // Clear the completion status before the trigger (it used to be after, despite this comment).
-    // Clearing it after the trigger can wipe a COMPL the hardware raised while the last register writes
-    // were still in flight, which then waits out the whole loop and leaves an armed TCS behind.
-    volatile uint32_t *cmdStat = (volatile uint32_t *) (rsc + tcs + cmdStatus);
-    *cmdStat = 0;
-    __asm__ volatile ("dsb sy" : : : "memory");
     bool done = false, issued = false;
-    // One second, not 100 ms: Linux's RPMh wait is RPMH_TIMEOUT_MS = 10 s (rpmh.c:25) and the AOP is
-    // allowed to be slow. Giving up early does not mean the vote failed -- it may land afterwards -- and
-    // early giving-up sets fRscWedged, which silently drops the *other* rail's votes too.
-    for (uint32_t i = 0; i < 1000000u; i++) {
+    // A second of wall clock, not a million IODelay(1) iterations: IODelay ends up in
+    // delay_for_interval, which only spins while ml_delay_should_spin() says it may and otherwise does a
+    // scheduled sleep -- so the iteration count is not a time bound at all. IOSleep always sleeps, so
+    // 1000 of them are at least a second whatever the tick is, and the loop breaks as soon as COMPL
+    // appears (typically on the first pass). Linux waits 10 s (rpmh.c:25); giving up early does not mean
+    // the vote failed, and a premature give-up sets fRscWedged, which silently drops the other rail too.
+    for (uint32_t i = 0; i < 1000u; i++) {
         const uint32_t cmd = *cmdStat;
         if ((cmd & kRscCmdStatusIssued) != 0) {
             issued = true;
@@ -583,7 +590,7 @@ M2582Touch::rscWrite (uintptr_t rsc, uint32_t address, uint32_t data, const char
             done = true;
             break;
         }
-        IODelay (1);
+        IOSleep (1);
     }
     if (!done) {
         // Last look: a completion raised between the final poll and here is still a completion.
@@ -592,8 +599,8 @@ M2582Touch::rscWrite (uintptr_t rsc, uint32_t address, uint32_t data, const char
             done = true;
         }
     }
-    IOLog ("M2582Touch: %s: %s (cmd_status %08x tcs_status %08x resp %08x)\n", what,
-        done ? "completed" : "did not complete", *cmdStat, *stat,
+    IOLog ("M2582Touch: %s: %s (cmd_status %08x was %08x tcs_status %08x resp %08x)\n", what,
+        done ? "completed" : "did not complete", *cmdStat, cmdStatusBefore, *stat,
         *(volatile uint32_t *) (rsc + tcs + cmdResp));
     if (done) {
         // A completed transfer raises this driver's IRQ status. Nothing in this kernel handles that GIC
@@ -682,8 +689,15 @@ M2582Touch::powerTouchRails (void)
     unsigned anyRail = 0;
     const bool identityWaived =
         PE_parse_boot_argn ("m2582-touch-rail-any", &anyRail, sizeof (anyRail)) && anyRail == 1;
-    if (!identityWaived &&
-        (avddAddr != kExpectedAvddAddr || vddAddr != kExpectedVddAddr)) {
+    // The waiver drops only the identity check. The cheap structural ones stay in both paths: waiving them
+    // too would leave the riskiest route -- an unread board -- as the least checked one.
+    if (avddAddr == vddAddr || (avddAddr & 0x3u) != 0u || (vddAddr & 0x3u) != 0u ||
+        avddAddr > 0x00ffffffu || vddAddr > 0x00ffffffu) {
+        IOLog ("M2582Touch: cmd_db gave avdd=%08x vdd=%08x, which cannot be two RPMh registers; "
+            "writing nothing\n", avddAddr, vddAddr);
+        return false;
+    }
+    if (!identityWaived && (avddAddr != kExpectedAvddAddr || vddAddr != kExpectedVddAddr)) {
         IOLog ("M2582Touch: cmd_db gave avdd=%08x vdd=%08x but this board carries %08x/%08x; "
             "writing nothing (m2582-touch-rail-any=1 overrides)\n", avddAddr, vddAddr,
             kExpectedAvddAddr, kExpectedVddAddr);
@@ -704,8 +718,14 @@ M2582Touch::powerTouchRails (void)
     // not observable: a hot reboot out of Linux leaves them on, a cold one leaves them off. Forcing the
     // same shape makes the two cases identical, and both rails have exactly one consumer -- this panel --
     // so a 20 ms outage costs nothing. Power-down order is the vendor's (vdd, then avdd).
-    (void) rscWrite (rsc, vddAddr + kRpmhRegEnable, 0u, "vdd (ldod1) off");
-    (void) rscWrite (rsc, avddAddr + kRpmhRegEnable, 0u, "avdd (ldob22) off");
+    // These two are the first TCS transfers of this boot, and a failure here wedges the TCS and drops the
+    // four votes that follow -- so they are checked, not ignored. If they fail the run is over anyway.
+    if (!rscWrite (rsc, vddAddr + kRpmhRegEnable, 0u, "vdd (ldod1) off") ||
+        !rscWrite (rsc, avddAddr + kRpmhRegEnable, 0u, "avdd (ldob22) off")) {
+        IOLog ("M2582Touch: the rails could not be turned off, so a cold start is not possible; "
+            "not voting them on either\n");
+        return false;
+    }
     IOSleep (kRailOffMs);
 
     const Rail rails[2] = {
@@ -891,12 +911,18 @@ M2582Touch::seBringUp (void)
             }
             attn[0] = want;
             __asm__ volatile ("dsb sy" : : : "memory");
-            // Read the in-bit once here and keep the reading honest: with a pull-up present, a LOW is
-            // strong evidence (something is pulling the line down against it, i.e. the controller is alive
-            // and asserting), while a HIGH is inconclusive -- it is what an idle controller and an absent
-            // one both produce. Do not read "in=1" as "the controller is not there".
+            // Settle before reading the level: the pull was pull-*down* until a microsecond ago (the
+            // cold-boot word is 00000801, pull = bits[1:0] = 1), and the pad plus the external pull-up
+            // need microseconds to charge, far longer than the two instructions this used to take. Reading
+            // immediately reports 0 almost every time, which would look like "the controller is asserting".
+            IOSleep (1);
+            // And keep the reading honest even now: with a pull-up present a LOW is strong evidence
+            // (something pulls the line down against it, i.e. the controller is alive and asserting), while
+            // a HIGH is inconclusive -- it is what an idle controller and an absent one both produce. The
+            // trustworthy reading is the one taken after the reset, 200 ms later; this one is early.
             IOLog ("M2582Touch: gpio%u(ATTN) ctl %08x -> %08x (func 0, pull up, 2 mA, input); in=%u "
-                "(low means the controller is asserting; high proves nothing either way)\n",
+                "(early, before the reset pulse; trust the post-reset reading; low = asserting, "
+                "high = no information)\n",
                 kGpioTouchAttn, before, attn[0], attn[1] & 1u);
         }
         {
@@ -1001,6 +1027,7 @@ M2582Touch::start (IOService *provider)
     fReportEnabled = false;
     fExited = false;
     fGccMapped = false;
+    fRscWedged = false;
     fThread = THREAD_NULL;
     fInjectThread = THREAD_NULL;
     fFrames = 0;

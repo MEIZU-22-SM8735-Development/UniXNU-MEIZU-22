@@ -57,6 +57,7 @@ enum {
 #define A8XX_CP_PROTECT_GLOBAL(i)                   (0x00850u + (uint32_t)(i))
 #define A8XX_CP_PROTECT_PIPE(i)                     (0x008a0u + (uint32_t)(i))
 #define A8XX_CP_HW_FAULT_STATUS_MASK_PIPE           0x008b4u
+#define A8XX_CP_HW_FAULT_STATUS_PIPE                0x008b3u
 #define A8XX_CP_INTERRUPT_STATUS_MASK_GLOBAL        0x008b6u
 #define A8XX_CP_INTERRUPT_STATUS_MASK_PIPE          0x008b8u
 #define A8XX_CP_PERFCTR_CP_SEL(i)                   (0x008d0u + (uint32_t)(i))

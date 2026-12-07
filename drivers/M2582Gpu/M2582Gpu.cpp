@@ -254,8 +254,10 @@ constexpr uint32_t kSmmuMair0         = 0xf404ff44u;
 // module read 0x00000400 on a clean context -- so adding those bits to this mask, or testing `fsr != 0`
 // instead of `fsr & this`, reports a fault forever. The observed 0x402 is therefore FORMAT=2 plus TF,
 // i.e. one translation fault, not two. SS(30) is a real status bit and is part of this mask (Linux
-// clears CBnFSR with exactly this value, arm-smmu.c:1692); clearing it is safe only while CFRE is set,
-// which makes a fault terminate rather than stall -- see kSmmuSctlrOn.
+// clears CBnFSR with exactly this value, arm-smmu.c:1692). SS only becomes relevant when a fault stalls,
+// and stalling is CFCFG (SCTLR bit 7) -- kSmmuSctlrOn leaves it clear, so faults terminate and SS is
+// expected to stay 0; if CFCFG is ever set, clearing FSR would need a CBn_RESUME=TERMINATE as well
+// (arm-smmu.c:476-481).
 constexpr uint32_t kSmmuFsrAll        = 0xc00001feu;
 constexpr uint64_t kPteTable          = 3ULL;
 constexpr uint64_t kPtePage           = 3ULL;
@@ -2312,6 +2314,11 @@ M2582Gpu::disableSmmuContext (uint32_t match, uint32_t cbBase)
         IODelay (10);
     }
     uint32_t gfsr = mmioLoad32 (fGmuSmmu.base, kSmmuGfsr);
+    // Log what is being cleared. This is the only place a global fault raised while the context bank was
+    // still being set up would ever be visible: the SQE/AQE can fetch before their instruction bases are
+    // programmed, and with an unmatched stream that fetch is aborted through sCR0.USFCFG rather than
+    // recorded in a context bank -- which leaves nothing in CBn_FSR to look at afterwards.
+    IOLog ("M2582Gpu: 4: clearing sGFSR=%08x after the stream match went live\n", gfsr);
     mmioStore32 (fGmuSmmu.base, kSmmuGfsr, gfsr);
     __asm__ volatile ("dsb sy" : : : "memory");
 }
@@ -3122,10 +3129,10 @@ M2582Gpu::rbFlushAndIdle (const char *tag)
     bool idle = false;
     for (unsigned i = 0; i < 50000u; ++i) {
         // Idle is judged on the hardware-written shadow copy of rptr plus RBBM_STATUS, which is what
-        // adreno_idle() does. The CP_RB_RPTR register is deliberately not part of the decision: under
-        // ADRENO_QUIRK_HAS_HW_APRIV (which gen8_6_0 has) mainline refuses to read it, with the comment
-        // "Can't read CP_RB_RPTR register reliably" (a6xx_gpu.c:2396-2403). Using it here would report a
-        // healthy CP as timed out.
+        // adreno_idle() does. CP_RB_RPTR is read below only to be printed, never to decide: a6xx_get_rptr()
+        // prefers the shadow whenever the target has hw_apriv or whereami, and its WARN_ONCE is narrower
+        // than "never read it" -- it fires for A6XX_GEN1 with IFPC and no whereami (a6xx_gpu.c:2383-2398).
+        // This module disables IFPC in its CP_ME_INIT, so a 0 here is a real 0, not a stale read.
         rptr = gpuReg (A6XX_CP_RB_RPTR);
         shadow = memptrs[0];
         status = gpuReg (kG8RbbmStatus);
@@ -3136,15 +3143,24 @@ M2582Gpu::rbFlushAndIdle (const char *tag)
         IODelay (10);
     }
     if (!idle) {
-        // wptr_reg is the doorbell as the block sees it: equal to wptr means the write landed and the CP
-        // simply did not act on it, different means the doorbell never reached the register. Without it
-        // "rptr stayed 0" is ambiguous. cp_busy is RBBM_STATUS bit 2, the bit that says whether the CP is
-        // actually busy -- the 2026-12-07 run's 00880005 has it set, which is "started", not "silent".
+        // wptr_reg is the doorbell register read back: equal to wptr means the CPU's write reached the
+        // register (not that the CP saw it), different means it did not. Without it "rptr stayed 0" is
+        // ambiguous. cp_busy is RBBM_STATUS bit 2 (a6xx.xml, A8XX variant) -- the 2026-12-07 run's
+        // 00880005 has it set, i.e. the CP is busy, not silent.
+        //
+        // The CP fault and protect registers are *pipe* scoped: they have to be read through the aperture,
+        // and this driver leaves it at PIPE_NONE, where they read as unprogrammed copies -- the
+        // `prot=deafbead` in the 2026-12-07 log was that sentinel, not a protection violation. CP_HW_FAULT
+        // (0x821) is not even a gen8 register: mesa's a6xx.xml scopes it to A6XX-A7XX, and gen8 uses
+        // CP_HW_FAULT_STATUS_PIPE (0x8b3). So read both on the BR pipe, then put the aperture back.
+        setAperture (A8XX_PIPE_BR);
+        uint32_t cpFault = gpuReg (A8XX_CP_HW_FAULT_STATUS_PIPE);
+        uint32_t cpProtect = gpuReg (A8XX_CP_PROTECT_STATUS_PIPE);
+        setAperture (A8XX_PIPE_NONE);
         IOLog ("M2582Gpu: 4: %s timeout wptr=%u wptr_reg=%u rptr=%u shadow=%u rbbm=%08x cp_busy=%u "
-            "int0=%08x cp_fault=%08x prot=%08x\n",
+            "int0=%08x cp_hw_fault_br=%08x cp_protect_br=%08x\n",
             tag, fRbWptr, wptrReg, rptr, shadow, status, (status >> 2) & 1u,
-            gpuReg (kG8RbbmInt0Status), gpuReg (A6XX_CP_HW_FAULT),
-            gpuReg (A8XX_CP_PROTECT_STATUS_PIPE));
+            gpuReg (kG8RbbmInt0Status), cpFault, cpProtect);
         (void) cbFaulted (kGfxCtx, fGfxCbBase);
         (void) spaceFaulted ();
         gmuLogTail ();
@@ -3171,6 +3187,51 @@ M2582Gpu::phaseCpInit (unsigned stopAt)
         !allocMappedBlock (fGfxPt, fGfxPwrup, kGfxPwrupIova, kGfxPwrupBytes, true, kPteGmu) ||
         !allocMappedBlock (fGfxPt, fGfxScratch, kGfxScratchIova, kGfxScratchBytes, true, kPteGmu)) {
         return false;
+    }
+    // Halt the SQE *before* the context bank can translate anything, not after.
+    //
+    // The order used to be: gfxSpaceEnable() -> ... -> halt -> bases -> release. The 2026-12-07 runs showed
+    // what lives in that gap: a privileged instruction fetch (FSYNR0 0x00110062: IND=1, PNU=1, WNR=0,
+    // PTWF=0) recorded against ctx0 with FAR=0 before the release -- the SQE/AQE fetching from whatever
+    // the bootloader had left in their instruction-base registers, which is 0, and IOVA 0 is deliberately
+    // unmapped. Mainline never has this window: its SMMU context is live from probe and a8xx_hw_init()
+    // halts the CP before it programs a single base. So the halt moves here, where the context cannot
+    // translate yet -- an unmatched stream is aborted by the S2CR fault type instead of leaving a fault
+    // latched in a context bank.
+    //
+    // Fail-safe gate, unchanged in meaning: the writes below are the ones that can stall the bus, and a
+    // stall costs the whole boot (watchdog reset, no output). RBBM_STATUS idle means `(status & ~1) == 0`,
+    // the same test a6xx_idle() and rbFlushAndIdle() use.
+    bool cpIdle = false;
+    for (unsigned i = 0; i < 1000u; ++i) {
+        if ((gpuReg (kG8RbbmStatus) & ~1u) == 0u) {
+            cpIdle = true;
+            break;
+        }
+        IODelay (10);
+    }
+    if (!cpIdle) {
+        IOLog ("M2582Gpu: 4: RBBM not idle (status=%08x); not touching the CP\n",
+            gpuReg (kG8RbbmStatus));
+        return false;
+    }
+    IOLog ("M2582Gpu: 4: cp canary rbbm=%08x (before the SMMU context exists)\n",
+        gpuReg (kG8RbbmStatus));
+    {
+        // CP_SQE_CNTL is a command register, not a status one (mainline only ever writes 1 to run and 3 to
+        // halt), so its readback is not "is it running": halt unconditionally, which is what the recovery
+        // path does too (a8xx_gpu.c:912-915).
+        uint32_t before = gpuReg (A8XX_CP_SQE_CNTL);
+        gpuRegWrite (A8XX_CP_SQE_CNTL, 3u);
+        IOSleep (2);
+        // Read the instruction bases after the halt but before overwriting them: if the bootloader left
+        // them non-zero the SQE had somewhere legitimate to fetch from, and the window explanation loses
+        // its producer.
+        uint64_t beforeSqe = gpuReg64 (A8XX_CP_SQE_INSTR_BASE);
+        uint64_t beforeAqe = gpuReg64 (A8XX_CP_AQE_INSTR_BASE_0);
+        IOLog ("M2582Gpu: 4: halted the SQE before the context bank is enabled (%08x -> %08x); the bases "
+            "it had were sqe=%#llx aqe=%#llx\n", before, gpuReg (A8XX_CP_SQE_CNTL),
+            (unsigned long long) beforeSqe, (unsigned long long) beforeAqe);
     }
     if (!gfxSpaceEnable ()) {
         return false;
@@ -3295,42 +3356,7 @@ M2582Gpu::phaseCpInit (unsigned stopAt)
     // a bracket so the next run names the access instead of leaving a bare "last line". The canary
     // read first proves the block still answers before anything is written to it.
     fRbWptr = 0u;
-    // Fail-safe gate: the writes below are the ones that can stall the bus, and a stall costs the
-    // whole boot (watchdog reset, no output). RBBM_STATUS idle means `(status & ~1) == 0`, the same
-    // test a6xx_idle() and rbFlushAndIdle() use. If the block is not idle, stop here instead.
-    bool cpIdle = false;
-    for (unsigned i = 0; i < 1000u; ++i) {
-        if ((gpuReg (kG8RbbmStatus) & ~1u) == 0u) {
-            cpIdle = true;
-            break;
-        }
-        IODelay (10);
-    }
-    if (!cpIdle) {
-        IOLog ("M2582Gpu: 4: RBBM not idle (status=%08x); not touching the CP\n",
-            gpuReg (kG8RbbmStatus));
-        return false;
-    }
-    IOLog ("M2582Gpu: 4: cp canary rbbm=%08x\n", gpuReg (kG8RbbmStatus));
-    {
-        // Re-programming the instruction bases while the SQE is running makes it fetch whatever the old
-        // bases point at, which is how a bring-up turns into a wedged bus. CP_SQE_CNTL is a command
-        // register, not a status one (mainline only ever writes 1 to run and 3 to halt), so do not read it
-        // as "is it running": halt unconditionally first, which is what the recovery path does too
-        // (a8xx_gpu.c:912-915), and then program.
-        uint32_t before = gpuReg (A8XX_CP_SQE_CNTL);
-        gpuRegWrite (A8XX_CP_SQE_CNTL, 3u);
-        IOSleep (2);
-        // Read the instruction bases after the halt but before overwriting them. If the bootloader left
-        // them non-zero the SQE already had somewhere to fetch from, and the "a fetch in the window went to
-        // IOVA 0" explanation loses its producer; if they were 0 it gains one. After the halt, so this does
-        // not add device accesses inside the window this module calls stall-capable.
-        uint64_t beforeSqe = gpuReg64 (A8XX_CP_SQE_INSTR_BASE);
-        uint64_t beforeAqe = gpuReg64 (A8XX_CP_AQE_INSTR_BASE_0);
-        IOLog ("M2582Gpu: 4: halted the SQE before programming it (%08x -> %08x); the bases it had were "
-            "sqe=%#llx aqe=%#llx\n", before, gpuReg (A8XX_CP_SQE_CNTL),
-            (unsigned long long) beforeSqe, (unsigned long long) beforeAqe);
-    }
+    // The halt itself happened before gfxSpaceEnable(); this only records what the block looks like now.
     IOLog ("M2582Gpu: 4: cp canary gbif=%08x sqe_cntl=%08x rb_cntl=%08x\n",
         gpuReg (A6XX_GBIF_HALT), gpuReg (A8XX_CP_SQE_CNTL), gpuReg (A6XX_CP_RB_CNTL));
     gpuRegWrite64 (A8XX_CP_SQE_INSTR_BASE, kGfxSqeIova);
@@ -3433,6 +3459,12 @@ M2582Gpu::phaseCpInit (unsigned stopAt)
     IOLog ("M2582Gpu: 4: about to release the SQE (sqe_cntl=%08x oob_g2h=%08x)\n",
         gpuReg (A8XX_CP_SQE_CNTL), gpuReg (kG8GmuG2hIntrInfo));
     mmioStore32 (fGmuSmmu.base, fGfxCbBase + kSmmuCbFsr, kSmmuFsrAll);
+    // sGFSR is write-1-to-clear as well, and nothing in this phase ever cleared it. A stale bit there
+    // would be read after the release as if the release had caused it -- and the global branch outranks
+    // the context one, so it would hide the context fault that actually carries the information. Writing
+    // back what was sampled clears exactly the bits that were already set and leaves anything raised
+    // since the sample alone.
+    mmioStore32 (fGmuSmmu.base, kSmmuGfsr, preGfsr);
     __asm__ volatile ("dsb sy" : : : "memory");
     gpuRegWrite (A8XX_CP_SQE_CNTL, 1u);
     if (stopAt <= 5) {
@@ -3575,6 +3607,21 @@ M2582Gpu::phaseCpInit (unsigned stopAt)
     }
     IOLog ("M2582Gpu: 4: SQE released (sqe_cntl=%08x rbbm=%08x oob_g2h=%08x)\n",
         gpuReg (A8XX_CP_SQE_CNTL), gpuReg (kG8RbbmStatus), gpuReg (kG8GmuG2hIntrInfo));
+    // Second look, after the baseline above so the two logs stay comparable with earlier runs. The first
+    // sample fires within microseconds of the release; an SQE instruction fetch after it can easily take
+    // longer than that, and level 5 waits 200 ms for the same reason.
+    {
+        IOSleep (20);
+        uint32_t lateFsr = mmioLoad32 (fGmuSmmu.base, fGfxCbBase + kSmmuCbFsr);
+        uint32_t lateGfsr = mmioLoad32 (fGmuSmmu.base, kSmmuGfsr);
+        uint32_t lateFarLo = 0, lateFarHi = 0;
+        if ((lateFsr & kSmmuFsrAll) != 0u) {
+            lateFarLo = mmioLoad32 (fGmuSmmu.base, fGfxCbBase + kSmmuCbFar);
+            lateFarHi = mmioLoad32 (fGmuSmmu.base, fGfxCbBase + kSmmuCbFar + 4u);
+        }
+        IOLog ("M2582Gpu: 4: ctx%u 20 ms after the release: fsr=%08x(fault=%08x) far=%08x%08x "
+            "gfsr=%08x\n", kGfxCtx, lateFsr, lateFsr & kSmmuFsrAll, lateFarHi, lateFarLo, lateGfsr);
+    }
 
     // CP_ME_INIT with concurrent binning disabled and zero-length pwrup_reglist (IFPC off).
     rbEmit (a8xx_pkt7 (A8XX_CP_THREAD_CONTROL, 1u));
