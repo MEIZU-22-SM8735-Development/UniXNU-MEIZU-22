@@ -3207,25 +3207,19 @@ M2582Gpu::phaseCpInit (unsigned stopAt)
         !allocMappedBlock (fGfxPt, fGfxScratch, kGfxScratchIova, kGfxScratchBytes, true, kPteGmu)) {
         return false;
     }
-    // Halt the SQE *before* the context bank can translate anything, not after.
+    // Fail-safe gate before anything writes to the CP: a bus stall costs the whole boot. RBBM_STATUS idle
+    // means `(status & ~1) == 0`, the same test a6xx_idle() and rbFlushAndIdle() use.
     //
-    // The order used to be: gfxSpaceEnable() -> ... -> halt -> bases -> release. The 2026-12-07 runs showed
-    // what lives in that gap: a privileged instruction fetch (FSYNR0 0x00110062: IND=1, PNU=1, WNR=0,
-    // PTWF=0) recorded against ctx0 with FAR=0 before the release -- the SQE/AQE fetching from whatever
-    // the bootloader had left in their instruction-base registers, which is 0, and IOVA 0 is deliberately
-    // unmapped. So the halt moves here, where the context cannot translate yet -- an unmatched stream is
-    // aborted by the S2CR fault type instead of leaving a fault latched in a context bank.
-    //
-    // The reason mainline does not live with this is narrower than "hw_init halts first": a8xx_hw_init()
-    // never writes CP_SQE_CNTL=3 at all (that write exists in a8xx_recover() at a8xx_gpu.c:912-915,
-    // a6xx_recover() and the crash dump). What mainline has instead is a CP that comes out of *reset* into
-    // hw_init, because its resume path powers the GX domain down and up rather than inheriting a core that
-    // someone else already started. That difference is worth keeping in mind: if this board's phase 3 hands
-    // over a CP that is already running, no amount of halt-then-run re-creates a fresh start.
-    //
-    // Fail-safe gate, unchanged in meaning: the writes below are the ones that can stall the bus, and a
-    // stall costs the whole boot (watchdog reset, no output). RBBM_STATUS idle means `(status & ~1) == 0`,
-    // the same test a6xx_idle() and rbFlushAndIdle() use.
+    // The halt itself is NOT done here. It used to be, as of 34593fa, on the theory that halting before the
+    // context bank can translate would close the window that lets the SQE fetch from IOVA 0. Hardware says
+    // otherwise: with the halt moved here the boot stops dead right after this canary line -- no output, no
+    // panic, no userspace -- and the phone ends up in a reboot loop (2026-12-08 evening run). CP_SQE_CNTL is
+    // a command register on a core that phase 3 hands over already running; writing it while the SMMU still
+    // has no context for this stream is what hangs. The halt goes back after gfxSpaceEnable(), which is the
+    // order three earlier boots reached userspace with.
+    // What those boots also showed is that the window is real (FSYNR0 0x00110062: IND=1 privileged fetch,
+    // FAR=0, recorded against ctx0 before the release) -- but it will have to be closed by giving the CP a
+    // legitimate base earlier or by resetting the domain, not by halting it at this point.
     bool cpIdle = false;
     for (unsigned i = 0; i < 1000u; ++i) {
         if ((gpuReg (kG8RbbmStatus) & ~1u) == 0u) {
@@ -3241,25 +3235,27 @@ M2582Gpu::phaseCpInit (unsigned stopAt)
     }
     IOLog ("M2582Gpu: 4: cp canary rbbm=%08x (before the SMMU context exists)\n",
         gpuReg (kG8RbbmStatus));
+    if (!gfxSpaceEnable ()) {
+        return false;
+    }
+
+    // The SQE halt, in the order the boots that reached userspace used. Each step logs before it runs, so a
+    // stall here names the instruction that caused it instead of stopping silently.
     {
-        // CP_SQE_CNTL is a command register, not a status one (mainline only ever writes 1 to run and 3 to
-        // halt), so its readback is not "is it running": halt unconditionally, which is what the recovery
-        // path does too (a8xx_gpu.c:912-915).
+        IOLog ("M2582Gpu: 4: halting the SQE after the context bank is enabled\n");
         uint32_t before = gpuReg (A8XX_CP_SQE_CNTL);
+        IOLog ("M2582Gpu: 4:   CP_SQE_CNTL before=%08x\n", before);
         gpuRegWrite (A8XX_CP_SQE_CNTL, 3u);
         IOSleep (2);
-        // Read the instruction bases after the halt but before overwriting them: if the bootloader left
-        // them non-zero the SQE had somewhere legitimate to fetch from, and the window explanation loses
-        // its producer.
+        IOLog ("M2582Gpu: 4:   CP_SQE_CNTL after=%08x\n", gpuReg (A8XX_CP_SQE_CNTL));
+        // The bases the bootloader left: if they are non-zero the SQE had somewhere legitimate to fetch from,
+        // and the IOVA-0 story loses its producer.
         uint64_t beforeSqe = gpuReg64 (A8XX_CP_SQE_INSTR_BASE);
         uint64_t beforeAqe = gpuReg64 (A8XX_CP_AQE_INSTR_BASE_0);
-        IOLog ("M2582Gpu: 4: halted the SQE before the context bank is enabled (%08x -> %08x); the bases "
-            "it had were sqe=%#llx aqe=%#llx\n", before, gpuReg (A8XX_CP_SQE_CNTL),
+        IOLog ("M2582Gpu: 4:   bases it had: sqe=%#llx aqe=%#llx\n",
             (unsigned long long) beforeSqe, (unsigned long long) beforeAqe);
-        // Did the halt actually take? CP_SQE_CNTL cannot answer that (its readback is an echo), but
-        // RBBM_STATUS bit 2 is CP_BUSY, and a halted SQE must stop being busy. Without this check a halt
-        // that did nothing looks exactly like one that worked -- and then "the halt is now ahead of the
-        // window" would be a claim with no evidence behind it.
+        // Did the halt take? CP_SQE_CNTL cannot answer that (its readback is an echo), but RBBM_STATUS bit 2
+        // is CP_BUSY and a halted SQE must stop being busy.
         bool cpQuiet = false;
         for (unsigned i = 0; i < 200u; ++i) {
             if ((gpuReg (kG8RbbmStatus) & (1u << 2)) == 0u) {
@@ -3268,15 +3264,8 @@ M2582Gpu::phaseCpInit (unsigned stopAt)
             }
             IODelay (10);
         }
-        IOLog ("M2582Gpu: 4: after the halt RBBM_STATUS=%08x cp_busy=%u\n", gpuReg (kG8RbbmStatus),
-            (gpuReg (kG8RbbmStatus) >> 2) & 1u);
-        if (!cpQuiet) {
-            IOLog ("M2582Gpu: 4: the CP is still busy after the halt; the instruction bases below are "
-                "written while it may be fetching, so a fault here is not attributable\n");
-        }
-    }
-    if (!gfxSpaceEnable ()) {
-        return false;
+        IOLog ("M2582Gpu: 4: after the halt RBBM_STATUS=%08x cp_busy=%u%s\n", gpuReg (kG8RbbmStatus),
+            (gpuReg (kG8RbbmStatus) >> 2) & 1u, cpQuiet ? "" : " (still busy)");
     }
 
     // Core non-context setup matching a8xx_gpu.c hw_init().
