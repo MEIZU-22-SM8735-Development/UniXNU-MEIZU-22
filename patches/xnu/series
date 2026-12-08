@@ -104,3 +104,8 @@ device:patches/xnu/m2582-fb-uc-trace.patch
 #    only way to name the faulting access, and cpsr.A tells whether delivery was deferred (which
 #    would invalidate reading the last console line as "where we died").
 device:patches/xnu/m2582-impl-specific-error-pc.patch
+# 7. Start the display and surface stand-ins from bsd_init. The core's non-legacy display hook hangs off
+#    native_mobile_graphics_client_probe(), which requires offline-mobile-graphics-client=1 and a
+#    successful load of Apple's IOMobileGraphicsFamily -- a component this board no longer selects
+#    (drivers/M2582Display provides those classes instead), so that hook can never run.
+device:patches/xnu/m2582-display-start.patch

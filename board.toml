@@ -125,8 +125,11 @@ archives = [
 [kernel.prelink]
 # The Xiaomi 15 arrangement (hakios-arm64e-dada): this board ships the display and surface families itself,
 # so Apple's are not selected from the original kernelcache. The prelink copies the components named in
-# `roots`; a name that is not selected is simply absent, and the profile's --allow-missing tolerates imports
-# of its symbols from the ones that remain.
+# `roots`. A name that is not selected is absent from the image, and --allow-missing does NOT cover the
+# difference: it only lets the prelink write an image when the *native kernel* has unresolved references
+# (fileset_emit.py rebind/write_candidate). A retained kext pointing at a dropped one keeps its pointer,
+# which then lands in component code that was never loaded or started -- neither counted nor stubbed.
+# That is why IOSurface is excluded explicitly below and why the CI asserts on the recorded closure.
 #
 # Format-2 arrays REPLACE inherited arrays, so this is the profile's full 31 entries minus exactly three,
 # and the scalar keys are copied from that profile rather than trusted to inherit:
@@ -158,6 +161,14 @@ roots = [
   "com.apple.iokit.IOReportFamily",
   "com.apple.iokit.IOSlowAdaptiveClockingFamily",
   "com.apple.iokit.IOStorageFamily",
+  # Excluded, not merely unlisted: com.apple.driver.AppleM2ScalerCSCDriver (retained) lists
+  # com.apple.iokit.IOSurface in OSDynamicCast/metaclass comparisons, and the prelink follows
+  # OSBundleLibraries, so it would otherwise come back through the closure. The "!" form leaves the
+  # dependency out of the closure and off the retained kexts' library lists (XnuPrelink
+  # fileset_emit.py dependency_closure/rebase_collection). Without it Apple's IOSurface would
+  # export IOSurfaceRoot/IOSurfaceRootUserClient/IOSurfaceSendRight -- the same names
+  # drivers/M2582Display defines -- and OSMetaClass aborts on duplicate classes.
+  "!com.apple.iokit.IOSurface",
   "com.apple.kec.Libm",
   "com.apple.kec.corecrypto",
   "com.apple.kext.AppleMatch",

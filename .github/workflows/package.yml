@@ -217,6 +217,17 @@ jobs:
           python3 device/scripts/check-fileset-coverage.py \
             --report "$report" --baseline device/scripts/fileset-coverage-baseline.json $allow
 
+      - name: Gate the display closure
+        # drivers/M2582Display provides the IOMobileFramebuffer and IOSurface classes itself, so the three
+        # components Apple ships for them must not reach the image: a duplicate OSMetaClass aborts at boot,
+        # and it is silent at build time. IOSurface in particular comes back through the dependency closure
+        # unless it is excluded with the kit's "!bundle.id" form, because a retained component names it.
+        env:
+          OS_PROFILE: ${{ inputs.os }}
+        run: |
+          report="UniXNU/out/m2582/$OS_PROFILE/m2582/kernel/kernel.json"
+          python3 device/scripts/check-display-closure.py "$report"
+
       - name: Check the reviewed fixtures against these images
         # Three silent failure modes: a fixture whose pinned kernelcache hash does not match the
         # tree is skipped whole (every reviewed binding disappears and the build still passes);

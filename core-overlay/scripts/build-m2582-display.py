@@ -14,6 +14,7 @@ kernelcache before this archive may be linked -- see the display note in board.t
 """
 import argparse
 import importlib.util
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -103,6 +104,22 @@ def main():
     archive.unlink(missing_ok=True)
     subprocess.run([ar, 'rcs', str(archive)] + objects, check=True)
     print(f'M2582Display: archive={archive.relative_to(tree)} bytes={archive.stat().st_size} - PASS')
+
+    # The kernel script's own gate for CONFIG_XNU_NATIVE_MOBILE_DISPLAY force_loads a fixed path and checks
+    # an archive_sha256 next to it (build-xnu-4k-baseline.sh: "test -f $ROOT/build/gop-framebuffer/
+    # libGopFramebuffer.late.a" plus build-report.json). That name belongs to the GopFramebuffer component,
+    # which this board no longer builds, so the same archive is placed there to satisfy the gate instead of
+    # adding a second force_load of our own -- force_loading the same objects twice would duplicate them.
+    published = tree / 'build/gop-framebuffer'
+    published.mkdir(parents=True, exist_ok=True)
+    late = published / 'libGopFramebuffer.late.a'
+    late.write_bytes(archive.read_bytes())
+    report = {'archive_sha256': hashlib.sha256(late.read_bytes()).hexdigest(),
+              'built_by': 'core-overlay/scripts/build-m2582-display.py',
+              'sources': [str(Path(name).name) for name in SOURCES]}
+    (published / 'build-report.json').write_text(json.dumps(report, indent=2) + '\n')
+    print(f'M2582Display: published {late.relative_to(tree)} for the kernel display gate')
+
 
 
 if __name__ == '__main__':

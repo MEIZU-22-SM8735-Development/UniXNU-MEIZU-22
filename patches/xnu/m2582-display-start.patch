@@ -1,0 +1,29 @@
+Start the display and surface stand-ins from bsd_init, unconditionally.
+
+drivers/M2582Display provides IOMobileFramebuffer and IOSurface itself (the Xiaomi 15 arrangement), so this
+board no longer selects com.apple.iokit.IOMobileGraphicsFamily in the prelink. The core's hook for the
+non-legacy display path, native_mobile_display_provider_probe(), sits at the end of
+native_mobile_graphics_client_probe() -- and that function only runs with offline-mobile-graphics-client=1
+*and* a successful OSKextLoadKextWithIdentifier("com.apple.iokit.IOMobileGraphicsFamily"). With the component
+gone the load cannot succeed, so the hook would never run and the display would never exist.
+
+Call it here instead: once, from bsd_init, after vfsinit() -- the same place the source storage runtime is
+started, before anything in userspace can ask for a display. Weak import, so a build without the archive is
+still a build.
+
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+index a390917..48a355b 100644
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -804,6 +804,11 @@ bsd_init(void)
+ 	extern void native_source_storage_start(void) __attribute__((weak_import));
+ 	if (&native_source_storage_start)
+ 		native_source_storage_start();
++	/* The display and surface stand-ins live outside Apple's component set, so they are started here
++	 * rather than from native_mobile_graphics_client_probe(), which needs that set to load. */
++	extern void native_mobile_display_provider_probe(void) __attribute__((weak_import));
++	if (&native_mobile_display_provider_probe)
++		native_mobile_display_provider_probe();
+ 
+ #if DEVELOPMENT || DEBUG
+ 	native_apfs_load_probe();
