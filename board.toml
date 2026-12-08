@@ -85,8 +85,14 @@ archives = [
   # an independent repository at drivers/QcomXnuUsbDebug and is built with the kernel's own
   # pe_kprintf compile record and the DWC3_SKIP_CSFTRST define this controller needs.
   "build-qcom-xnu-usb-debug.py --tree .",
-  # Pure CPU GOP scanout display backend bound to the 24A446 IOMobileFramebufferLegacy ABI.
-  "build-m2582-legacy-display.py --tree .",
+  # The display and surface families themselves (drivers/M2582Display), from the Xiaomi 15 port: its own
+  # IOMobileFramebuffer and IOSurface stand-ins instead of a provider derived from Apple's
+  # IOMobileFramebufferLegacy. Apple's three graphics components are no longer selected in the prelink
+  # below, which is what makes the stand-ins possible -- they define classes with Apple's names.
+  # Reaches the link line through CONFIG_XNU_EXTRA_LD_ARCHIVES together with
+  # CONFIG_XNU_NATIVE_MOBILE_DISPLAY, which is what calls native_mobile_display_provider_probe() from
+  # bsd_init (see drivers/M2582Display/M2582DisplayStart.cpp).
+  "build-m2582-display.py --tree .",
   # The iPadOS 27 kernelcache is an MH_FILESET with stripped symbols, so the prelink matches calls
   # against a symbol-bearing RELEASE build of the same XNU source. sheng's arm64e configuration
   # carries the same entry.
@@ -116,20 +122,53 @@ archives = [
   "build-m2582-hid.py --tree .",
 ]
 
-[kernel.embedded_components]
-GopFramebuffer = "build-m2582-legacy-display.py --tree ."
-
-# [kernel.prelink] — intentionally NOT set on this board.
-# The arm64e profile `ipados-27.0.1-24A446` already pins the XNU version, kernelcache sha256,
-# `slide = -0x1000000`, the 31 prelink roots (which include IOGPUFamily /
-# IOMobileGraphicsFamily / IOHIDFamily / IOHIDEventDriver) and its own `early_security_init`
-# (`...=0xfffffe00092551ac`, a different kernelcache base from the arm64 21H461 value).
-# Because format-2 arrays REPLACE inherited arrays, restating `roots` here would silently drop
-# the GPU/HID families the arm64e profile needs.
+[kernel.prelink]
+# The Xiaomi 15 arrangement (hakios-arm64e-dada): this board ships the display and surface families itself,
+# so Apple's are not selected from the original kernelcache. The prelink copies the components named in
+# `roots`; a name that is not selected is simply absent, and the profile's --allow-missing tolerates imports
+# of its symbols from the ones that remain.
 #
-# Only add a key here when a measurement on THIS device demands it, and copy the profile's full
-# root list when doing so.
-
+# Format-2 arrays REPLACE inherited arrays, so this is the profile's full 31 entries minus exactly three,
+# and the scalar keys are copied from that profile rather than trusted to inherit:
+#
+#   com.apple.iokit.IOMobileGraphicsFamily   Apple's IOMobileFramebuffer / IOMobileFramebufferLegacy
+#   com.apple.iokit.IOSurface                Apple's IOSurfaceRoot / IOSurfaceRootUserClient
+#   com.apple.iokit.IOGPUFamily              the Metal-facing GPU family (this board has no Metal)
+#
+# drivers/M2582Display defines the classes the first two provide; selecting both it and them would register
+# the same class names twice.
+roots = [
+  "com.apple.AppleFSCompression.AppleFSCompressionTypeZlib",
+  "com.apple.driver.AppleARMPlatform",
+  "com.apple.driver.AppleARMWatchdogTimer",
+  "com.apple.driver.AppleAudioClockLibs",
+  "com.apple.driver.AppleEffaceableStorage",
+  "com.apple.driver.AppleIISController",
+  "com.apple.driver.AppleM2ScalerCSCDriver",
+  "com.apple.driver.AppleMobileFileIntegrity",
+  "com.apple.driver.ApplePMGR",
+  "com.apple.driver.IODARTFamily",
+  "com.apple.filesystems.apfs",
+  "com.apple.iokit.CoreAnalyticsFamily",
+  "com.apple.iokit.IOAVFamily",
+  "com.apple.iokit.IOAudio2Family",
+  "com.apple.iokit.IOCECFamily",
+  "com.apple.iokit.IOCryptoAcceleratorFamily",
+  "com.apple.iokit.IOHDCPFamily",
+  "com.apple.iokit.IOReportFamily",
+  "com.apple.iokit.IOSlowAdaptiveClockingFamily",
+  "com.apple.iokit.IOStorageFamily",
+  "com.apple.kec.Libm",
+  "com.apple.kec.corecrypto",
+  "com.apple.kext.AppleMatch",
+  "com.apple.kext.CoreTrust",
+  "com.apple.security.AppleImage4",
+  "com.apple.security.sandbox",
+  "com.apple.iokit.IOHIDFamily",
+  "com.apple.iokit.IOHIDEventDriver",
+]
+slide = "-0x1000000"
+early_security_init = "com.apple.driver.AppleMobileFileIntegrity=0xfffffe00092329cc"
 [device_tree]
 source = "device:dts/m2582.dts"
 include_dirs = ["soc:dts"]

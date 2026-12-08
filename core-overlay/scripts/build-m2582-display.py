@@ -25,7 +25,8 @@ ROOT = Path(__file__).resolve().parents[1]
 OBJECTS = 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837'
 RECORD = Path('iokit/DEVELOPMENT/IOPlatformExpert.cpo.json')
 
-SOURCES = ('MiniIOSurface.cpp', 'MiniIOMobileFramebuffer.cpp', 'M2582DisplayStubs.cpp')
+SOURCES = ('MiniIOSurface.cpp', 'MiniIOMobileFramebuffer.cpp', 'M2582DisplayStubs.cpp',
+           'M2582DisplayStart.cpp')
 
 
 def helper(name, path):

@@ -48,7 +48,7 @@ CONFIG_XNU_TRUST_CACHE_RUNTIME=n
 # would otherwise insist on the old archive existing.
 CONFIG_XNU_NATIVE_UFS=n
 # CONFIG_XNU_NATIVE_ADRENO is not set
-# CONFIG_XNU_NATIVE_MOBILE_DISPLAY is not set
+CONFIG_XNU_NATIVE_MOBILE_DISPLAY=y
 # CONFIG_XNU_NATIVE_VIRTIO_CONSOLE is not set
 # Upstream's boot-stage recorder is NOT usable on this board, and the reason is in the core:
 # scripts/build-xnu-4k-baseline.sh refuses XNU_BOOT_PROGRESS=1 unless XNU_NATIVE_UFS=1
@@ -75,7 +75,7 @@ CONFIG_XNU_SOURCE_STORAGE=y
 CONFIG_XNU_SOURCE_STORAGE_TABLES="userdata"
 CONFIG_XNU_OWNER_ROOT_AUDIT=y
 CONFIG_XNU_OWNER_ROOT_TRUST=y
-CONFIG_XNU_EXTRA_LD_ARCHIVES="-Wl,-force_load,{tree}/build/m2582-source-storage/libM2582SourceStorage.a -Wl,-force_load,{tree}/build/apple-key-store-state/libAppleKeyStoreState.a -Wl,-force_load,{tree}/build/qcom-xnu-usb-debug/libQcomXnuUsbDebug.a -Wl,-force_load,{tree}/build/m2582-gpu/libM2582Gpu.a -Wl,-force_load,{tree}/build/m2582-touch/libM2582Touch.a -Wl,-force_load,{tree}/build/m2582-hid/libM2582HidInput.late.a"
+CONFIG_XNU_EXTRA_LD_ARCHIVES="-Wl,-force_load,{tree}/build/m2582-source-storage/libM2582SourceStorage.a -Wl,-force_load,{tree}/build/apple-key-store-state/libAppleKeyStoreState.a -Wl,-force_load,{tree}/build/qcom-xnu-usb-debug/libQcomXnuUsbDebug.a -Wl,-force_load,{tree}/build/m2582-gpu/libM2582Gpu.a -Wl,-force_load,{tree}/build/m2582-touch/libM2582Touch.a -Wl,-force_load,{tree}/build/m2582-hid/libM2582HidInput.late.a -Wl,-force_load,{tree}/build/m2582-display/libM2582Display.a"
 
 # USB console (drivers/QcomXnuUsbDebug, SM8735 profile): boot text goes out over CDC ACM
 # instead of only the framebuffer, so the host reads it as /dev/ttyACM0. The firmware overlay
@@ -114,4 +114,7 @@ CONFIG_XNU_OWNER_DATA_MOUNT=y
 CONFIG_XNU_NATIVE_RAM_BLOCK=y
 CONFIG_XNU_OWNER_BOOT_MANIFEST=y
 CONFIG_XNU_OWNER_DATA_VOLUME_UUID="386CC3F4-6DAC-4B3E-B69D-E0FE4A7218DA"
-CONFIG_XNU_NATIVE_LEGACY_DISPLAY=y
+# The display and surface families are provided by drivers/M2582Display (the Xiaomi 15 arrangement),
+# not by Apple's components: the old provider derived from IOMobileFramebufferLegacy needed the family
+# that the prelink no longer selects.
+CONFIG_XNU_NATIVE_LEGACY_DISPLAY=n
