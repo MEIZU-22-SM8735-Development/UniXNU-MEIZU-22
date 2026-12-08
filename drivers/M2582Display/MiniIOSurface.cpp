@@ -82,7 +82,14 @@ enum {
 #define FOURCC(a, b, c, d) ((uint32_t)(a) << 24 | (uint32_t)(b) << 16 | (uint32_t)(c) << 8 | (uint32_t)(d))
 
 static IOLock *         gSurfaceLock;
-static MiniIOSurface *  gSurfaceTable[MINISURF_TABLE_SIZE];     /* index = surface number; [0] unused */
+/*
+ * index = surface number; [0] unused. Allocated at start rather than declared as an array: 16384 pointers is
+ * 128 KB of __bss, and the prelink places this kernel's __DATA inside the range the original kernelcache
+ * reserves for it. With the array in the image, that range overflows ("Native __DATA overlaps a retained
+ * segment", CI run 48097493899); as a single allocation it costs nothing there and the table is only ever
+ * read or written through gSurfaceTable.
+ */
+static MiniIOSurface ** gSurfaceTable;
 static uint32_t         gSurfaceNext = 1;
 static uint32_t         gSurfaceCount;
 static uint64_t         gSurfaceBytes;
@@ -840,6 +847,11 @@ MiniIOSurfaceStart(IOService * provider)
 {
 	IOCoreSurfaceRoot * root;
 
+	gSurfaceTable = (MiniIOSurface **) IOMallocZero(sizeof (MiniIOSurface *) * MINISURF_TABLE_SIZE);
+	if (gSurfaceTable == NULL) {
+		IOLog("MiniIOSurface: no memory for the surface table\n");
+		return;
+	}
 	gSurfaceLock = IOLockAlloc();
 	gSurfaceKeptLock = IOLockAlloc();
 	if (!PE_parse_boot_arg_str("surftrace_of", gSurfaceTraceOf, sizeof(gSurfaceTraceOf))) {
