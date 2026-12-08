@@ -31,7 +31,7 @@ def main():
         raise SystemExit('usage: check-display-closure.py <prelink report json>')
     report = Path(sys.argv[1])
     if not report.is_file():
-        raise SystemExit(f'show-display-closure: prelink report missing: {report}')
+        raise SystemExit(f'display closure: prelink report missing: {report}')
     record = json.loads(report.read_text())
     closure = record.get('closure')
     if closure is None:
