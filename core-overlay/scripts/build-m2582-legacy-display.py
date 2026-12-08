@@ -199,8 +199,15 @@ def main():
     ).encode()).hexdigest()
     (OUT / 'gop-overlay.sha256').write_text(
         ''.join(f'{hashlib.sha256((vendored / n).read_bytes()).hexdigest()}  {n}\n' for n in sorted(provided)))
+    # Which module revision this overlay was laid over, so a build log records both halves of what was
+    # compiled rather than only the overlay's digest.
+    try:
+        module_head = subprocess.run(['git', '-C', str(target), 'rev-parse', '--short', 'HEAD'],
+                                     capture_output=True, text=True, check=True).stdout.strip()
+    except (OSError, subprocess.CalledProcessError):
+        module_head = 'unknown'
     print(f'm2582 legacy display: vendored backend {digest[:16]} ({len(provided)} file(s), '
-          f'{len(copied)} copied)', flush=True)
+          f'{len(copied)} copied) over GopFramebuffer {module_head}', flush=True)
     base_slots = abi.get('base_slots', 168)
     slide = int(abi['collection_slide'], 16)
     slots = [(int(t, 16), int(d, 16)) for t, d in abi['slots']]
