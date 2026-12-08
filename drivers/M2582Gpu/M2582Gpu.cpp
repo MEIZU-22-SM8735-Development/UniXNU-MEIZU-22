@@ -3506,6 +3506,23 @@ M2582Gpu::phaseCpInit (unsigned stopAt)
     // since the sample alone.
     mmioStore32 (fGmuSmmu.base, kSmmuGfsr, preGfsr);
     __asm__ volatile ("dsb sy" : : : "memory");
+    // Leave secure mode *before* releasing the SQE, not after ME_INIT has been waited for.
+    //
+    // Mainline's manual path (no zap shader, a6xx_gpu.c:1507-1508) writes RBBM_SECVID_TRUST_CNTL=0 in the
+    // -ENODEV branch, i.e. it has given up letting a zap do it and clears trust itself before it submits any
+    // work. We were clearing it *after* waiting for ME_INIT to complete -- and if the GPU is still in secure
+    // mode at that point, the CP cannot execute the ME_INIT packet at all: the ring is never consumed, the
+    // wait times out with rptr=0, and the clear that would have fixed it is sitting below the timeout.
+    // That is the deadlock the 2026-12-07 runs show (CP_ME_INIT timeout, wptr=10, wptr_reg=10, rptr=0,
+    // cp_busy=1, cp_fault=0: busy, not consuming, and no fault to explain it).
+    //
+    // Mainline's own warning applies: if this write is not permitted in the state the GPU is in, an access
+    // is blocked and a permission violation follows. That is acceptable here because this module already
+    // runs at m2582-gpu>=6 only, and the alternative -- waiting for a packet the CP may be dropping -- is
+    // indistinguishable from a hang.
+    gpuRegWrite (A6XX_RBBM_SECVID_TRUST_CNTL, 0u);
+    IOLog ("M2582Gpu: 4: SECVID_TRUST_CNTL=%08x before the release (secure mode left)\n",
+        gpuReg (A6XX_RBBM_SECVID_TRUST_CNTL));
     gpuRegWrite (A8XX_CP_SQE_CNTL, 1u);
     if (stopAt <= 5) {
         // Release, then touch the GPU *not at all*. From this write on the SQE is a bus master of its
@@ -3691,10 +3708,8 @@ M2582Gpu::phaseCpInit (unsigned stopAt)
         return true;
     }
 
-    // Leave secure mode (no zap shader on tuna) and program RB_GC_GMEM_PROTECT, then enable HWCG.
-    gpuRegWrite (A6XX_RBBM_SECVID_TRUST_CNTL, 0u);
-    IOLog ("M2582Gpu: 4: SECVID_TRUST_CNTL cleared (reads %08x)\n",
-        gpuReg (A6XX_RBBM_SECVID_TRUST_CNTL));
+    // Leave secure mode before anything is asked of the CP -- see the clear above the SQE release.
+    // Then program RB_GC_GMEM_PROTECT and enable HWCG.
     writePipe (A8XX_PIPE_BR, A8XX_RB_GC_GMEM_PROTECT, A8XX_GMEM_PROTECT_DEFAULT);
     IOLog ("M2582Gpu: 4: RB_GC_GMEM_PROTECT=%#x written on PIPE_BR\n",
         (uint32_t) A8XX_GMEM_PROTECT_DEFAULT);
