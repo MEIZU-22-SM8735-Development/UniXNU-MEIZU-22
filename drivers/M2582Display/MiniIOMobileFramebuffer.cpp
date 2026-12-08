@@ -1410,6 +1410,28 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 		args->scalarOutputCount = 1;
 		return kIOReturnSuccess;
 
+	/*
+	 * The DCP attribute-block selectors, answered the way Apple's own non-DCP family answers them:
+	 * kIOReturnUnsupported.
+	 *
+	 * 27 and 17 are a get/set pair for one opaque 0xC0C block, and on machines with a display
+	 * coprocessor they carry it: the kernel implementation copies the user buffer into a 0xC10 stack
+	 * frame, calls the provider with 0x41343230 ("A420", get) or 0x41343231 ("A421", set) and returns the
+	 * status word at the end of the block. Nothing in the kernel interprets a field of it -- the reader is
+	 * the user-space framework, and the writer is the DCP firmware.
+	 *
+	 * This board has no DCP. Success with a zeroed block does not say that: it tells the client there is a
+	 * block, and hands it 3084 zero bytes to parse. The first hardware run of this backend (2026-12-09)
+	 * did exactly that: backboardd asked 27 for 3084 bytes, wrote 3084 back with 17, asked 84 and 50, then
+	 * repeated 82 three times and never asked for a layer surface or a swap. Apple's Legacy family returns
+	 * Unsupported for all four (and for 22, 33 and 79), and that path does reach the home screen on the
+	 * Xiaomi 15.
+	 */
+	case 27:                                       /* DCP attribute block: get */
+	case 17:                                       /* DCP attribute block: set */
+	case 84:                                       /* DCP attribute block: a 4-byte one */
+	case 50:                                       /* DCP attribute block: one scalar */
+		return kIOReturnUnsupported;
 	default:
 		break;
 	}
