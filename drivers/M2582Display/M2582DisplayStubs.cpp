@@ -19,6 +19,8 @@
 #include <stdarg.h>
 #include <stdint.h>
 
+#include "MiniIOSurface.h"
+
 extern "C" uint64_t loader_recording[3] = { 0, 0, 0 };
 
 extern "C" void loader_log_line(const char * line)
@@ -35,4 +37,26 @@ extern "C" void redwood_tl(const char * format, ...)
     va_start(ap, format);
     vprintf(format, ap);
     va_end(ap);
+}
+
+/*
+ * Whether the GPU is done with a surface's pixels.
+ *
+ * This lives in the Xiaomi 15 port's GPU driver (RedwoodGPU.cpp), because there it is a fence wait: the
+ * display asks how far the GPU's submissions have got and refuses to show a surface the GPU is still
+ * writing. This board has no GPU submission at all -- every frame is copied by the CPU into the boot
+ * framebuffer -- so nothing is ever pending, which is the same answer the reference gives for a surface whose
+ * fence is 0 (`fence != 0 && gGPULock != NULL` gates its whole wait).
+ *
+ * The caller tolerates a false answer anyway: on timeout it logs "the GPU is not done ... shown as it is" and
+ * shows the frame regardless, so returning true here cannot hold a frame back. If an Adreno driver is linked
+ * later, this must be deleted in favour of its real implementation rather than kept as a stub.
+ */
+bool MiniIOSurfaceDrawn(MiniIOSurface * surface, uint64_t milliseconds)
+{
+    (void) milliseconds;
+    if (surface == nullptr) {
+        return true;
+    }
+    return surface->drawn == 0;
 }
