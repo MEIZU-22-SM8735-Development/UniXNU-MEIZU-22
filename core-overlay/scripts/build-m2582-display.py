@@ -81,18 +81,17 @@ def main():
         output = staged / (source.stem + '.o')
         command = build.compile_command(compile_record, source, output, ['-I', include, '-I', str(staged)], [])
         if sys.platform == 'linux':
-            # Same two toolchain differences every recipe here works around: Linux's XNU toolchain injects its
-            # own Darwin deployment target over the profile's, and -Wmissing-designated-field-initializers
-            # fires on XNU's own macro expansions under a compiler Apple's clang is not.
+            # Linux's XNU toolchain injects its own Darwin deployment target over the profile's.
             command = [arg for arg in command if not arg.startswith(('-mios-version-min=', '-miphoneos-version-min='))]
-            command += ['-Wno-missing-designated-field-initializers',
-                        # kIODirectionInOut (IOMemoryDescriptor.h) and kIOMemoryKernelUserShared
-                        # (IOBufferMemoryDescriptor.h) are separate anonymous enums; combining them is the
-                        # idiom the port uses and Apple's clang does not warn about it.
-                        '-Wno-deprecated-anon-enum-enum-conversion',
-                        # Vendored sources carry the odd leftover (an unused local in a pixel-copy helper);
-                        # it is not this board's code to clean and it cannot affect behaviour.
-                        '-Wno-unused-variable']
+        # These three are unconditional, not a Linux-only workaround: the 24A446 build record carries
+        # -Werror, and CI proved Apple's clang reports all of them too (MiniIOSurface.cpp:211 was the first
+        # build to fail on it). They are vendored sources whose idioms predate this board's warning set.
+        #   -Wdeprecated-anon-enum-enum-conversion  kIODirectionInOut (IOMemoryDescriptor.h) and
+        #       kIOMemoryKernelUserShared (IOBufferMemoryDescriptor.h) are separate anonymous enums
+        #   -Wunused-variable                       one leftover local in a pixel-copy helper
+        command += ['-Wno-missing-designated-field-initializers',
+                    '-Wno-deprecated-anon-enum-enum-conversion',
+                    '-Wno-unused-variable']
         result = subprocess.run(command, cwd=compile_record['directory'], text=True,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         if result.returncode:
